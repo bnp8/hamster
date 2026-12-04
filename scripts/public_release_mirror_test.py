@@ -797,8 +797,18 @@ esac
         with mock.patch.object(os, "defpath", "/usr/bin:/bin"):
             result = self.run_install(system="Darwin", machine="arm64")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("python3 on this Mac needs Apple's Command Line Tools", result.stderr)
+        self.assertIn("git and python3 on this Mac need Apple's Command Line Tools", result.stderr)
         self.assertIn("run xcode-select --install", result.stderr)
+        self.assertIn("sudo softwareupdate -i", result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_a_mac_without_command_line_tools_is_told_whichever_python3_it_has(self):
+        self.command("xcode-select", "#!/bin/sh\nexit 2\n")
+        self.command("python3", f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
+        self.mac_catalog(OSS + "v0.1.44-update-poll.1/system-native-local-darwin-arm64-system-helper-b390.tar.gz")
+        result = self.run_install(system="Darwin", machine="arm64")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("git and python3 on this Mac need Apple's Command Line Tools", result.stderr)
         self.assertFalse(self.log.exists())
 
     def mac_catalog(self, uri):
