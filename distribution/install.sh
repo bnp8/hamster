@@ -234,13 +234,12 @@ tar -xzf "$ARCHIVE" -C "$WORK/archive"
   { echo "install: bootstrap archive does not contain bin/system" >&2; exit 1; }
 mkdir -p "$PREFIX/bin"
 if ! copy_error=$(cp "$WORK/archive/bin/system" "$PREFIX/bin/system" 2>&1); then
-  # A first install that is still running executes this very path, so the copy
-  # fails with "Text file busy" and cp's errno names no cause.
+  # The binary is in use by a running system command (an install that has not
+  # finished, or an update check), so the copy fails with "Text file busy".
   case "$copy_error" in
     *"Text file busy"*)
-      echo "install: an install is already running in this folder and holds $PREFIX/bin/system open; wait for that command to finish, then run this installer again." >&2 ;;
-    *) printf '%s
-' "$copy_error" >&2 ;;
+      echo "install: $PREFIX/bin/system is in use by a running system command (an install that has not finished, or an update check); wait for it to finish, then run this installer again." >&2 ;;
+    *) printf '%s\n' "$copy_error" >&2 ;;
   esac
   exit 1
 fi

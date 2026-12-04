@@ -659,11 +659,11 @@ esac
         holder = subprocess.Popen([str(busy), "30"])
         self.addCleanup(holder.wait)
         self.addCleanup(holder.kill)
-        result = self.run_install(SYSTEM_SKIP_LANDLOCK_CHECK="1", SYSTEM_PREFIX=str(prefix))
+        result = self.run_install(SYSTEM_PREFIX=str(prefix))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("install: an install is already running in this folder and holds "
-                      f"{prefix}/bin/system open; wait for that command to finish, then run this installer again.",
-                      result.stderr)
+        self.assertIn(f"install: {prefix}/bin/system is in use by a running system command "
+                      "(an install that has not finished, or an update check); wait for it to finish, "
+                      "then run this installer again.", result.stderr)
         self.assertNotIn("Text file busy", result.stderr)
 
     def test_environment_selects_track_and_prefix_and_names_the_product(self):
