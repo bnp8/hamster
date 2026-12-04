@@ -8,6 +8,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -647,6 +648,23 @@ esac
         self.assertIn("install: the release catalog has no track 'early'; it has early-release, general-release.", result.stderr)
         self.assertNotIn("has no build for", result.stderr)
         self.assertNotIn("/releases/", self.log.read_text())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "only Linux refuses a write to a running executable (ETXTBSY)")
+    def test_a_second_install_names_the_running_install_that_holds_the_binary(self):
+        prefix = self.root / "prefix"
+        (prefix / "bin").mkdir(parents=True)
+        busy = prefix / "bin/system"
+        shutil.copy("/bin/sleep", busy)
+        holder = subprocess.Popen([str(busy), "30"])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        result = self.run_install(SYSTEM_SKIP_LANDLOCK_CHECK="1", SYSTEM_PREFIX=str(prefix))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("install: an install is already running in this folder and holds "
+                      f"{prefix}/bin/system open; wait for that command to finish, then run this installer again.",
+                      result.stderr)
+        self.assertNotIn("Text file busy", result.stderr)
 
     def test_environment_selects_track_and_prefix_and_names_the_product(self):
         prefix = self.root / "prefix"

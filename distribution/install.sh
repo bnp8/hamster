@@ -233,7 +233,17 @@ tar -xzf "$ARCHIVE" -C "$WORK/archive"
 [ -f "$WORK/archive/bin/system" ] && [ ! -L "$WORK/archive/bin/system" ] ||
   { echo "install: bootstrap archive does not contain bin/system" >&2; exit 1; }
 mkdir -p "$PREFIX/bin"
-cp "$WORK/archive/bin/system" "$PREFIX/bin/system"
+if ! copy_error=$(cp "$WORK/archive/bin/system" "$PREFIX/bin/system" 2>&1); then
+  # A first install that is still running executes this very path, so the copy
+  # fails with "Text file busy" and cp's errno names no cause.
+  case "$copy_error" in
+    *"Text file busy"*)
+      echo "install: an install is already running in this folder and holds $PREFIX/bin/system open; wait for that command to finish, then run this installer again." >&2 ;;
+    *) printf '%s
+' "$copy_error" >&2 ;;
+  esac
+  exit 1
+fi
 chmod 755 "$PREFIX/bin/system"
 say "      Installed the system CLI for $PLATFORM at $PREFIX/bin/system"
 
