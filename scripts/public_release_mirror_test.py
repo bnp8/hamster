@@ -789,8 +789,8 @@ esac
             with self.subTest(system=system):
                 result = self.run_install(system=system, machine="x86_64")
                 self.assertEqual(result.returncode, 1)
-                self.assertEqual(result.stderr, "install: Windows is not supported. Hamster OSS runs on macOS on "
-                                                "Apple silicon and Linux on x86-64.\n")
+                self.assertEqual(result.stderr, "install: Windows is not supported; supported platforms are "
+                                                "darwin-arm64 and linux-amd64\n")
                 self.assertFalse(self.log.exists(), "the refusal must fetch nothing")
 
     def test_an_unsupported_platform_is_told_the_two_platforms_that_have_builds(self):

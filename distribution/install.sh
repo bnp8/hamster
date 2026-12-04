@@ -36,7 +36,7 @@ case "$(uname -s):$(uname -m)" in
   Linux:x86_64|Linux:amd64) PLATFORM=linux-amd64; TARGET=local-linux-x86_64 ;;
   Linux:aarch64|Linux:arm64) PLATFORM=linux-arm64; TARGET=local-linux-arm64 ;;
   MINGW*:*|MSYS*:*|CYGWIN*:*)
-    echo "install: Windows is not supported. Hamster OSS runs on macOS on Apple silicon and Linux on x86-64." >&2
+    echo "install: Windows is not supported; supported platforms are darwin-arm64 and linux-amd64" >&2
     exit 1 ;;
   *)
     if [ "$(uname -s)" = Darwin ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
