@@ -24,7 +24,7 @@ await page.route('**/auth/session', route => reply(route, {
 }));
 const cases = [
   { title: 'Releases', hash: `#releases?project=${project}`, control: 'Review imported source' },
-  { title: 'Signals', hash: `#signals&project=${project}`, control: 'Service' },
+  { title: 'Signals', hash: `#signals&project=${project}`, control: 'Filters' },
 ];
 let navigation = 0;
 try {
@@ -53,8 +53,57 @@ try {
     assert.ok(layout.searchSpansRow, `${item.title} at 390px: search takes the whole first row`);
     assert.ok(layout.filterRows <= 3, `${item.title} at 390px: filters share rows instead of stacking one per row (${layout.filterRows} rows)`);
   }
+  for (const width of [320, 360, 390, 430]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(`${server.resolvedUrls.local[0]}tests/thread-list.html?toolbar=${++navigation}#signals&project=${project}&view=traces`);
+    await page.locator('.list-panel-toolbar').getByRole('button', { name: 'Filters', exact: true }).waitFor();
+    assert.deepEqual(await page.locator('.list-panel-toolbar').evaluate(bar => {
+      const box = bar.getBoundingClientRect(), at = el => { const r = el.getBoundingClientRect(); return [r.left - box.left, r.top - box.top].map(Math.round); };
+      return { search: Math.round(bar.querySelector('.search-input').getBoundingClientRect().width - box.width), range: at(bar.querySelector('[aria-label="Time range"]')), filters: at(bar.querySelector('[aria-label="Filters"]')) };
+    }), { search: 0, range: [0, 40], filters: [104, 40] }, `Signals at ${width}px: search spans the first row, then the time range and Filters share one row from the same left edge`);
+  }
+  await page.setViewportSize({ width: 1543, height: 900 });
+  await page.goto(`${server.resolvedUrls.local[0]}tests/thread-list.html?toolbar=${++navigation}#signals&project=${project}&view=traces&signal=${'1'.repeat(32)}`);
+  await page.locator('[data-panel-id="detail"]').waitFor();
+  const toolbar = page.locator('.list-panel-toolbar');
+  const row = () => toolbar.evaluate(bar => ({ height: bar.offsetHeight, fits: bar.scrollWidth <= bar.clientWidth,
+    controls: [...bar.querySelectorAll('button, input:not([aria-hidden])')].filter(el => el.offsetParent).map(el => el.getAttribute('aria-label')) }));
+  assert.deepEqual(await row(), { height: 32, fits: true, controls: ['Search traces', 'Time range', 'Filters'] }, 'Signals with a trace open: unset filters leave one row');
+  const filters = toolbar.getByRole('button', { name: 'Filters', exact: true });
+  const applied = name => toolbar.getByRole('combobox', { name, exact: true });
+  const request = (name, value) => page.waitForRequest(sent => new URL(sent.url()).pathname.endsWith('/telemetry/traces') && new URL(sent.url()).searchParams.get(name) === value);
+  await filters.click();
+  const failing = request('status', 'error');
+  await page.getByRole('group', { name: 'Status', exact: true }).getByRole('button', { name: 'Error', exact: true }).click();
+  await failing;
+  const service = page.getByRole('textbox', { name: 'Service', exact: true });
+  const named = request('service', 'queue');
+  await service.pressSequentially('quee');
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('ArrowRight');
+  await service.pressSequentially('ue');
+  assert.equal(await service.inputValue(), 'queue', 'Arrow keys move the cursor in the Service box');
+  await named;
+  await applied('Service').waitFor();
+  await page.keyboard.press('Escape');
+  assert.deepEqual(await row(), { height: 32, fits: true, controls: ['Search traces', 'Time range', 'Status', 'Service', 'Filters'] }, 'Set filters show on the row');
+  for (const name of ['Status', 'Service']) {
+    await applied(name).click();
+    await page.getByRole('option', { name: 'Any', exact: true }).click();
+    await applied(name).waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Filters');
+  }
+  await filters.click();
+  assert.equal(await service.inputValue(), '', 'Clearing Service on the row empties its box');
+  await page.setViewportSize({ width: 1543, height: 320 });
+  await service.fill('s'.repeat(128));
+  await applied('Service').waitFor();
+  assert.equal(await page.locator('[data-slot="popover-content"]').evaluate(panel => panel.scrollHeight > panel.clientHeight && panel.getBoundingClientRect().bottom <= innerHeight), true, 'The Filters panel scrolls inside a short window');
+  assert.equal((await row()).fits, true, 'A long service name stays inside the row');
   assert.deepEqual(errors, []);
-  console.log('List toolbar: Releases and Signals controls keep their full width without overlapping at 390px and 600px, with search on its own row and filters sharing rows on a phone.');
+  console.log('List toolbar: Releases and Signals controls keep their full width without overlapping at 390px and 600px, with search on its own row and filters sharing rows on a phone. Signals keeps one row beside an open trace, and set filters show and clear on it.');
 } finally {
   await browser.close();
   await server.close();

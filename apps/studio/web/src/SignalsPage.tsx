@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { X } from "lucide-react";
+import { ListFilter, X } from "lucide-react";
 import { useAuth } from "./auth/AuthBoundary";
 import { ListPanel } from "./components/ListPanel";
 import { EmptyList } from "./components/EmptyList";
 import { PageAddAction } from "./components/PageAddAction";
 import { ListToolbar } from "./components/ListToolbar";
+import { ListDisplay } from "./components/ListDisplay";
 import { SearchInput } from "./components/SearchInput";
 import { Panel, ReorderablePanels, useStackedPanes } from "./components/ReorderablePanels";
 import { useProjectSelection } from "./components/useProjectSelection";
 import { Button } from "./components/ui/button";
+import { Field, FieldLabel } from "./components/ui/field";
 import { Input } from "./components/ui/input";
 import { Alerts } from "./Alerts";
 import type { AlertInput } from "./alert-settings";
@@ -36,12 +38,12 @@ const ranges = [
   { value: "24", label: "Last 24 hours" }, { value: "168", label: "Last 7 days" }, { value: "720", label: "Last 30 days" },
 ];
 const durationOptions = [
-  { value: "", label: "Any duration" }, { value: "10", label: "10 ms or more" }, { value: "100", label: "100 ms or more" },
+  { value: "", label: "Any" }, { value: "10", label: "10 ms or more" }, { value: "100", label: "100 ms or more" },
   { value: "1000", label: "1 s or more" }, { value: "10000", label: "10 s or more" },
 ];
 const statusOptions = {
-  traces: [{ value: "", label: "Any status" }, { value: "error", label: "Error" }, { value: "ok", label: "OK" }, { value: "unset", label: "Unset" }],
-  incidents: [{ value: "", label: "Any status" }, { value: "open", label: "Open" }, { value: "recovered", label: "Recovered" }, { value: "closed", label: "Closed" }],
+  traces: [{ value: "", label: "Any" }, { value: "error", label: "Error" }, { value: "ok", label: "OK" }, { value: "unset", label: "Unset" }],
+  incidents: [{ value: "", label: "Any" }, { value: "open", label: "Open" }, { value: "recovered", label: "Recovered" }, { value: "closed", label: "Closed" }],
 };
 const tabOf = (view: string): SignalTab => view === "issues" ? "incidents" : view === "inference" ? "traces" : view as SignalTab;
 
@@ -115,6 +117,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
   const [investigationUncertain, setInvestigationUncertain] = useState("");
   const suggesting = useRef(false);
   const suggestButton = useRef<HTMLButtonElement>(null);
+  const filtersButton = useRef<HTMLButtonElement>(null);
   const focusSuggestions = useRef(false);
   const continuedError = useRef<{ id: string; button: HTMLElement } | null>(null);
   const base = `/api/v1/organizations/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(project)}/telemetry`;
@@ -254,14 +257,22 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
   const paged = view === "traces" ? traces : view === "metrics" ? metrics : view === "errors" ? errors : null;
   const checkingMore = !!paged?.checkingMore;
   const filters = [
-    { ariaLabel: "Telemetry source", value: scope, options: [{ value: "", label: "All sources" }, ...sourceOptions.map(value => ({ value, label: signalLabel(value) }))], onChange: setScope },
-    { ariaLabel: "Environment", value: environment, options: [{ value: "", label: "All environments" }, ...environmentOptions.map(value => ({ value, label: value }))], onChange: setEnvironment },
+    { label: "Source", ariaLabel: "Telemetry source", value: scope, options: [{ value: "", label: "All" }, ...sourceOptions.map(value => ({ value, label: signalLabel(value) }))], onChange: setScope },
+    { label: "Environment", ariaLabel: "Environment", value: environment, options: [{ value: "", label: "All" }, ...environmentOptions.map(value => ({ value, label: value }))], onChange: setEnvironment },
     ...((view === "traces" || view === "incidents") ? [{
-      ariaLabel: "Status", value: statuses[view], options: statusOptions[view],
+      label: "Status", ariaLabel: "Status", value: statuses[view], options: statusOptions[view],
       onChange: (value: string) => setStatuses(previous => ({ ...previous, [view]: value })),
     }] : []),
-    ...(view === "traces" ? [{ ariaLabel: "Minimum duration", value: duration, options: durationOptions, onChange: setDuration }] : []),
+    ...(view === "traces" ? [{ label: "Duration", ariaLabel: "Minimum duration", value: duration, options: durationOptions, onChange: setDuration }] : []),
   ];
+  const appliedService = serviceQuery.trim();
+  // A set filter joins the row as its own picker; clearing it there removes the picker, so focus moves to Filters.
+  const setFilters = [...filters, { ariaLabel: "Service", value: appliedService, onChange: setService,
+    options: [{ value: "", label: "Any" }, { value: appliedService, label: appliedService }] }]
+    .filter(filter => filter.value).map(filter => ({ ...filter, onChange: (value: string) => {
+      filter.onChange(value);
+      if (!value) requestAnimationFrame(() => filtersButton.current?.focus({ preventScroll: true }));
+    } }));
   const fixedWindow = !!(route.start && route.end);
 
   return <ReorderablePanels hidden={!active} scope={`signals:${orgId}`} className="signals-panels">
@@ -277,9 +288,12 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
                 ...(view !== "incidents" ? [{ ariaLabel: "Time range", value: range, options: ranges, onChange: (value: string) => {
                   setRange(value); setDetailTimes(signalWindow(Number(value)));
                 } }] : []),
-                ...filters,
+                ...setFilters,
               ]}
-              actions={<Input aria-label="Service" placeholder="Service" className="signal-service-input" value={service} maxLength={128} onChange={event => setService(event.target.value)} />}
+              actions={<ListDisplay title="Filters" icon={ListFilter} triggerRef={filtersButton} sections={filters}>
+                <Field><FieldLabel htmlFor="signal-service">Service</FieldLabel>
+                  <Input id="signal-service" value={service} maxLength={128} onChange={event => setService(event.target.value)} /></Field>
+              </ListDisplay>}
             />,
         }}>
           {view === "alerts" ? accessible && project ? <Alerts projectId={project} initial={alertDraft}
