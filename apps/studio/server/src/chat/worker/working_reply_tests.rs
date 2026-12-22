@@ -248,6 +248,73 @@ where
 
 type RecordedCalls = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
 
+/// A long answer shrank to its first 240 characters once a decision card followed it (Foundry,
+/// 22 Dec). The message that replaces the streamed text holds every word of it.
+#[tokio::test]
+async fn a_finished_answer_above_a_card_keeps_every_word() {
+    let calls: RecordedCalls = Arc::default();
+    let log = calls.clone();
+    let router = Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+        let log = log.clone();
+        async move {
+            let fields = url::form_urlencoded::parse(body.as_bytes())
+                .into_owned()
+                .collect();
+            log.lock().unwrap().push((uri.path().to_owned(), fields));
+            Json(json!({"ok":true,"messages":[]}))
+        }
+    });
+    let card = json!({
+        "kind": "decision",
+        "title": "Signals alert rules",
+        "link": {"url": "https://studio.example/k/1", "label": "Open in Hamster"},
+        "data": {"standing": "accepted", "path": "decisions/signals-alert-rules.md"}
+    });
+    let blocks = crate::chat::card_render::chief_reply_card_blocks(&card, None).unwrap();
+    let answer = "Three places to read from: **Platform Operations** (the vocabulary and the \
+                  incident threads), **System** (the decisions and changes that built the \
+                  alerting), and **Platform** (where hundreds of incident threads have been filed \
+                  from this mechanism).\n\n\
+                  **When you are told**\n\n\
+                  - A production incident sends one direct message to each admin.\n\
+                  - A development incident stays on the Signals page.\n\n\
+                  An admin can mute an error type for 1, 7 or 30 days.";
+    with_mock_slack_api(router, || async {
+        let text = crate::chat::card_render::compact_lead_for_card(answer, &card, &blocks);
+        let (first, rest) = streaming::parts(&text, "https://studio.example");
+        assert!(rest.is_empty());
+        post_ask(
+            &test_slack_install(),
+            Some(streaming::Edit {
+                ts: "1700.2",
+                conversation_url: None,
+            }),
+            "D_TEST",
+            "1700.1",
+            &first,
+            &[],
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+    let calls = calls.lock().unwrap();
+    let (_, sent) = calls
+        .iter()
+        .find(|(path, _)| path == "/chat.update")
+        .expect("the finished answer replaces the draft");
+    let blocks: Value = serde_json::from_str(&sent["blocks"]).unwrap();
+    println!("SENT {blocks}");
+    let shown = blocks.to_string();
+    for word in answer.split_whitespace() {
+        assert!(shown.contains(word), "{word} is missing: {shown}");
+    }
+}
+
 #[tokio::test]
 async fn streaming_stop_clears_working_status_on_completion_failure_and_cancellation() {
     let calls: RecordedCalls = Arc::default();

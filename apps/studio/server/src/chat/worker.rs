@@ -4779,7 +4779,9 @@ async fn process_answer(state: &AppState, row: sqlx::postgres::PgRow) -> AppResu
                     raw_text
                 };
             let text = match (chief_card.as_ref(), card_for_reply) {
-                (Some(_), Some(card)) => super::card_render::compact_lead_for_card(&raw_text, card),
+                (Some((_, blocks)), Some(card)) => {
+                    super::card_render::compact_lead_for_card(&raw_text, card, blocks)
+                }
                 _ => raw_text,
             };
             let reply_action = if picker.is_some() || chief_card.is_some() {

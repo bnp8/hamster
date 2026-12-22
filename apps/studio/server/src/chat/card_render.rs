@@ -1828,122 +1828,78 @@ pub fn chief_reply_card_blocks(
     }
 }
 
-/// The first sentence of `text`, or all of it. A stop ends a sentence only before a space and
-/// outside a Markdown link, so an address or a link's title is never cut.
-fn first_sentence(text: &str) -> &str {
-    // Open brackets, then whether an address `(…)` or a Slack link `<https://…|title>` is open.
-    let (mut label, mut address, mut angle) = (0usize, false, false);
-    let mut chars = text.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        let next = chars.peek().map(|(_, c)| *c);
-        match c {
-            '[' => label += 1,
-            ']' => {
-                label = label.saturating_sub(1);
-                address = label == 0 && next == Some('(');
+/// The rows and fields a card shows a reader, as plain words. Button labels are not among them.
+fn shown_rows(blocks: &[Value]) -> HashSet<String> {
+    blocks
+        .iter()
+        .filter_map(|block| block["text"]["text"].as_str())
+        .flat_map(str::lines)
+        .flat_map(|row| {
+            let mut plain = String::new();
+            for (at, part) in row.split('<').enumerate() {
+                // A link's address is not text the reader sees.
+                let link = (at > 0 && part.starts_with("http")).then(|| part.split_once('|'));
+                plain.push_str(link.flatten().map_or(part, |(_, label)| label));
             }
-            ')' => address = false,
-            '<' => angle = text[at..].starts_with("<http"),
-            '>' => angle = false,
-            '.' | '!' | '?'
-                if label == 0
-                    && !address
-                    && !angle
-                    && next.is_none_or(char::is_whitespace) =>
-            {
-                return text[..=at].trim();
+            let mut rows = vec![plain_words(&plain)];
+            for field in plain.split(" · ").flat_map(|field| field.split(" — *")) {
+                rows.push(plain_words(field));
             }
-            _ => {}
-        }
-    }
-    text
+            rows
+        })
+        .collect()
 }
 
-/// Compacts Chief's prose lead-in when a native Slack Block Kit card renders directly below it,
-/// avoiding double-verbosity where Chief repeats every card field (`Title:`, `Standing:`, `Why:`,
-/// `Path:`, or bulleted item dumps) verbatim above the card.
-///
-/// Short replies (<= 240 chars, single paragraph, no bullet lists) are returned unchanged.
-pub(crate) fn compact_lead_for_card(text: &str, card: &Value) -> String {
+/// The words of `text` in order, without case, marks or punctuation.
+fn plain_words(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Drops the lines of Chief's reply that the native Slack card right below it already shows
+/// (`Title:`, `Standing:`, `Why:`, `Path:`, or a list of the card's items). A line goes only when
+/// it says exactly what a row or field of the card says. A reply that says more than one line of
+/// its own stays whole: it replaces the text the person watched arrive.
+pub(crate) fn compact_lead_for_card(text: &str, card: &Value, blocks: &[Value]) -> String {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let has_list_or_fields = trimmed.lines().any(|line| {
-        let l = line.trim_start();
-        l.starts_with("- ")
-            || l.starts_with("* ")
-            || l.starts_with("• ")
-            || l.starts_with("**Title:")
-            || l.starts_with("**Standing:")
-            || l.starts_with("**Why:")
-            || l.starts_with("**Path:")
-            || l.starts_with("**Status:")
-            || l.starts_with("Title:")
-            || l.starts_with("Standing:")
-            || l.starts_with("Why:")
-            || l.starts_with("Path:")
-    });
-    let card_title = non_empty_str(&card["title"]).unwrap_or_default();
-    let repeats_title = card_title.len() >= 12
-        && trimmed
-            .to_ascii_lowercase()
-            .contains(&card_title.to_ascii_lowercase());
-    let multi_paragraph = trimmed.contains("\n\n");
-
-    if trimmed.chars().count() <= 240 && !has_list_or_fields && !multi_paragraph {
-        return trimmed.to_owned();
-    }
-    if !has_list_or_fields && !repeats_title {
-        return trimmed.to_owned();
-    }
-
-    // Extract the first non-empty lead line (skipping markdown heading markers or field dumps).
-    let first_line = trimmed
+    let rows = shown_rows(blocks);
+    let repeats = |line: &str| {
+        let said = plain_words(line);
+        !said.is_empty()
+            && (rows.contains(&said)
+                || line.split_once(':').is_some_and(|(field, value)| {
+                    let field = plain_words(field);
+                    ["title", "standing", "status", "why", "path"].contains(&field.as_str())
+                        && rows.contains(&plain_words(value))
+                }))
+    };
+    let lines: Vec<&str> = trimmed
         .lines()
         .map(str::trim)
-        .find(|line| {
-            !line.is_empty()
-                && !line.starts_with("- ")
-                && !line.starts_with("* ")
-                && !line.starts_with("• ")
-                && !line.starts_with("**Title:")
-                && !line.starts_with("**Standing:")
-                && !line.starts_with("**Why:")
-                && !line.starts_with("**Path:")
-                && !line.starts_with("Title:")
-                && !line.starts_with("Standing:")
-        })
-        .map(|line| line.trim_start_matches('#').trim())
-        .filter(|line| !line.is_empty());
-
-    if let Some(lead) = first_line {
-        // Keep up to the first sentence when the first paragraph is itself long.
-        let candidate = if lead.chars().count() > 220 {
-            first_sentence(lead)
-        } else {
-            lead
-        };
-        // A cut link opens nothing, so a lead with one stays whole.
-        if candidate.contains("://") {
-            return candidate.to_owned();
-        }
-        return plain_text_cut(candidate, 240);
-    }
-
-    match card
-        .get("kind")
-        .and_then(Value::as_str)
-        .and_then(CardKind::parse)
-    {
-        Some(CardKind::Decision) => "Here's the decision:".to_owned(),
-        Some(CardKind::Decisions) => "Here are the decisions:".to_owned(),
-        Some(CardKind::Thread) => "Here's the thread:".to_owned(),
-        Some(CardKind::Threads) => "Here are the threads:".to_owned(),
-        Some(CardKind::Change) => "Here's the change:".to_owned(),
-        Some(CardKind::Guidance) => "Here's the project guidance:".to_owned(),
-        Some(CardKind::Message) => "Here's the message:".to_owned(),
-        _ => plain_text_cut(trimmed, 240),
+        .filter(|line| !line.is_empty())
+        .collect();
+    let own: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| !repeats(line))
+        .collect();
+    match own[..] {
+        _ if lines.len() < 2 => trimmed.to_owned(),
+        [lead] => lead.trim_start_matches('#').trim().to_owned(),
+        [] => match card["kind"].as_str().and_then(CardKind::parse) {
+            Some(CardKind::Decision) => "Here's the decision:".to_owned(),
+            Some(CardKind::Decisions) => "Here are the decisions:".to_owned(),
+            Some(CardKind::Thread) => "Here's the thread:".to_owned(),
+            Some(CardKind::Threads) => "Here are the threads:".to_owned(),
+            Some(CardKind::Change) => "Here's the change:".to_owned(),
+            Some(CardKind::Guidance) => "Here's the project guidance:".to_owned(),
+            Some(CardKind::Message) => "Here's the message:".to_owned(),
+            _ => trimmed.to_owned(),
+        },
+        _ => trimmed.to_owned(),
     }
 }
 
@@ -2529,29 +2485,85 @@ mod tests {
     fn compact_lead_for_card_trims_verbose_field_dumps_and_preserves_concise_replies() {
         let card = json!({
             "kind": "decision",
-            "title": "Chief answers records questions from one ranked search"
+            "title": "Chief answers records questions from one ranked search",
+            "link": {"url": "https://foundry.tryhamster.com/k/1", "label": "Open in Hamster"},
+            "data": {
+                "standing": "proposed",
+                "path": "decisions/chief-ranked-search.md",
+                "rationale": "A 5-day onboarding summary took 9 min."
+            }
         });
+        let blocks = decision_card_blocks(&card, None).unwrap();
+        let compact = |text: &str| compact_lead_for_card(text, &card, &blocks);
         let short = "Here's Max's open search-ranking proposal — ready for your decision:";
-        assert_eq!(compact_lead_for_card(short, &card), short);
+        assert_eq!(compact(short), short);
 
-        let wall = "Here is the proposed decision from Max on ranked search:\n\n**Title:** Chief answers records questions from one ranked search\n**Standing:** Proposed\n**Why:** A 5-day onboarding summary took 9 min.\n**Path:** decisions/chief-ranked-search.md";
+        let fields = "**Title:** Chief answers records questions from one ranked search\n**Standing:** Proposed\n**Why:** A 5-day onboarding summary took 9 min.\n**Path:** decisions/chief-ranked-search.md";
+        let wall = format!("Here is the proposed decision from Max on ranked search:\n\n{fields}");
         assert_eq!(
-            compact_lead_for_card(wall, &card),
+            compact(&wall),
             "Here is the proposed decision from Max on ranked search:"
         );
+        assert_eq!(compact(fields), "Here's the decision:");
+
+        // The card's own words in another order can say the opposite, and "Read proposal" is a
+        // button, not something the card says.
+        for said in [
+            "**Why:** A 9 min. onboarding summary took 5-day.",
+            "- Read proposal",
+        ] {
+            let reply = format!("Two things to know:\n\n{said}");
+            assert_eq!(compact(&reply), reply);
+        }
 
         // The Foundry reply that ended at "https://foundry.".
         let link = "[Send the Platform dashboard's errors, traces and logs to Hamster. All of them](https://foundry.tryhamster.com/projects/00000000-0000-0000-0000-000000000001/threads/00000000-0000-0000-0000-000000000002)";
-        let saved = format!("Saved to **Platform** — thread: {link}. It has not started.\n\n- one\n- two");
-        assert_eq!(
-            compact_lead_for_card(&saved, &card),
-            format!("Saved to **Platform** — thread: {link}.")
+        let saved =
+            format!("Saved to **Platform** — thread: {link}. It has not started.\n\n- one\n- two");
+        assert_eq!(compact(&saved), saved);
+    }
+
+    /// The Foundry answer of 22 Dec that ended at "filed from this me…": Chief had opened a
+    /// decision on the way, so its card followed an answer about something wider.
+    #[test]
+    fn an_answer_that_says_more_than_its_card_stays_whole() {
+        let card = json!({
+            "kind": "decision",
+            "title": "Signals alert rules",
+            "link": {"url": "https://foundry.tryhamster.com/k/1", "label": "Open in Hamster"},
+            "data": {"standing": "accepted"}
+        });
+        let blocks = decision_card_blocks(&card, None).unwrap();
+        let answer = format!(
+            "Three places to read from: {}.\n\n**How you're told**\n\n- One direct message per incident\n- Signals alert rules is accepted",
+            "**Platform Operations** (the vocabulary and the incident threads), ".repeat(5)
         );
-        for whole in [
-            "Saved as [Fix [auth] login. Retry](https://a.example/t).",
-            "Saved as <https://a.example/t|Fix login. Retry>.",
-        ] {
-            assert_eq!(first_sentence(&format!("{whole} Next. Then more.")), whole);
+        assert_eq!(compact_lead_for_card(&answer, &card, &blocks), answer);
+
+        // A list card shows its first rows only; a longer list keeps the rest.
+        let items: Vec<Value> = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"]
+            .iter()
+            .map(|title| json!({"title": title, "standing": "proposed"}))
+            .collect();
+        let list = |count: usize| {
+            json!({
+                "kind": "decisions",
+                "title": "Decisions",
+                "link": {"url": "https://foundry.tryhamster.com/k", "label": "Open in Hamster"},
+                "data": {"items": items[..count], "total": count}
+            })
+        };
+        let said = |count: usize| {
+            let rows: Vec<String> = items[..count]
+                .iter()
+                .map(|item| format!("- {} · Proposed", item["title"].as_str().unwrap()))
+                .collect();
+            format!("These wait for you:\n\n{}", rows.join("\n"))
+        };
+        for (count, kept) in [(3, "These wait for you:".to_owned()), (6, said(6))] {
+            let card = list(count);
+            let blocks = chief_reply_card_blocks(&card, None).unwrap();
+            assert_eq!(compact_lead_for_card(&said(count), &card, &blocks), kept);
         }
     }
 
