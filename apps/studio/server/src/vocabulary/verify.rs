@@ -1315,7 +1315,8 @@ fn folder_name(
 }
 
 /// A new or changed definition must be supported by the cited evidence (or the code's
-/// identifiers), and no text may read as an instruction.
+/// identifiers), and no text may read as an instruction. Everyone who reads the project reads
+/// the definition, so a person's private message supports none of it, whoever else uses the name.
 fn check_text(
     at: &str,
     spec: &TermSpec,
@@ -1337,6 +1338,7 @@ fn check_text(
     }
     let evidence = cited
         .iter()
+        .filter(|e| !e.private)
         .map(|e| e.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
@@ -1573,6 +1575,52 @@ mod tests {
         .unwrap();
         assert_eq!(done.outcomes.len(), 1);
         assert!(done.held.is_empty());
+    }
+
+    #[test]
+    fn a_private_message_supports_no_definition_even_when_the_code_uses_the_name() {
+        let private = evidence("A brief is our quiet plan for buying Acme.", true);
+        let shared = evidence("A brief is the plan for one piece of work.", false);
+        let mut task = current("Task", &[], Origin::Learned);
+        task.spec.represents = vec!["table:tasks".into()];
+        let id = task.id;
+        let ctx = ctx(vec![private.clone(), shared.clone()], vec![task]);
+        let quiet = "Our quiet plan for buying Acme.";
+        for cited in [vec![&private], vec![&private, &shared]] {
+            assert_eq!(
+                codes(verify(
+                    &ctx,
+                    &proposal(vec![create("Brief", &[], quiet, &cited)])
+                )),
+                vec!["unsupported_definition"]
+            );
+        }
+        let revised = Operation::ReviseTerm {
+            target: id,
+            expected_sha: "sha".into(),
+            patch: Patch {
+                definition: Some(quiet.into()),
+                ..Patch::default()
+            },
+            evidence: vec![private.id],
+            links: Vec::new(),
+        };
+        assert_eq!(
+            codes(verify(&ctx, &proposal(vec![revised]))),
+            vec!["unsupported_definition"]
+        );
+        // The same name is learned with what shared text says about it.
+        let done = verify(
+            &ctx,
+            &proposal(vec![create(
+                "Brief",
+                &[],
+                "The plan for one piece of work.",
+                &[&private, &shared],
+            )]),
+        )
+        .unwrap();
+        assert_eq!(done.outcomes.len(), 1);
     }
 
     fn ctx_with(evidence: Vec<Evidence>) -> RunContext {

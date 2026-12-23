@@ -92,7 +92,8 @@ A brand-new name that only private or agent-written evidence uses is held until 
 a person's own shared words or an accepted document uses it; when a person later writes a
 held name, its evidence is read again. A new term that only names a code folder
 ("Discovery" for `discovery/`) is dropped as `folder_name` unless prose uses the name and its
-definition says what the concept is rather than where it lives.
+definition says what the concept is rather than where it lives. A definition is supported by
+shared evidence only: a private message can bring a name, not what a definition says.
 
 Every project starts with seed terms Brief, Spec, Plan, Task and Release, applied by the
 loop for projects that have none.
