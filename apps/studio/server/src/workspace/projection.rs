@@ -778,7 +778,7 @@ async fn project_thread_inner(state: &AppState, actor: Uuid, id: Uuid) -> AppRes
     let origin_fut = Box::pin(readable_origin(state, actor, org, origin_row));
     let local_sessions_fut = Box::pin(super::join::local_sessions(&state.pool, org, id));
     let media_fut = Box::pin(async {
-        let items = crate::media::thread_media(state, id).await?;
+        let items = crate::media::thread_media(state, actor, org, id).await?;
         if items.is_empty() {
             return Ok::<_, AppError>((items, Vec::new()));
         }

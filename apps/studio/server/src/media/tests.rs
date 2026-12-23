@@ -628,7 +628,7 @@ async fn postgres_composer_media_attach_with_their_message_and_reach_the_agent_a
         let pending = attach_to_message(&state, &mut *pool.acquire().await?, owner, thread_id, &[item.id]).await;
         assert!(matches!(&pending, Err(AppError::Invalid(m)) if m.contains("still uploading")), "{pending:?}");
         let item = finish(&state, item.id, owner, shot).await?;
-        assert!(thread_media(&state, thread_id).await?.is_empty(), "nothing shows before the message");
+        assert!(thread_media(&state, owner, org, thread_id).await?.is_empty(), "nothing shows before the message");
         let foreign = attach_to_message(&state, &mut *pool.acquire().await?, outsider, thread_id, &[item.id]).await;
         assert!(matches!(&foreign, Err(AppError::Invalid(m)) if m.contains("missing")), "{foreign:?}");
 
@@ -638,7 +638,7 @@ async fn postgres_composer_media_attach_with_their_message_and_reach_the_agent_a
             attach_to_message(&state, &mut tx, owner, thread_id, &[item.id]).await?;
             tx.commit().await?;
         }
-        let listed = thread_media(&state, thread_id).await?;
+        let listed = thread_media(&state, owner, org, thread_id).await?;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["id"], json!(item.id));
         assert_eq!(listed[0]["source"], "composer");
@@ -679,3 +679,6 @@ mod delivery_db;
 
 #[path = "chief_layout_tests.rs"]
 mod chief_layout_db;
+
+#[path = "sent_tests.rs"]
+mod sent_db;
