@@ -1,0 +1,184 @@
+//! What some reader of the project may not read teaches it nothing: neither before nor after
+//! the access was narrowed.
+use super::*;
+
+impl World {
+    async fn publish(&self, operation: &str, documents: &[(Uuid, &str)]) -> anyhow::Result<()> {
+        let files = documents
+            .iter()
+            .map(|(id, text)| {
+                (
+                    *id,
+                    format!("notes/{id}.md"),
+                    format!("---\ntype: note\ntitle: \"Note {id}\"\n---\n{text}\n"),
+                )
+            })
+            .collect();
+        knowledge_files::apply_system(
+            &self.state,
+            self.project,
+            self.alice,
+            operation,
+            files,
+            &Storage::configured()?,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A document's own access record, under its project or a thread.
+    async fn place(&self, document: Uuid, parent: Uuid) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO resources(id,org_id,project_id,parent_id,kind,creator_id,data) VALUES($1,$2,$3,$4,'document',$5,'{\"format\":\"okf\",\"deleted\":false}')")
+            .bind(document).bind(self.org).bind(self.project).bind(parent).bind(self.alice)
+            .execute(&self.state.pool).await?;
+        Ok(())
+    }
+
+    /// A titled thread and its conversation.
+    async fn titled(&self, title: &str) -> anyhow::Result<(Uuid, Uuid)> {
+        let conversation = self.conversation(self.alice, true).await?;
+        let thread: Uuid =
+            sqlx::query_scalar("SELECT thread_id FROM agent_conversations WHERE id=$1")
+                .bind(conversation)
+                .fetch_one(&self.state.pool)
+                .await?;
+        sqlx::query("INSERT INTO workspace_threads(id,title,brief) VALUES($1,$2,'A brief.')")
+            .bind(thread)
+            .bind(title)
+            .execute(&self.state.pool)
+            .await?;
+        Ok((thread, conversation))
+    }
+
+    async fn comment(
+        &self,
+        thread: Option<Uuid>,
+        document: Option<Uuid>,
+        body: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO thread_activity(org_id,project_id,thread_id,actor_id,kind,subject_kind,subject_id,body,operation_id) VALUES($1,$2,$3,$4,'comment',$5,$6,$7,$8)")
+            .bind(self.org).bind(self.project).bind(thread).bind(self.alice)
+            .bind(document.map(|_| "document")).bind(document.map(|id| id.to_string()))
+            .bind(body).bind(format!("comment-{}", Uuid::new_v4()))
+            .execute(&self.state.pool).await?;
+        Ok(())
+    }
+
+    async fn refuse(&self, resource: Uuid, user: Uuid) -> anyhow::Result<()> {
+        let refused = sqlx::query("INSERT INTO authz_grants(id,org_id,resource_id,subject_type,subject_id,role_id,effect) SELECT $1,$2,$3,'user',$4,id,'deny' FROM authz_roles WHERE org_id=$2 AND 'read'=ANY(actions) ORDER BY id LIMIT 1")
+            .bind(Uuid::new_v4()).bind(self.org).bind(resource).bind(user)
+            .execute(&self.state.pool).await?;
+        anyhow::ensure!(refused.rows_affected() == 1, "a role that can read");
+        Ok(())
+    }
+
+    /// The recorded text that is still kept.
+    async fn kept(&self) -> anyhow::Result<String> {
+        let kept: Vec<String> = sqlx::query_scalar(
+            "SELECT excerpt FROM vocabulary_evidence WHERE project_id=$1 AND excerpt IS NOT NULL",
+        )
+        .bind(self.project)
+        .fetch_all(&self.state.pool)
+        .await?;
+        Ok(kept.join("\n"))
+    }
+}
+
+const CLOSED: [&str; 9] = [
+    "Heronry", "Kestrel", "Osprey", "Bittern", "Plover", "Curlew", "Dunlin", "Avocet", "Godwit",
+];
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_learns_nothing_from_what_a_reader_may_not_read()
+-> anyhow::Result<()> {
+    isolated("vocabulary_closed", |w| async move {
+        let (open, refused, on_thread, on_private) =
+            (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        w.publish("first", &[
+            (open, "The Lantern shows open work."),
+            (refused, "The Heronry holds the first plan."),
+            (on_thread, "The Kestrel holds the second plan."),
+            (on_private, "The Osprey holds the third plan."),
+        ]).await?;
+        let (thread, conversation) = w.titled("The Bittern title").await?;
+        let (private, _) = w.titled("The Plover title").await?;
+        let (shared_thread, shared_conversation) = w.titled("The Beacon title").await?;
+        for (document, parent) in [
+            (open, w.project),
+            (refused, w.project),
+            (on_thread, thread),
+            (on_private, private),
+        ] {
+            w.place(document, parent).await?;
+        }
+        w.comment(None, Some(refused), "The Curlew is on the refused document.").await?;
+        w.comment(Some(thread), None, "The Dunlin is on the refused thread.").await?;
+        w.comment(Some(shared_thread), Some(open), "The Harbour is on open work.").await?;
+        w.say(w.alice, conversation, "The Avocet is said on the refused thread.").await?;
+        w.say(w.alice, shared_conversation, "The Pier is said on open work.").await?;
+        evidence::record(
+            &w.state, w.org, w.project, evidence::Source::Delivery,
+            &format!("delivery:{thread}/done"), None, "Godwit: what the delivery built.",
+        ).await?;
+        let shared_words = ["Lantern", "Beacon", "Harbour", "Pier"];
+
+        // While every reader may read all of it, all of it is recorded.
+        record::sweep(&w.state, w.org, w.project).await?;
+        let kept = w.kept().await?;
+        for word in CLOSED.iter().chain(&shared_words) {
+            assert!(kept.contains(word), "{word} is recorded: {kept}");
+        }
+
+        // Access is narrowed after a run took the text and before the run reads it.
+        let run = w.claim().await?;
+        w.refuse(refused, w.bob).await?;
+        w.refuse(thread, w.bob).await?;
+        sqlx::query("UPDATE resources SET private=true WHERE id=$1")
+            .bind(private).execute(&w.state.pool).await?;
+        let snapshot = w.snapshot(run.id).await?.to_string();
+        let kept = w.kept().await?;
+        for word in CLOSED {
+            assert!(!snapshot.contains(word), "{word} is not shown to the run: {snapshot}");
+            assert!(!kept.contains(word), "the text with {word} is deleted: {kept}");
+        }
+        for word in shared_words {
+            assert!(snapshot.contains(word), "{word} is shown to the run: {snapshot}");
+        }
+        let withdrawn: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM vocabulary_evidence WHERE project_id=$1 AND state='revoked' AND excerpt IS NULL",
+        ).bind(w.project).fetch_one(&w.state.pool).await?;
+        assert_eq!(withdrawn, CLOSED.len() as i64);
+
+        // What is written there later is not recorded; what is written on open work still is.
+        w.say(w.alice, conversation, "The Whimbrel is said later.").await?;
+        w.comment(Some(thread), None, "The Whimbrel is a later comment.").await?;
+        w.comment(None, Some(on_private), "The Whimbrel is on a private thread's document.").await?;
+        w.comment(Some(shared_thread), None, "The Jetty is a later comment.").await?;
+        sqlx::query("UPDATE workspace_threads SET title='The Whimbrel title' WHERE id=ANY($1)")
+            .bind(vec![thread, private]).execute(&w.state.pool).await?;
+        sqlx::query("UPDATE resources SET updated_at=now() WHERE id=ANY($1)")
+            .bind(vec![thread, private]).execute(&w.state.pool).await?;
+        w.publish("second", &[
+            (refused, "The Whimbrel holds the first plan."),
+            (on_private, "The Whimbrel holds the third plan."),
+            (open, "The Quay shows open work."),
+        ]).await?;
+        record::sweep(&w.state, w.org, w.project).await?;
+        let kept = w.kept().await?;
+        assert!(!kept.contains("Whimbrel"), "{kept}");
+        assert!(kept.contains("Jetty") && kept.contains("Quay"), "{kept}");
+
+        // Nor does it confirm a name from a private conversation.
+        let graph = knowledge_files::system_graph(&w.state, w.project).await?;
+        for (name, confirmed) in [("Whimbrel", false), ("Kestrel", false), ("Quay", true), ("Jetty", true)] {
+            assert_eq!(
+                corroborated(&w.state, w.project, &graph, &[name.to_owned()]).await?,
+                confirmed,
+                "{name}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}

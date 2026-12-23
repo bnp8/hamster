@@ -59,6 +59,10 @@ its watermarks: at most 100 new items per sweep, never filling the pending cap p
 people's messages keep room. Text already captured is not captured again. A document that
 leaves the current knowledge (retired, rejected or removed) has its evidence withdrawn.
 
+Everyone who reads a project reads its terms, so a run learns only from what all of them may
+read. A thread or document that is private or refused to someone, and what is written on it, is
+not captured; when access is narrowed later, text already captured from it is withdrawn.
+
 A run leases up to 20 evidence items: shared items, plus at most one author's private
 items, and runs in that author's isolated `vocabulary-dream:<project>` conversation. The
 agent reads `vocabulary_dream_snapshot`, proposes once with

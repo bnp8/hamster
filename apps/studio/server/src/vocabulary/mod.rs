@@ -11,6 +11,7 @@ pub mod record;
 mod review;
 pub mod seed;
 pub mod settings;
+mod shared;
 pub mod status;
 pub mod terminology;
 pub mod terms;
@@ -643,19 +644,23 @@ async fn corroborated(
     if names.iter().any(|n| inventories.iter().any(|i| i.names(n))) {
         return Ok(true);
     }
+    let closed = shared::closed(&state.pool, project).await?;
     let documents = graph.nodes.values().filter(|n| {
-        !n.concept
-            .as_ref()
-            .is_some_and(|c| crate::knowledge_files::okf::is_term(&c.kind))
+        !closed.contains(&n.id)
+            && !n
+                .concept
+                .as_ref()
+                .is_some_and(|c| crate::knowledge_files::okf::is_term(&c.kind))
     });
     for node in documents {
         if names.iter().any(|n| verify::phrase_in(&node.content, n)) {
             return Ok(true);
         }
     }
-    let shared: Vec<String> = sqlx::query_scalar("SELECT excerpt FROM vocabulary_evidence WHERE project_id=$1 AND NOT private AND excerpt IS NOT NULL ORDER BY captured_at DESC LIMIT 500")
+    shared::withdraw(&state.pool, project, &closed).await?;
+    let messages: Vec<String> = sqlx::query_scalar("SELECT excerpt FROM vocabulary_evidence WHERE project_id=$1 AND NOT private AND excerpt IS NOT NULL ORDER BY captured_at DESC LIMIT 500")
         .bind(project).fetch_all(&state.pool).await?;
-    Ok(shared
+    Ok(messages
         .iter()
         .any(|text| names.iter().any(|n| verify::phrase_in(text, n))))
 }

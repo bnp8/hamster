@@ -130,7 +130,7 @@ async fn try_capture_message(
     // human message in a project thread is shared, whoever in the project wrote it. Studio's
     // isolated conversations and private threads are never captured.
     let row = sqlx::query(
-        "SELECT c.project_id,c.thread_id IS NULL AS personal FROM agent_conversations c JOIN resources r ON r.id=c.id \
+        "SELECT c.project_id,c.thread_id,c.thread_id IS NULL AS personal FROM agent_conversations c JOIN resources r ON r.id=c.id \
          WHERE c.id=$1 AND c.org_id=$2 AND c.project_id IS NOT NULL \
          AND NOT c.isolated AND c.application_id='system-agent' \
          AND NOT EXISTS(SELECT 1 FROM team_work w WHERE w.conversation_id=c.id) \
@@ -144,6 +144,13 @@ async fn try_capture_message(
     .await?;
     let Some(row) = row else { return Ok(()) };
     let project: Uuid = row.get("project_id");
+    if let Some(thread) = row.get::<Option<Uuid>, _>("thread_id")
+        && super::shared::closed(&state.pool, project)
+            .await?
+            .contains(&thread)
+    {
+        return Ok(());
+    }
     let source = if row.get::<bool, _>("personal") {
         Source::Personal
     } else {

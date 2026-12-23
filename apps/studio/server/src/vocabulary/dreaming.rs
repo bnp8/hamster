@@ -9,7 +9,7 @@
 //! that author's private items (plus shared ones) and runs in the author's own run
 //! conversation.
 use super::{
-    code_runs, evidence, inventory, review, settings,
+    code_runs, evidence, inventory, review, settings, shared,
     terms::{self, Applied, Suppression},
     verify::{self, Current, Evidence, Neighbour, Proposal, REVIEW_SLICE, RunContext},
 };
@@ -723,6 +723,8 @@ pub(super) async fn context(
     review: &[Uuid],
     run_id: Uuid,
 ) -> AppResult<(RunContext, Arc<knowledge_files::graph::Graph>)> {
+    let closed = shared::closed(&state.pool, project).await?;
+    shared::withdraw(&state.pool, project, &closed).await?;
     let rows = sqlx::query("SELECT id,source,reference,private,author_id,excerpt FROM vocabulary_evidence WHERE run_id=$1 AND state='claimed' AND excerpt IS NOT NULL ORDER BY captured_at,id")
         .bind(run_id).fetch_all(&state.pool).await?;
     let evidence: Vec<Evidence> = rows
@@ -911,9 +913,11 @@ pub(super) async fn context(
             .nodes
             .values()
             .filter(|n| {
-                n.concept.as_ref().is_some_and(|c| {
-                    !knowledge_files::okf::is_term(&c.kind) && c.status == Some(Status::Accepted)
-                })
+                !closed.contains(&n.id)
+                    && n.concept.as_ref().is_some_and(|c| {
+                        !knowledge_files::okf::is_term(&c.kind)
+                            && c.status == Some(Status::Accepted)
+                    })
             })
             .map(|n| n.content.clone())
             .collect();
@@ -976,7 +980,14 @@ const NEIGHBOUR_PROJECTS: i64 = 10;
 const NEIGHBOUR_TERMS: usize = 50;
 
 /// Evidence references a person or the record can withdraw (code anchors cannot).
-const WITHDRAWABLE: [&str; 5] = ["message:", "comment:", "document:", "thread:", "change:"];
+const WITHDRAWABLE: [&str; 6] = [
+    "message:",
+    "comment:",
+    "document:",
+    "thread:",
+    "change:",
+    "delivery:",
+];
 /// Shared person-written excerpts read as corroboration beyond the leased batch.
 const CORROBORATING: i64 = 500;
 
