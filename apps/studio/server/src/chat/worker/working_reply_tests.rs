@@ -248,71 +248,100 @@ where
 
 type RecordedCalls = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
 
-/// A long answer shrank to its first 240 characters once a decision card followed it (Foundry,
-/// 22 Dec). The message that replaces the streamed text holds every word of it.
-#[tokio::test]
-async fn a_finished_answer_above_a_card_keeps_every_word() {
-    let calls: RecordedCalls = Arc::default();
-    let log = calls.clone();
+/// A finished answer lost words when a card followed it (Foundry, 22 Dec): it was shortened to
+/// what the card was thought not to say, before the card was in Slack. Each answer now reaches the
+/// thread as Chief wrote it, whatever the card says and whether or not Slack takes the card.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL; local Slack/Adam HTTP fixtures and isolated PostgreSQL"]
+fn postgres_slack_answer_above_a_card_keeps_every_word() -> anyhow::Result<()> {
+    on_large_stack(answers_above_a_card)
+}
+
+async fn answers_above_a_card() -> anyhow::Result<()> {
+    const LONG: &str = "Three places to read from: **Platform Operations** (the vocabulary and the incident threads), **System** (the decisions and changes that built the alerting), and **Platform** (where hundreds of incident threads have been filed from this mechanism).\n\n**When you are told**\n\n- A production incident sends one direct message to each admin.\n- A development incident stays on the Signals page.";
+    // (what the answer does, the answer, whether Slack takes the card)
+    let cases = [
+        ("says more than the card", LONG, true),
+        (
+            "differs from the card by one mark",
+            "Budget guidance:\nIncrease capacity by 10%.",
+            true,
+        ),
+        (
+            "gives the standing as the title",
+            "Two fields:\n**Title:** Proposed\n**Standing:** Raise the budget",
+            true,
+        ),
+        (
+            "repeats a card Slack refuses",
+            "The decision:\n**Title:** Raise the budget\n**Why:** Increase capacity by 10.",
+            false,
+        ),
+    ];
+    let posts: Arc<Mutex<Vec<(bool, String)>>> = Arc::default();
+    let log = posts.clone();
     let router = Router::new().fallback(move |uri: axum::http::Uri, body: String| {
         let log = log.clone();
         async move {
-            let fields = url::form_urlencoded::parse(body.as_bytes())
-                .into_owned()
-                .collect();
-            log.lock().unwrap().push((uri.path().to_owned(), fields));
-            Json(json!({"ok":true,"messages":[]}))
+            let fields: HashMap<String, String> =
+                url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
+            match uri.path() {
+                "/chat.postMessage" => {
+                    let thread = fields.get("thread_ts").cloned().unwrap_or_default();
+                    let blocks = fields.get("blocks").cloned().unwrap_or_default();
+                    let card = blocks.contains(r#""open_link""#);
+                    let words = serde_json::from_str::<Value>(&blocks)
+                        .ok()
+                        .and_then(|blocks| blocks[0]["text"].as_str().map(str::to_owned))
+                        .or_else(|| fields.get("markdown_text").or(fields.get("text")).cloned())
+                        .unwrap_or_default();
+                    log.lock().unwrap().push((card, words));
+                    if card && thread == "1700.4" {
+                        return Json(json!({"ok":false,"error":"invalid_blocks"}));
+                    }
+                    Json(json!({"ok":true,"channel":"C_TEST","ts":"1800.1","message":{"ts":"1800.1","thread_ts":thread}}))
+                }
+                "/conversations.info" => Json(json!({"ok":true,"channel":{"id":"C_TEST","is_private":true,"is_ext_shared":false}})),
+                "/conversations.members" => Json(json!({"ok":true,"members":["U_MEMBER"],"response_metadata":{"next_cursor":""}})),
+                "/users.info" => Json(json!({"ok":true,"user":{"id":"U_MEMBER","profile":{"display_name":"Member"}}})),
+                _ => Json(json!({"ok":true,"messages":[]})),
+            }
         }
     });
-    let card = json!({
-        "kind": "decision",
-        "title": "Signals alert rules",
-        "link": {"url": "https://studio.example/k/1", "label": "Open in Hamster"},
-        "data": {"standing": "accepted", "path": "decisions/signals-alert-rules.md"}
-    });
-    let blocks = crate::chat::card_render::chief_reply_card_blocks(&card, None).unwrap();
-    let answer = "Three places to read from: **Platform Operations** (the vocabulary and the \
-                  incident threads), **System** (the decisions and changes that built the \
-                  alerting), and **Platform** (where hundreds of incident threads have been filed \
-                  from this mechanism).\n\n\
-                  **When you are told**\n\n\
-                  - A production incident sends one direct message to each admin.\n\
-                  - A development incident stays on the Signals page.\n\n\
-                  An admin can mute an error type for 1, 7 or 30 days.";
-    with_mock_slack_api(router, || async {
-        let text = crate::chat::card_render::compact_lead_for_card(answer, &card, &blocks);
-        let (first, rest) = streaming::parts(&text, "https://studio.example");
-        assert!(rest.is_empty());
-        post_ask(
-            &test_slack_install(),
-            Some(streaming::Edit {
-                ts: "1700.2",
-                conversation_url: None,
-            }),
-            "D_TEST",
-            "1700.1",
-            &first,
-            &[],
-            None,
-            None,
-            None,
-            &[],
-        )
-        .await
-        .unwrap();
+    with_linked_member("slack_answer_above_card", router, move |member| async move {
+        let Member { state, pool, harness, project, grant, install: install_id, link, .. } = member;
+        sqlx::query("UPDATE chat_installs SET app_version=$2 WHERE id=$1").bind(install_id).bind(crate::chat::slack::MANIFEST_VERSION_ACTIONS).execute(&pool).await?;
+        let install = super::install(&state, install_id).await?.unwrap();
+        super::narrow(&state, &install, &grant, "C_TEST", "cards", project).await?;
+        harness.scripted.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut lost = Vec::new();
+        for (index, (case, text, card_taken)) in cases.into_iter().enumerate() {
+            let started = super::run(&state, &grant, "chief.start", json!({"idempotencyKey":format!("card-{index}"),"message":"How does this work?"})).await?;
+            let invocation = Uuid::parse_str(started["invocationId"].as_str().expect("invocation"))?;
+            let session: String = sqlx::query_scalar("SELECT harness_session_id FROM agent_conversations WHERE id=$1").bind(invocation).fetch_one(&pool).await?;
+            let turn = harness.events(&session).last().unwrap()["data"]["turnId"].clone();
+            harness.emit(&session, json!({"type":"action.result","data":{"turnId":turn,"result":{"callId":"c1","toolName":"read_hit","output":{"card":{
+                "kind":"decision","title":"Raise the budget",
+                "link":{"url":"https://studio.example/k/1","label":"Open in Hamster"},
+                "data":{"standing":"proposed","rationale":"Increase capacity by 10."}}}}}}));
+            harness.emit(&session, json!({"type":"message.completed","data":{"message":text,"turnId":turn}}));
+            harness.emit(&session, json!({"type":"session.waiting","data":{"wait":"next-user-message"}}));
+            sqlx::query("INSERT INTO chat_asks(install_id,conversation_id,thread_id,link_id,invocation_id,last_event_id) VALUES($1,'C_TEST',$2,$3,$4,$5)")
+                .bind(install_id).bind(format!("1700.{}", index + 1)).bind(link).bind(invocation).bind(format!("card-{index}")).execute(&pool).await?;
+            posts.lock().unwrap().clear();
+            answer(&state).await?;
+            let sent = std::mem::take(&mut *posts.lock().unwrap());
+            println!("SENT {}", json!({"case":case,"cardTaken":card_taken,"posts":sent}));
+            // The whole answer once, then its card.
+            let kept = matches!(&sent[..], [(false, words), (true, _)] if words.starts_with(text));
+            if !kept {
+                lost.push(case);
+            }
+        }
+        assert!(lost.is_empty(), "{lost:?}");
+        Ok(())
     })
-    .await;
-    let calls = calls.lock().unwrap();
-    let (_, sent) = calls
-        .iter()
-        .find(|(path, _)| path == "/chat.update")
-        .expect("the finished answer replaces the draft");
-    let blocks: Value = serde_json::from_str(&sent["blocks"]).unwrap();
-    println!("SENT {blocks}");
-    let shown = blocks.to_string();
-    for word in answer.split_whitespace() {
-        assert!(shown.contains(word), "{word} is missing: {shown}");
-    }
+    .await
 }
 
 #[tokio::test]
