@@ -249,11 +249,12 @@ where
 type RecordedCalls = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
 
 /// A finished answer lost words when a card followed it (Foundry, 22 Dec): it was shortened to
-/// what the card was thought not to say, before the card was in Slack. Each answer now reaches the
-/// thread as Chief wrote it, whatever the card says and whether or not Slack takes the card.
+/// what the card was thought not to say, before the card was in Slack. An answer is no longer
+/// shortened because a card follows it, whatever the card says and whether or not Slack takes it.
+/// The preview of a long answer with no live stream is a separate limit, not covered here.
 #[test]
 #[ignore = "requires TEST_DATABASE_URL; local Slack/Adam HTTP fixtures and isolated PostgreSQL"]
-fn postgres_slack_answer_above_a_card_keeps_every_word() -> anyhow::Result<()> {
+fn postgres_slack_answer_above_a_card_is_not_shortened() -> anyhow::Result<()> {
     on_large_stack(answers_above_a_card)
 }
 
@@ -333,7 +334,7 @@ async fn answers_above_a_card() -> anyhow::Result<()> {
             let sent = std::mem::take(&mut *posts.lock().unwrap());
             println!("SENT {}", json!({"case":case,"cardTaken":card_taken,"posts":sent}));
             // The whole answer once, then its card.
-            let kept = matches!(&sent[..], [(false, words), (true, _)] if words.starts_with(text));
+            let kept = matches!(&sent[..], [(false, words), (true, _)] if words == text);
             if !kept {
                 lost.push(case);
             }
