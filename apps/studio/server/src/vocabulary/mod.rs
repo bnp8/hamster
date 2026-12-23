@@ -66,7 +66,8 @@ pub async fn watch(state: AppState) {
 }
 
 /// Scans the project's code and, when a commit is new, records what changed as evidence
-/// and makes the project due: code moved, or (first scan) the vocabulary bootstraps.
+/// for the project's next run over its commits. After a first scan the project is due at once:
+/// its vocabulary bootstraps.
 pub async fn rescan_and_learn(
     state: &AppState,
     org: Uuid,
@@ -99,6 +100,10 @@ pub async fn rescan_and_learn(
             )
             .await?;
             seed::research_glossaries(state, org, project).await?;
+            let mut tx = state.pool.begin().await?;
+            evidence::requeue_held(&mut tx, project).await?;
+            tx.commit().await?;
+            settings::due_now(state, org, project, "bootstrap").await?;
         } else {
             let current_for_delta = std::sync::Arc::clone(&current);
             let previous_for_delta = previous.clone();
@@ -121,14 +126,6 @@ pub async fn rescan_and_learn(
             )
             .await?;
         }
-        evidence::requeue_held(state, project).await?;
-        settings::due_now(
-            state,
-            org,
-            project,
-            if first { "bootstrap" } else { "code" },
-        )
-        .await?;
     }
     Ok(scanned)
 }

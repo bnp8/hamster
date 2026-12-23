@@ -45,7 +45,7 @@ separately from private dreaming's two slots. A project is due when:
 | Trigger | When |
 | --- | --- |
 | Schedule | New evidence and 6 hours since the last run, also while delivery is in progress (each delivery keeps the vocabulary it started with) |
-| Code moved | A new commit was scanned for one of its repositories |
+| Code moved | Its new commits are read together, at the project's next scheduled run once the oldest has waited for 24 hours or 20 of them wait |
 | Bootstrap | Its code was scanned for the first time; areas run one at a time |
 | Review | Daily, over up to 10 terms least recently reviewed. With new text waiting, the run reads both |
 
@@ -69,8 +69,8 @@ A batch is rejected whole only when its shape is wrong or nothing sound is left.
 run over the same evidence sees what was refused. While a full batch still waits, the
 project stays due (at most 24 runs a day).
 
-At most 100 runs in 24 hours read a project's code: the folders of a first scan, one per run,
-and later commits. The number is fixed in the code. Beyond it the code waits in the same order
+A run over people's words leaves waiting commits alone, so a day of commits is one run. At most
+100 runs in 24 hours read a project's code, folders and commits together. The number is fixed in the code. Beyond it the code waits in the same order
 until the oldest of those runs is a day old, Studio logs a warning that names the project, and
 people's words are still learned. Code that waits is not dropped for the pending cap, and its
 30 days start again.
@@ -108,8 +108,8 @@ Studio checks each project's code every 5 minutes and scans a commit once:
   `cargo dev` passes this variable from the shell or `.env` to Studio. A local commit is
   the digest of the files read (`tree-<sha256>`).
 
-`POST /api/v1/projects/<project>/vocabulary/inventory` (edit permission) scans now and
-learns from what changed; `GET` lists the newest scan of each repository.
+`POST /api/v1/projects/<project>/vocabulary/inventory` (edit permission) scans now; what
+changed is read with the project's other new commits. `GET` lists the newest scan of each repository.
 
 ## Operating
 

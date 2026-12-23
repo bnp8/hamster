@@ -243,10 +243,13 @@ pub async fn expire(state: &AppState) -> AppResult<u64> {
 }
 
 /// Shared material changed (new code or docs): names held for corroboration get another look.
-pub async fn requeue_held(state: &AppState, project: Uuid) -> AppResult<()> {
+pub async fn requeue_held(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project: Uuid,
+) -> AppResult<()> {
     sqlx::query("UPDATE vocabulary_evidence SET state='pending',run_id=NULL WHERE project_id=$1 AND state='held'")
         .bind(project)
-        .execute(&state.pool)
+        .execute(&mut **tx)
         .await?;
     Ok(())
 }

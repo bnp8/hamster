@@ -189,8 +189,9 @@ pub async fn expire_leases(state: &AppState) -> AppResult<u64> {
     Ok(runs.len() as u64)
 }
 
-/// Claims the most overdue project. A project is due when its schedule passed with
-/// new evidence, its code moved, its vocabulary is bootstrapping, or a review is due.
+/// Claims the most overdue project. A project is due when its schedule passed with new
+/// evidence or with commits that waited for a day ([`code_runs`]), its vocabulary is
+/// bootstrapping, or a review is due.
 /// Runs while delivery is in progress: each delivery carries the vocabulary it started with
 /// in its scope binding, so a run cannot change a delivery's instructions.
 ///
@@ -292,8 +293,11 @@ async fn claim_with(
     let code_open = code_runs < code_runs::CODE_RUNS_PER_DAY;
     // Bootstrap reads one code area per run, most identifier-rich first, so the first
     // vocabulary arrives in bounded batches; the project stays due until every area ran.
-    let area: Option<Uuid> = sqlx::query_scalar(&format!("SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND $2 AND source='inventory' AND reference LIKE 'inventory:%#%' ORDER BY captured_at,id LIMIT 1 FOR UPDATE SKIP LOCKED"))
+    let area: Option<Uuid> = sqlx::query_scalar(&format!("SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND $2 AND {} ORDER BY captured_at,id LIMIT 1 FOR UPDATE SKIP LOCKED", code_runs::FOLDER))
         .bind(project).bind(code_open).fetch_optional(&mut *tx).await?;
+    // Commits wait and are read together; a run over people's words does not take them early.
+    let commits =
+        code_open && area.is_none() && code_runs::commits_are_due(&mut tx, project).await?;
     let (leased, private_author): (Vec<Uuid>, Option<Uuid>) = match area {
         Some(area) => {
             sqlx::query("UPDATE vocabulary_settings SET next_due_at=now(),due_reason='bootstrap' WHERE project_id=$1")
@@ -302,15 +306,15 @@ async fn claim_with(
         }
         None => (
             sqlx::query_scalar(&format!("SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND (NOT private OR author_id=$2) AND ($4 OR source<>'inventory') ORDER BY captured_at,id LIMIT $3 FOR UPDATE SKIP LOCKED"))
-                .bind(project).bind(private_author).bind(BATCH).bind(code_open).fetch_all(&mut *tx).await?,
+                .bind(project).bind(private_author).bind(BATCH).bind(commits).fetch_all(&mut *tx).await?,
             private_author,
         ),
     };
     // A backlog drains: while a full batch still waits after this lease, stay due, within
     // the project's daily run budget (each run is one model conversation).
     if area.is_none() && leased.len() as i64 >= BATCH {
-        sqlx::query(&format!("UPDATE vocabulary_settings SET next_due_at=now() WHERE project_id=$1 AND (SELECT count(*) FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND NOT (id=ANY($2)))>=$3 AND (SELECT count(*) FROM vocabulary_runs WHERE project_id=$1 AND created_at>now()-interval '1 day')<$4"))
-            .bind(project).bind(&leased).bind(BATCH).bind(DRAIN_RUNS_PER_DAY).execute(&mut *tx).await?;
+        sqlx::query(&format!("UPDATE vocabulary_settings SET next_due_at=now() WHERE project_id=$1 AND (SELECT count(*) FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND NOT (id=ANY($2)) AND ($5 OR source<>'inventory'))>=$3 AND (SELECT count(*) FROM vocabulary_runs WHERE project_id=$1 AND created_at>now()-interval '1 day')<$4"))
+            .bind(project).bind(&leased).bind(BATCH).bind(DRAIN_RUNS_PER_DAY).bind(commits).execute(&mut *tx).await?;
     }
     if !code_open {
         code_runs::hold(&mut tx, project).await?;
@@ -373,9 +377,12 @@ async fn claim_with(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    let reached =
-        code_runs + 1 == code_runs::CODE_RUNS_PER_DAY && code_runs::reads(&mut tx, &leased).await?;
-    let waiting = if reached {
+    let reads_code = code_runs::reads(&mut tx, &leased).await?;
+    if reads_code && area.is_none() {
+        // The code moved: names held for corroboration get another look at the next run.
+        evidence::requeue_held(&mut tx, project).await?;
+    }
+    let waiting = if reads_code && code_runs + 1 == code_runs::CODE_RUNS_PER_DAY {
         Some(code_runs::hold(&mut tx, project).await?)
     } else {
         None

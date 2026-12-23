@@ -890,8 +890,8 @@ async fn postgres_s3_vocabulary_code_runs_stop_at_the_daily_limit() -> anyhow::R
         let wait = hours().await?;
         assert!((3.9..=4.0).contains(&wait), "due again in {wait} hours");
 
-        // A new commit makes the project due at once, and still no run reads code.
-        settings::due_now(&w.state, w.org, w.project, "code").await?;
+        // However due the project is, no run reads code.
+        settings::due_now(&w.state, w.org, w.project, "schedule").await?;
         assert!(dreaming::claim(&w.state).await?.is_none(), "no run beyond the limit");
 
         // However much code waits, people's words are kept and learned, and no code is dropped.
@@ -909,12 +909,71 @@ async fn postgres_s3_vocabulary_code_runs_stop_at_the_daily_limit() -> anyhow::R
         assert_eq!(dreaming::status(&w.state, w.project).await?["dropped"], 0);
         sqlx::query("DELETE FROM vocabulary_evidence WHERE reference LIKE 'inventory:acme/more@%'").execute(&pool).await?;
 
-        // The next day it goes on in the same order.
+        // The next day it goes on in the same order, folders first.
         sqlx::query("UPDATE vocabulary_runs SET created_at=created_at-interval '5 hours'").execute(&pool).await?;
+        sqlx::query("UPDATE vocabulary_evidence SET captured_at=captured_at-interval '1 day' WHERE state='pending'").execute(&pool).await?;
         for expected in ["inventory:acme/app@c1#second", "inventory:acme/app@c1#third", "inventory:acme/app@c2"] {
             let run = w.claim().await?.id;
             assert_eq!(finish(run).await?, [expected]);
         }
+        Ok(())
+    })
+    .await
+}
+
+/// Commits wait and are read together: when the oldest has waited for a day, or when they fill a
+/// run. People's words do not wait for them and do not take them along.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_commits_are_read_together_once_a_day() -> anyhow::Result<()> {
+    isolated("vocabulary_commits", |w| async move {
+        let pool = w.state.pool.clone();
+        let commits = |from: i64, count: i64| {
+            let w = &w;
+            async move {
+                for n in from..from + count {
+                    evidence::record(&w.state, w.org, w.project, evidence::Source::Inventory, &format!("inventory:acme/app@c{n}"), None, "New identifiers: pitch, slice").await?;
+                }
+                anyhow::Ok(())
+            }
+        };
+        let end = |run: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let read: Vec<String> = sqlx::query_scalar("SELECT source FROM vocabulary_evidence WHERE run_id=$1").bind(run).fetch_all(&pool).await?;
+                sqlx::query("UPDATE vocabulary_runs SET state='no_change' WHERE id=$1").bind(run).execute(&pool).await?;
+                sqlx::query("UPDATE vocabulary_evidence SET state='settled',excerpt=NULL WHERE run_id=$1").bind(run).execute(&pool).await?;
+                anyhow::Ok((read.iter().filter(|s| *s == "inventory").count(), read.len()))
+            }
+        };
+        let due = || async {
+            sqlx::query("UPDATE vocabulary_settings SET next_due_at=now()-interval '1 minute',review_due_at=now()+interval '1 day'").execute(&pool).await
+        };
+
+        // Three commits in a day start no run, and a run over people's words leaves them waiting.
+        commits(0, 3).await?;
+        due().await?;
+        assert!(dreaming::claim(&w.state).await?.is_none(), "commits wait");
+        let thread = w.conversation(w.alice, true).await?;
+        w.say(w.alice, thread, "A pitch is the agreed thing we build.").await?;
+        assert_eq!(end(w.claim().await?.id).await?, (0, 1));
+
+        // Once the oldest is a day old, one run reads them all, and a held name is looked at again.
+        sqlx::query("UPDATE vocabulary_evidence SET captured_at=now()-interval '24 hours' WHERE reference='inventory:acme/app@c0'").execute(&pool).await?;
+        sqlx::query("UPDATE vocabulary_evidence SET state='held',excerpt='A pitch is the agreed thing we build.' WHERE source='thread'").execute(&pool).await?;
+        assert_eq!(end(w.claim().await?.id).await?, (3, 3));
+        assert_eq!(end(w.claim().await?.id).await?, (0, 1), "the held name");
+
+        // The next ones wait again, unless they fill a run; the rest then waits for its own day.
+        commits(3, dreaming::BATCH - 1).await?;
+        due().await?;
+        assert!(dreaming::claim(&w.state).await?.is_none(), "one short of a full run");
+        commits(3 + dreaming::BATCH - 1, 2).await?;
+        assert_eq!(end(w.claim().await?.id).await?, (20, 20));
+        due().await?;
+        assert!(dreaming::claim(&w.state).await?.is_none(), "the last one waits");
+        let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM vocabulary_evidence WHERE state='pending' AND excerpt IS NOT NULL").fetch_one(&pool).await?;
+        assert_eq!(waiting, 1, "and is not lost");
         Ok(())
     })
     .await

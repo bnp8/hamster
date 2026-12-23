@@ -1,14 +1,31 @@
-//! How many runs may read a project's code in a day, so that scans of the code never cause a
-//! surprise bill. A first scan leaves one item per code folder and one run reads each; every
-//! later commit leaves one more item. Beyond the limit that text waits, in the same order and
-//! without being dropped, while people's words are still learned.
-use super::{dreaming::ready, evidence, settings};
+//! When runs may read a project's code, so that scans of the code never cause a surprise bill.
+//! A first scan leaves one item per code folder, and one run reads each. Every later scan that
+//! finds a new commit leaves one item; these wait and are read together, once a day or when they
+//! fill a run. Beyond a daily limit all of it waits, in the same order and without being dropped.
+//! People's words are learned meanwhile, on their own schedule.
+use super::{
+    dreaming::{BATCH, ready},
+    evidence, settings,
+};
 use crate::error::AppResult;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 /// Runs a project may start in 24 hours that read its code.
 pub const CODE_RUNS_PER_DAY: i64 = 100;
+
+/// An item that a first scan left for one code folder; any other code item is a later commit's.
+pub(super) const FOLDER: &str = "source='inventory' AND reference LIKE 'inventory:%#%'";
+
+/// SQL condition: the commits of `project` that wait are read now, because the oldest has waited
+/// for a day or because they fill a run.
+fn commits_due(project: &str) -> String {
+    let ready = ready();
+    format!(
+        "(SELECT COALESCE(min(captured_at)<=now()-interval '1 day',false) OR count(*)>={BATCH} \
+         FROM vocabulary_evidence WHERE project_id={project} AND {ready} AND source='inventory' AND NOT ({FOLDER}))"
+    )
+}
 
 /// `FROM` clause: the runs of `project` in the last 24 hours that read code.
 fn recent(project: &str) -> String {
@@ -21,11 +38,11 @@ fn recent(project: &str) -> String {
 /// SQL condition on a settings row `s`: its project has text that a run may read now.
 pub(super) fn waits() -> String {
     let (ready, recent) = (ready(), recent("s.project_id"));
-    let any = format!(
-        "SELECT 1 FROM vocabulary_evidence e WHERE e.project_id=s.project_id AND {ready} AND e.source"
-    );
+    let commits_due = commits_due("s.project_id");
+    let any =
+        format!("SELECT 1 FROM vocabulary_evidence WHERE project_id=s.project_id AND {ready} AND ");
     format!(
-        "(EXISTS({any}<>'inventory') OR (EXISTS({any}='inventory') AND (SELECT count(*) {recent})<{CODE_RUNS_PER_DAY}))"
+        "(EXISTS({any} source<>'inventory') OR ((EXISTS({any} {FOLDER}) OR {commits_due}) AND (SELECT count(*) {recent})<{CODE_RUNS_PER_DAY}))"
     )
 }
 
@@ -37,6 +54,17 @@ pub(super) async fn started(tx: &mut Transaction<'_, Postgres>, project: Uuid) -
             .fetch_one(&mut **tx)
             .await?,
     )
+}
+
+/// Whether the project's waiting commits are read now.
+pub(super) async fn commits_are_due(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Uuid,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(&format!("SELECT {}", commits_due("$1")))
+        .bind(project)
+        .fetch_one(&mut **tx)
+        .await?)
 }
 
 /// Whether a run over these items reads code.
