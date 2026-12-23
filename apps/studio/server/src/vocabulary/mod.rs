@@ -543,17 +543,18 @@ async fn correct_from_conversation(
         return Ok(json!({"applied":false,"queued":true,
             "detail":"The person's latest message does not state every name, the definition, the instruction and each related term in this correction, so it was not applied as theirs. Their message is evidence; the next vocabulary run learns from it. Use their words, or ask them to confirm."}));
     }
-    // A brand-new term named only in a person's own private session waits for shared
-    // corroboration, as learning does (ADR 0012): a private nickname never becomes team
-    // vocabulary because one person used it. Corrections to existing terms are theirs.
-    if input.term_id.is_none() && private_session(state, conversation).await? {
+    // A brand-new term named only where not every reader of the project can read it, a person's
+    // own private session or a closed thread, waits for shared corroboration, as learning does
+    // (ADR 0012): a private nickname never becomes team vocabulary because one person used it.
+    // Corrections to existing terms are theirs.
+    if input.term_id.is_none() && closed_conversation(state, project, conversation).await? {
         let names: Vec<String> = std::iter::once(draft.preferred.clone())
             .chain(draft.aliases.clone())
             .collect();
         if !corroborated(state, project, &graph, &names).await? {
             settings::due_now(state, org, project, "code").await?;
             return Ok(json!({"applied":false,"held":true,
-                "detail":"This name is new and only this private conversation uses it, so it waits until the project's shared material (code, docs or a project thread) uses it too. Nothing was published; tell the person it will be added once the team uses the name."}));
+                "detail":"This name is new and only this conversation, which not everyone in the project can read, uses it, so it waits until the project's shared material (code, docs or a thread everyone can read) uses it too. Nothing was published; tell the person it will be added once the team uses the name."}));
         }
     }
     let source = format!("message:{conversation}/{operation}");
@@ -626,10 +627,26 @@ async fn attested_relations(
     Ok(true)
 }
 
-/// Whether a conversation is someone's own private Chief session rather than shared work.
-async fn private_session(state: &AppState, conversation: Uuid) -> AppResult<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_conversations c JOIN resources r ON r.id=c.id WHERE c.id=$1 AND c.thread_id IS NULL AND r.private)")
-        .bind(conversation).fetch_one(&state.pool).await?)
+/// Whether not every reader of the project can read a conversation: someone's own private Chief
+/// session, or one on a [closed](shared::closed) thread.
+async fn closed_conversation(
+    state: &AppState,
+    project: Uuid,
+    conversation: Uuid,
+) -> AppResult<bool> {
+    let (thread, private): (Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT c.thread_id,r.private FROM agent_conversations c JOIN resources r ON r.id=c.id WHERE c.id=$1",
+    )
+    .bind(conversation)
+    .fetch_optional(&state.pool)
+    .await?
+    .unwrap_or_default();
+    Ok(match thread {
+        Some(thread) => shared::closed(&state.pool, project)
+            .await?
+            .contains(&thread),
+        None => private,
+    })
 }
 
 /// Whether the project's shared material uses one of the names: its code, its

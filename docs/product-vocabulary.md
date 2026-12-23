@@ -61,7 +61,9 @@ leaves the current knowledge (retired, rejected or removed) has its evidence wit
 
 Everyone who reads a project reads its terms, so a run learns only from what all of them may
 read. A thread or document that is private or refused to someone, and what is written on it, is
-not captured; when access is narrowed later, text already captured from it is withdrawn.
+not captured; when access is narrowed later, text already captured from it is withdrawn. A new
+name a person gives Chief on such a thread waits, as in their private chat, until shared
+material uses it.
 
 A run leases up to 20 evidence items: shared items, plus at most one author's private
 items, and runs in that author's isolated `vocabulary-dream:<project>` conversation. The

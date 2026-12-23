@@ -82,6 +82,18 @@ impl World {
         .await?;
         Ok(kept.join("\n"))
     }
+
+    /// Alice tells Chief a new name in `conversation`, and Chief records it.
+    async fn names(&self, conversation: Uuid, name: &str) -> anyhow::Result<Value> {
+        let said = format!("We call the ordered steps before a launch the {name}.");
+        self.say(self.alice, conversation, &said).await?;
+        let mut ctx = browser_context(&self.state, self.alice, self.org, None).await?;
+        ctx.conversation_id = Some(conversation);
+        ctx.project_id = Some(self.project);
+        let correction = json!({"operationId":format!("name-{}", Uuid::new_v4()),"preferred":name,
+            "definition":"The ordered steps before a launch."});
+        Ok(correct_from_conversation(&self.state, &ctx, correction).await?)
+    }
 }
 
 const CLOSED: [&str; 9] = [
@@ -178,6 +190,40 @@ async fn postgres_s3_vocabulary_learns_nothing_from_what_a_reader_may_not_read()
                 "{name}"
             );
         }
+        Ok(())
+    })
+    .await
+}
+
+/// A new name said to Chief where not every reader can read it waits for shared use.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_new_name_from_a_closed_thread_waits_for_shared_use()
+-> anyhow::Result<()> {
+    isolated("vocabulary_closed_name", |w| async move {
+        let (_, open) = w.titled("Open work").await?;
+        let (refused, on_refused) = w.titled("Work refused to Bob").await?;
+        let (private, on_private) = w.titled("Private work").await?;
+        w.refuse(refused, w.bob).await?;
+        sqlx::query("UPDATE resources SET private=true WHERE id=$1")
+            .bind(private)
+            .execute(&w.state.pool)
+            .await?;
+
+        for conversation in [on_refused, on_private] {
+            let answer = w.names(conversation, "Runway").await?;
+            assert_eq!(answer["held"], true, "{answer}");
+            assert!(w.term("Runway").await?.is_none());
+        }
+        let answer = w.names(open, "Slipway").await?;
+        assert_eq!(answer["applied"], true, "{answer}");
+        assert!(w.term("Slipway").await?.is_some());
+
+        // Once the name is used where everyone can read it, the same words are recorded.
+        w.say(w.alice, open, "The Runway is ready.").await?;
+        let answer = w.names(on_refused, "Runway").await?;
+        assert_eq!(answer["applied"], true, "{answer}");
+        assert!(w.term("Runway").await?.is_some());
         Ok(())
     })
     .await
