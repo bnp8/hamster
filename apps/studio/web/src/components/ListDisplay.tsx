@@ -12,7 +12,7 @@ export const cardViews: Option[] = [{ value: "list", label: "List", icon: List }
 
 /* v1 display-settings chips: outline when idle, secondary when chosen. This stays apart
    from PageTabs, whose muted ghost tabs are a different v1 control; both use Button. On touch screens
-   the chips grow and spread so their 44px targets never overlap. */
+   the chips grow and spread so their 44px targets never overlap. A long choice wraps, so its ending stays in view. */
 function ChipGroup({ label, ariaLabel, value, onChange, options, size }: {
   label?: string; ariaLabel: string; value: string; onChange: (value: string) => void;
   options: Option[]; size: "view" | "option";
@@ -21,7 +21,8 @@ function ChipGroup({ label, ariaLabel, value, onChange, options, size }: {
     {label && <div className="mb-2 text-sm font-medium text-foreground">{label}</div>}
     <div className={cn("list-display-chips flex gap-1 pointer-coarse:gap-3", size === "view" ? "flex-nowrap" : "w-0 min-w-full flex-wrap")} role="group" aria-label={ariaLabel}>
       {options.map(({ value: option, label, icon: Icon }) =>
-        <Button key={option} type="button" size={size === "view" ? "sm" : "xs"} variant={option === value ? "secondary" : "outline"} className={cn("gap-1.5 pointer-coarse:h-(--height-control)", touchTarget, size === "view" && "h-(--height-control-sm) px-3")}
+        <Button key={option} type="button" size={size === "view" ? "sm" : "xs"} variant={option === value ? "secondary" : "outline"} className={cn("gap-1.5", touchTarget, size === "view" ? "h-(--height-control-sm) px-3 pointer-coarse:h-(--height-control)"
+            : "h-auto min-h-(--height-control-xs) max-w-full rounded-2xl py-0.5 text-left wrap-anywhere whitespace-normal pointer-coarse:min-h-(--height-control)")}
           aria-pressed={option === value} onClick={() => onChange(option)}>
           {Icon && <Icon aria-hidden="true" />}{label}
         </Button>)}
@@ -56,8 +57,8 @@ export function ListDisplay({ title = "Display", icon: Icon = SlidersHorizontal,
     <PopoverTrigger ref={triggerRef} aria-label={title} render={<Button variant="outline" size="sm" className={cn("@max-2xl/list-toolbar:w-(--height-control) @max-2xl/list-toolbar:px-0", touchTarget)} />}>
       <Icon size={14} /><span className="@max-2xl/list-toolbar:hidden">{title}</span>
     </PopoverTrigger>
-    <PopoverContent side="bottom" align="end" sideOffset={overlayPositioning.sideOffset}
-      className="max-h-(--available-height) w-max min-w-64 gap-4 overflow-y-auto p-3" onKeyDown={moveFocus}>
+    <PopoverContent aria-label={title} side="bottom" align="end" sideOffset={overlayPositioning.sideOffset}
+      className="max-h-(--available-height) w-max max-w-(--available-width) min-w-64 gap-4 overflow-y-auto p-3" onKeyDown={moveFocus}>
       {view && onView && views.length > 0 && <ChipGroup label="View" ariaLabel={viewLabel} value={view} onChange={onView} options={views} size="view" />}
       {groups && onGroup && <ChipGroup label={label || (view ? "Group by" : "")} ariaLabel={ariaLabel} value={group ?? ""} onChange={onGroup} options={groups} size="option" />}
       {sections.map(section => <ChipGroup key={section.ariaLabel} {...section} size="option" />)}

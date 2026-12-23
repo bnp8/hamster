@@ -16,6 +16,8 @@ const session = { id: project, name: 'System', orgId: 'org', canReadGit: true, t
 await page.route('**/api/**', route => reply(route, []));
 await page.route(url => url.pathname === '/api/v1/projects', route => reply(route, [session]));
 await page.route('**/telemetry/**', route => reply(route, { items: [] }));
+const environments = ['blue', 'green'].map(ending => `${'preview-customer-'.repeat(7)}${ending}`);
+await page.route('**/telemetry/sources', route => reply(route, { items: environments.map(environment => ({ scope: 'product', environment })) }));
 await page.route('**/projects/*/source', route => reply(route, { provider: 'our_git' }));
 await page.route('**/projects/*/releases/changes', route => reply(route, { changes: [] }));
 await page.route('**/auth/session', route => reply(route, {
@@ -97,6 +99,42 @@ try {
   }
   await filters.click();
   assert.equal(await service.inputValue(), '', 'Clearing Service on the row empties its box');
+  const panel = page.getByRole('dialog', { name: 'Filters', exact: true });
+  const closed = async () => {
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Filters');
+  };
+  await closed();
+  await page.keyboard.press('Enter');
+  await panel.waitFor();
+  await page.waitForFunction(() => document.activeElement?.closest('[data-slot="popover-content"]') && document.activeElement.textContent === 'All');
+  for (let step = 0; step < 7; step++) await page.keyboard.press('ArrowRight');
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'OK', 'Arrow keys reach every choice in the panel');
+  const chosen = request('status', 'ok');
+  await page.keyboard.press('Enter');
+  await chosen;
+  await closed();
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Status', 'The set filter comes before Filters');
+  await page.keyboard.press('Enter');
+  const option = name => page.waitForFunction(text => document.activeElement?.role === 'option' && document.activeElement.textContent === text, name);
+  await option('OK');
+  await page.keyboard.press('Home');
+  await option('Any');
+  await page.keyboard.press('Enter');
+  await applied('Status').waitFor({ state: 'detached' });
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Filters');
+  await page.keyboard.press('Enter');
+  for (const width of [390, 1543]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert.deepEqual(await panel.evaluate((popup, names) => {
+      const box = popup.getBoundingClientRect(), chips = [...popup.querySelectorAll('[aria-label="Environment"] button')].slice(1);
+      return { names: chips.map(chip => chip.textContent).join() === names.join(), inWindow: box.left >= 0 && box.right <= innerWidth, sideways: popup.scrollWidth > popup.clientWidth,
+        endings: chips.map(chip => { const end = document.createRange(); end.setStart(chip.lastChild, chip.textContent.length - 5); end.setEnd(chip.lastChild, chip.textContent.length);
+          const text = end.getBoundingClientRect(), edge = chip.getBoundingClientRect(); return text.left >= edge.left && text.right <= edge.right && text.bottom <= edge.bottom && edge.right <= box.right; }) };
+    }, environments), { names: true, inWindow: true, sideways: false, endings: [true, true] }, `At ${width}px long environment names wrap in the panel, so the endings that tell them apart show`);
+  }
   await page.setViewportSize({ width: 1543, height: 320 });
   await service.fill('s'.repeat(128));
   await applied('Service').waitFor();
