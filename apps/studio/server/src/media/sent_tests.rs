@@ -54,13 +54,9 @@ async fn seen(
         .into_iter()
         .map(|link| link.media_id)
         .collect();
-    let session = session(
-        &state.pool,
-        app,
-        actor,
-        &Uuid::new_v4().simple().to_string(),
-    )
-    .await;
+    // A new sign-in each time, with a token as long as Studio's own.
+    let token = format!("{:s<43}", Uuid::new_v4().simple().to_string());
+    let session = session(&state.pool, app, actor, &token).await;
     let mut direct = Vec::new();
     for item in items {
         for path in ["", "/preview"] {
