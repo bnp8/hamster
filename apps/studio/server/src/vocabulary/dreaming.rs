@@ -79,6 +79,7 @@ pub async fn tick(state: &AppState, sender: &AppState) -> AppResult<()> {
     expire_leases(state).await?;
     evidence::expire(state).await?;
     retry_pending(sender).await?;
+    probe_set_aside(state).await?;
     if let Some(run) = claim(state).await? {
         dispatch(sender, &run).await?;
     }
@@ -134,6 +135,22 @@ async fn take_up(tx: &mut Transaction<'_, Postgres>, project: Uuid) -> AppResult
         .bind(project).bind(evidence::PENDING_LIMIT - super::record::HEADROOM).execute(&mut **tx).await?.rows_affected();
     if taken_up > 0 {
         tracing::info!(%project, taken_up, "Evidence from runs that gave no answer waits for a run again");
+    }
+    Ok(())
+}
+
+/// A project with nothing but set-aside evidence starts no run that could show the fault is
+/// gone. A day after its last run, its oldest item may be tried once more: an answer takes up
+/// the rest ([`take_up`]), and no answer sets the item aside for another day.
+async fn probe_set_aside(state: &AppState) -> AppResult<()> {
+    let ready = ready();
+    let probed = sqlx::query(&format!("WITH probe AS (SELECT DISTINCT ON (a.project_id) a.id,a.project_id FROM vocabulary_evidence a WHERE a.state='pending' AND a.attempts+a.unanswered>=$1 AND NOT EXISTS(SELECT 1 FROM vocabulary_evidence WHERE project_id=a.project_id AND {ready}) AND NOT EXISTS(SELECT 1 FROM vocabulary_runs r WHERE r.project_id=a.project_id AND r.created_at>now()-interval '1 day') ORDER BY a.project_id,a.captured_at,a.id), due AS (UPDATE vocabulary_settings s SET next_due_at=LEAST(s.next_due_at,now()) FROM probe WHERE s.project_id=probe.project_id) UPDATE vocabulary_evidence e SET unanswered=$1-1-e.attempts FROM probe WHERE e.id=probe.id"))
+        .bind(MAX_ATTEMPTS).execute(&state.pool).await?.rows_affected();
+    if probed > 0 {
+        tracing::info!(
+            projects = probed,
+            "Trying one set-aside item of a project again"
+        );
     }
     Ok(())
 }
@@ -327,6 +344,7 @@ async fn claim_with(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    tracing::info!(run = %id, %project, mode, evidence = leased.len(), review = review.len(), "Vocabulary run claimed");
     Ok(Claim::Settled(Some(Claimed {
         id,
         org,
@@ -454,6 +472,7 @@ async fn send(
                 .bind(run)
                 .execute(&state.pool)
                 .await?;
+            tracing::info!(%run, %conversation, "Vocabulary run sent");
             Ok(())
         }
         Err(
@@ -940,6 +959,7 @@ pub async fn snapshot(
             "This vocabulary run is no longer active.".into(),
         ));
     }
+    tracing::info!(run = %input.run_id, project = %run.project, "Vocabulary run taken by the agent");
     let (context, _graph) = context(state, &run, input.run_id).await?;
     // What an earlier run over this same evidence had refused, so a resubmission can drop it
     // (suppressions keep only digests, so the wording itself is not otherwise visible). A run
@@ -1204,8 +1224,9 @@ async fn settle_run(
     state: &str,
     outcome: &Value,
 ) -> AppResult<()> {
-    let project: Uuid = sqlx::query_scalar("UPDATE vocabulary_runs SET state=$2,proposal_sha256=$3,outcome=$4,updated_at=now() WHERE id=$1 RETURNING project_id")
+    let (project, seconds): (Uuid, i64) = sqlx::query_as("UPDATE vocabulary_runs SET state=$2,proposal_sha256=$3,outcome=$4,updated_at=now() WHERE id=$1 RETURNING project_id,extract(epoch FROM now()-created_at)::bigint")
         .bind(run).bind(state).bind(fingerprint).bind(outcome).fetch_one(&mut **tx).await?;
+    tracing::info!(%run, %project, outcome = state, seconds, "Vocabulary run finished");
     take_up(tx, project).await
 }
 

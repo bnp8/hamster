@@ -55,13 +55,17 @@ pub(super) async fn execute_review(
                 conversations::send_system(sender, actor, conversation, &operation, INSTRUCTIONS),
             );
             match send.await {
-                Ok(_) => sent = true,
+                Ok(_) => {
+                    sent = true;
+                    tracing::info!(%project, %run_id, %conversation, "Chief knowledge review sent");
+                }
                 Err(
                     AppError::AgentSessionStarting
                     | AppError::AgentUnreachable
                     | AppError::Unavailable(_),
                 ) => {
                     // The same operation reconciles an uncertain send during workspace startup.
+                    tracing::debug!(%project, %run_id, "Chief knowledge review waits for the agent");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
                 Err(AppError::Forbidden) => return Err(AppError::ForbiddenBecause(
@@ -90,6 +94,7 @@ pub(super) async fn execute_review(
                 repaired,
                 model_calls,
             } => {
+                tracing::info!(%project, %run_id, compared, repaired, model_calls, "Chief knowledge review finished");
                 return Ok(TickOutcome::Ran {
                     project,
                     run_id,

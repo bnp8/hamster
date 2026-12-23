@@ -132,6 +132,7 @@ pub async fn tick(state: &AppState, sender: &AppState) -> AppResult<()> {
     expire_leases(state).await?;
     super::evidence::expire(state).await?;
     retry_pending(sender).await?;
+    probe_set_aside(state).await?;
     if let Some(run) = claim(state).await? {
         dispatch(sender, &run).await?;
     }
@@ -192,6 +193,19 @@ async fn take_up(tx: &mut Transaction<'_, Postgres>, run: Uuid) -> AppResult<()>
         .bind(run).bind(super::evidence::PENDING_LIMIT - BATCH).execute(&mut **tx).await?.rows_affected();
     if taken_up > 0 {
         tracing::info!(%run, taken_up, "Evidence from runs that gave no answer waits for a run again");
+    }
+    Ok(())
+}
+
+/// An owner with nothing but set-aside evidence starts no run that could show the fault is gone.
+/// A day after the last run, the oldest item may be tried once more: an answer takes up the rest
+/// ([`take_up`]), and no answer sets the item aside for another day.
+async fn probe_set_aside(state: &AppState) -> AppResult<()> {
+    let ready = ready();
+    let probed = sqlx::query(&format!("WITH probe AS (SELECT DISTINCT ON (a.org_id,a.owner_id) a.id,a.org_id,a.owner_id FROM memory_evidence a WHERE a.state='pending' AND a.attempts+a.unanswered>=$1 AND NOT EXISTS(SELECT 1 FROM memory_evidence WHERE org_id=a.org_id AND owner_id=a.owner_id AND {ready}) AND NOT EXISTS(SELECT 1 FROM memory_dream_runs r WHERE r.org_id=a.org_id AND r.owner_id=a.owner_id AND r.created_at>now()-interval '1 day') ORDER BY a.org_id,a.owner_id,a.captured_at,a.id), due AS (UPDATE memory_dream_owners d SET next_due_at=LEAST(d.next_due_at,now()) FROM probe WHERE d.org_id=probe.org_id AND d.owner_id=probe.owner_id) UPDATE memory_evidence e SET unanswered=$1-1-e.attempts FROM probe WHERE e.id=probe.id"))
+        .bind(MAX_ATTEMPTS).execute(&state.pool).await?.rows_affected();
+    if probed > 0 {
+        tracing::info!(owners = probed, "Trying one set-aside memory item again");
     }
     Ok(())
 }
@@ -283,6 +297,7 @@ pub(crate) async fn claim(state: &AppState) -> AppResult<Option<Run>> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    tracing::info!(run = %id, evidence = evidence.len(), "Private memory run claimed");
     Ok(Some(Run { id, scope }))
 }
 
@@ -369,6 +384,7 @@ async fn send(
                 .bind(run)
                 .execute(&state.pool)
                 .await?;
+            tracing::info!(%run, %conversation, "Private memory run sent");
             Ok(())
         }
         Err(
@@ -593,6 +609,7 @@ pub(crate) async fn snapshot(
     let facts = store::all(&mut tx, run.scope).await?;
     let evidence = excerpts(&mut tx, run.scope, input.run_id).await?;
     tx.commit().await?;
+    tracing::info!(run = %input.run_id, "Private memory run taken by the agent");
     let objects: Vec<Value> = facts.iter().map(|f| f.object.clone()).collect();
     let facts = store::read_many(storage, &objects).await?;
     Ok(json!({
@@ -735,6 +752,7 @@ pub(crate) async fn propose(
             .bind(proposal.run_id).bind(&fingerprint).bind(&outcome).execute(&mut *tx).await?;
         take_up(&mut tx, proposal.run_id).await?;
         tx.commit().await?;
+        tracing::info!(run = %proposal.run_id, outcome = "stale", "Private memory run finished");
         return Ok(outcome);
     }
     let evidence = excerpts(&mut tx, run.scope, proposal.run_id).await?;
@@ -810,8 +828,8 @@ async fn settle(
     outcome: Value,
     consumed: bool,
 ) -> AppResult<Value> {
-    sqlx::query("UPDATE memory_dream_runs SET state=$2,proposal_sha256=$3,outcome=$4,updated_at=now() WHERE id=$1")
-        .bind(run).bind(state).bind(fingerprint).bind(&outcome).execute(&mut *tx).await?;
+    let seconds: i64 = sqlx::query_scalar("UPDATE memory_dream_runs SET state=$2,proposal_sha256=$3,outcome=$4,updated_at=now() WHERE id=$1 RETURNING extract(epoch FROM now()-created_at)::bigint")
+        .bind(run).bind(state).bind(fingerprint).bind(&outcome).fetch_one(&mut *tx).await?;
     if consumed {
         sqlx::query("UPDATE memory_evidence SET state='settled',outcome=$2,excerpt=NULL WHERE run_id=$1 AND state='claimed'")
             .bind(run).bind(state).execute(&mut *tx).await?;
@@ -820,6 +838,7 @@ async fn settle(
     }
     take_up(&mut tx, run).await?;
     tx.commit().await?;
+    tracing::info!(%run, outcome = state, seconds, "Private memory run finished");
     Ok(outcome)
 }
 

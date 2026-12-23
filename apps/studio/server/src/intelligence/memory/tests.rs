@@ -1093,3 +1093,54 @@ async fn postgres_s3_memory_run_is_sent_on_one_background_connection() -> anyhow
     scratch.drop().await?;
     result
 }
+
+/// What was set aside while runs failed is taken up again once a run is answered: one item a day
+/// tries, and its answer brings back the rest. Another member's items wait for their own.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_memory_set_aside_is_taken_up_once_runs_are_answered() -> anyhow::Result<()> {
+    isolated("memory_taken_up", |w| async move {
+        use crate::integrations::conversations::fake_harness::Environment;
+        let _environment = Environment::capture();
+        // SAFETY: isolated database smokes run serially; Environment restores these.
+        unsafe { std::env::set_var("STUDIO_ORGANIZATION_EXECUTION_JSON", "{}") };
+        let pool = w.state.pool.clone();
+        let conversation = w.conversation(w.alice).await?;
+        for text in ["I prefer concise project updates", "I prefer tabs"] {
+            w.say(w.alice, conversation, text).await?;
+        }
+        let other = w.conversation(w.bob).await?;
+        w.say(w.bob, other, "I prefer YAML configs").await?;
+        sqlx::query("UPDATE memory_evidence SET unanswered=3").execute(&pool).await?;
+        // Bob's last run is recent, so only Alice's oldest item is tried.
+        sqlx::query("INSERT INTO memory_dream_runs(id,org_id,owner_id,state,lease_until,snapshot_sequence,suppression_sequence,evidence_ids) VALUES($1,$2,$3,'failed',now(),0,0,'{}')")
+            .bind(Uuid::new_v4()).bind(w.org).bind(w.bob).execute(&pool).await?;
+        let aside = |owner: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_evidence WHERE owner_id=$1 AND state='pending' AND excerpt IS NOT NULL AND attempts+unanswered>=3")
+                    .bind(owner).fetch_one(&pool).await
+            }
+        };
+        let runs = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_dream_runs WHERE owner_id=$1").bind(w.alice).fetch_one(&pool).await
+        };
+        dreaming::tick(&w.state, &w.state).await?;
+        assert_eq!((runs().await?, aside(w.alice).await?), (1, 2), "one item tried, and set aside again");
+        sqlx::query("UPDATE memory_dream_owners SET next_due_at=now()").execute(&pool).await?;
+        dreaming::tick(&w.state, &w.state).await?;
+        assert_eq!(runs().await?, 1, "no second try within a day");
+
+        sqlx::query("UPDATE memory_evidence SET unanswered=2 WHERE id=(SELECT id FROM memory_evidence WHERE owner_id=$1 ORDER BY captured_at,id LIMIT 1)")
+            .bind(w.alice).execute(&pool).await?;
+        sqlx::query("UPDATE memory_dream_owners SET next_due_at=now()").execute(&pool).await?;
+        let run = dreaming::claim(&w.state).await?.context("the tried item")?;
+        let refused = w.direct(w.alice, "memory.dream_propose", json!({"runId":run.id,"noChange":{"reason":"Nothing durable."}})).await?;
+        assert_ne!(refused["outcome"], "stale", "{refused}");
+        assert_eq!((aside(w.alice).await?, aside(w.bob).await?), (0, 1), "only the owner's own items come back");
+        sqlx::query("UPDATE memory_dream_owners SET next_due_at=now()").execute(&pool).await?;
+        assert!(dreaming::claim(&w.state).await?.is_some(), "the next run reads the rest");
+        Ok(())
+    })
+    .await
+}

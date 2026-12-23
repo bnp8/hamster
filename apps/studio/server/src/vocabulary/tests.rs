@@ -659,3 +659,56 @@ async fn postgres_s3_vocabulary_seeds_and_sends_a_run_on_one_background_connecti
     scratch.drop().await?;
     result
 }
+
+/// What was set aside while runs failed is taken up again once a run is answered: one item a day
+/// tries, and its answer brings back the rest.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_set_aside_is_taken_up_once_runs_are_answered() -> anyhow::Result<()>
+{
+    isolated("vocabulary_taken_up", |w| async move {
+        use crate::integrations::conversations::fake_harness::Environment;
+        let _environment = Environment::capture();
+        // SAFETY: isolated database smokes run serially; Environment restores these.
+        unsafe { std::env::set_var("STUDIO_ORGANIZATION_EXECUTION_JSON", "{}") };
+        let pool = w.state.pool.clone();
+        let thread = w.conversation(w.alice, true).await?;
+        for text in ["A pitch is the agreed thing we build.", "A slice is one step of a pitch.", "A crew ships a slice."] {
+            w.say(w.alice, thread, text).await?;
+        }
+        sqlx::query("UPDATE vocabulary_settings SET review_due_at=now()+interval '1 day',next_due_at=now()+interval '5 hours'").execute(&pool).await?;
+        sqlx::query("UPDATE vocabulary_evidence SET unanswered=3").execute(&pool).await?;
+        let counts = || async {
+            sqlx::query_as::<_, (i64, i64)>("SELECT (SELECT count(*) FROM vocabulary_runs),(SELECT count(*) FROM vocabulary_evidence WHERE state='pending' AND excerpt IS NOT NULL AND attempts+unanswered>=3)")
+                .fetch_one(&pool).await
+        };
+        // The try cannot be sent: that item is set aside again, and none starts within a day.
+        dreaming::tick(&w.state, &w.state).await?;
+        assert_eq!(counts().await?, (1, 3), "one item tried, and set aside again");
+        sqlx::query("UPDATE vocabulary_settings SET next_due_at=now()").execute(&pool).await?;
+        dreaming::tick(&w.state, &w.state).await?;
+        assert_eq!(counts().await?, (1, 3), "no second try within a day");
+
+        // A day later the try is answered, and the others wait for a run again.
+        sqlx::query("UPDATE vocabulary_runs SET created_at=now()-interval '25 hours'").execute(&pool).await?;
+        dreaming::tick(&w.state, &w.state).await?;
+        assert_eq!(counts().await?.0, 2);
+        sqlx::query("UPDATE vocabulary_evidence SET unanswered=2 WHERE id=(SELECT id FROM vocabulary_evidence ORDER BY captured_at,id LIMIT 1)").execute(&pool).await?;
+        sqlx::query("UPDATE vocabulary_settings SET next_due_at=now()").execute(&pool).await?;
+        let run = dreaming::claim(&w.state).await?.context("the tried item")?;
+        let leased: i64 = sqlx::query_scalar("SELECT cardinality(evidence_ids)::bigint FROM vocabulary_runs WHERE id=$1").bind(run.id).fetch_one(&pool).await?;
+        assert_eq!(leased, 1, "only the tried item");
+        let snapshot = w.snapshot(run.id).await?;
+        let cited = World::evidence_id(&snapshot, "pitch");
+        let answered = w.propose(json!({"runId":run.id,"operations":[{"op":"createTerm","term":{"preferred":"Nightjar","definition":"A name nobody used."},"evidence":[cited]}]})).await?;
+        assert_eq!(answered["outcome"], "rejected", "{answered}");
+        assert_eq!(counts().await?, (3, 0), "nothing is set aside any more");
+        assert_eq!(dreaming::status(&w.state, w.project).await?["setAside"], 0);
+        sqlx::query("UPDATE vocabulary_settings SET next_due_at=now()").execute(&pool).await?;
+        let next = dreaming::claim(&w.state).await?.context("a run over all of it")?;
+        let leased: i64 = sqlx::query_scalar("SELECT cardinality(evidence_ids)::bigint FROM vocabulary_runs WHERE id=$1").bind(next.id).fetch_one(&pool).await?;
+        assert_eq!(leased, 3);
+        Ok(())
+    })
+    .await
+}
