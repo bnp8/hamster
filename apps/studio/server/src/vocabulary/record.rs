@@ -139,7 +139,7 @@ pub async fn sweep(state: &AppState, org: Uuid, project: Uuid) -> AppResult<Swep
     let mut people: Vec<String> = Vec::new();
     let pending: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM vocabulary_evidence WHERE project_id=$1 AND {}",
-        super::dreaming::ready()
+        evidence::capped()
     ))
     .bind(project)
     .fetch_one(&state.pool)

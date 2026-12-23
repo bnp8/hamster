@@ -13,7 +13,7 @@ use uuid::Uuid;
 /// Characters retained from one message.
 pub const EXCERPT: usize = 2_000;
 /// Evidence per project that waits for a run, and as much again set aside; older items beyond
-/// this are dropped, counted and logged.
+/// this are dropped, counted and logged. Code that waits does not count: see [`capped`].
 pub const PENDING_LIMIT: i64 = 500;
 /// Unprocessed evidence expires after this many days.
 pub const RETENTION_DAYS: i32 = 30;
@@ -193,7 +193,14 @@ pub async fn record_tx(
         .bind(source.private()).bind(author).bind(&excerpt).bind(support::digest(&excerpt))
         .bind(RETENTION_DAYS).execute(&mut **tx).await?;
     // What is set aside takes no room from what waits.
-    drop_over_limit(tx, project, &super::dreaming::ready()).await
+    drop_over_limit(tx, project, &capped()).await
+}
+
+/// Waiting evidence that counts towards `PENDING_LIMIT`. Code does not: its items are one per
+/// folder and commit, and they may wait for days for their daily runs (`code_runs`), so they
+/// neither push out other text nor are dropped for it.
+pub(super) fn capped() -> String {
+    format!("{} AND source<>'inventory'", super::dreaming::ready())
 }
 
 /// Keeps `PENDING_LIMIT` of the project's evidence that `which` selects: agent-written items go

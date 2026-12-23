@@ -9,7 +9,7 @@
 //! that author's private items (plus shared ones) and runs in the author's own run
 //! conversation.
 use super::{
-    evidence, inventory, review, settings,
+    code_runs, evidence, inventory, review, settings,
     terms::{self, Applied, Suppression},
     verify::{self, Current, Evidence, Neighbour, Proposal, REVIEW_SLICE, RunContext},
 };
@@ -132,9 +132,9 @@ pub(super) fn aside() -> String {
 /// keeps it, oldest first, and only as much as leaves room for new text under `PENDING_LIMIT`, so
 /// nothing is dropped for it; a later answer brings the rest.
 async fn take_up(tx: &mut Transaction<'_, Postgres>, project: Uuid) -> AppResult<()> {
-    let (ready, aside, keep_first) = (ready(), aside(), evidence::keep_first());
+    let (capped, aside, keep_first) = (evidence::capped(), aside(), evidence::keep_first());
     // Text being captured or dropped at this moment is left for the next answer.
-    let taken_up = sqlx::query(&format!("UPDATE vocabulary_evidence SET unanswered=0 WHERE id IN (SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND state='pending' AND excerpt IS NOT NULL AND unanswered>0 ORDER BY ({aside}),{keep_first},captured_at,id LIMIT GREATEST(0,$2-(SELECT count(*) FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND unanswered=0)) FOR UPDATE SKIP LOCKED)"))
+    let taken_up = sqlx::query(&format!("UPDATE vocabulary_evidence SET unanswered=0 WHERE id IN (SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND state='pending' AND excerpt IS NOT NULL AND unanswered>0 ORDER BY ({aside}),{keep_first},captured_at,id LIMIT GREATEST(0,$2-(SELECT count(*) FROM vocabulary_evidence WHERE project_id=$1 AND {capped} AND unanswered=0)) FOR UPDATE SKIP LOCKED)"))
         .bind(project).bind(evidence::PENDING_LIMIT - super::record::HEADROOM).execute(&mut **tx).await?.rows_affected();
     if taken_up > 0 {
         tracing::info!(%project, taken_up, "Evidence from runs that gave no answer waits for a run again");
@@ -253,12 +253,12 @@ async fn claim_with(
     if active >= MAX_ACTIVE {
         return Ok(Claim::Settled(None));
     }
-    let ready = ready();
+    let (ready, waits) = (ready(), code_runs::waits());
     let row = sqlx::query(&format!(
         "SELECT s.project_id,s.org_id,s.due_reason,(s.review_due_at<=now()) AS review FROM vocabulary_settings s \
          JOIN projects p ON p.id=s.project_id \
          WHERE NOT s.paused AND p.archived_at IS NULL \
-         AND ((s.next_due_at<=now() AND EXISTS(SELECT 1 FROM vocabulary_evidence e WHERE e.project_id=s.project_id AND {ready})) \
+         AND ((s.next_due_at<=now() AND {waits}) \
               OR (s.review_due_at<=now() AND EXISTS(SELECT 1 FROM knowledge_file_heads h WHERE h.project_id=s.project_id AND h.revision IS NOT NULL))) \
          AND NOT EXISTS(SELECT 1 FROM vocabulary_runs r WHERE r.project_id=s.project_id AND r.state='proposing') \
          ORDER BY LEAST(s.next_due_at,s.review_due_at), s.project_id LIMIT 1 FOR UPDATE OF s SKIP LOCKED",
@@ -287,10 +287,13 @@ async fn claim_with(
     .fetch_optional(&mut *tx)
     .await?
     .flatten();
+    // At its daily limit of runs that read code, the project's code waits and the rest is read.
+    let code_runs = code_runs::started(&mut tx, project).await?;
+    let code_open = code_runs < code_runs::CODE_RUNS_PER_DAY;
     // Bootstrap reads one code area per run, most identifier-rich first, so the first
     // vocabulary arrives in bounded batches; the project stays due until every area ran.
-    let area: Option<Uuid> = sqlx::query_scalar(&format!("SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND source='inventory' AND reference LIKE 'inventory:%#%' ORDER BY captured_at,id LIMIT 1 FOR UPDATE SKIP LOCKED"))
-        .bind(project).fetch_optional(&mut *tx).await?;
+    let area: Option<Uuid> = sqlx::query_scalar(&format!("SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND $2 AND source='inventory' AND reference LIKE 'inventory:%#%' ORDER BY captured_at,id LIMIT 1 FOR UPDATE SKIP LOCKED"))
+        .bind(project).bind(code_open).fetch_optional(&mut *tx).await?;
     let (leased, private_author): (Vec<Uuid>, Option<Uuid>) = match area {
         Some(area) => {
             sqlx::query("UPDATE vocabulary_settings SET next_due_at=now(),due_reason='bootstrap' WHERE project_id=$1")
@@ -298,8 +301,8 @@ async fn claim_with(
             (vec![area], None)
         }
         None => (
-            sqlx::query_scalar(&format!("SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND (NOT private OR author_id=$2) ORDER BY captured_at,id LIMIT $3 FOR UPDATE SKIP LOCKED"))
-                .bind(project).bind(private_author).bind(BATCH).fetch_all(&mut *tx).await?,
+            sqlx::query_scalar(&format!("SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND (NOT private OR author_id=$2) AND ($4 OR source<>'inventory') ORDER BY captured_at,id LIMIT $3 FOR UPDATE SKIP LOCKED"))
+                .bind(project).bind(private_author).bind(BATCH).bind(code_open).fetch_all(&mut *tx).await?,
             private_author,
         ),
     };
@@ -308,6 +311,9 @@ async fn claim_with(
     if area.is_none() && leased.len() as i64 >= BATCH {
         sqlx::query(&format!("UPDATE vocabulary_settings SET next_due_at=now() WHERE project_id=$1 AND (SELECT count(*) FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND NOT (id=ANY($2)))>=$3 AND (SELECT count(*) FROM vocabulary_runs WHERE project_id=$1 AND created_at>now()-interval '1 day')<$4"))
             .bind(project).bind(&leased).bind(BATCH).bind(DRAIN_RUNS_PER_DAY).execute(&mut *tx).await?;
+    }
+    if !code_open {
+        code_runs::hold(&mut tx, project).await?;
     }
     let head: Option<Uuid> =
         sqlx::query_scalar("SELECT revision FROM knowledge_file_heads WHERE project_id=$1")
@@ -367,7 +373,17 @@ async fn claim_with(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    let reached =
+        code_runs + 1 == code_runs::CODE_RUNS_PER_DAY && code_runs::reads(&mut tx, &leased).await?;
+    let waiting = if reached {
+        Some(code_runs::hold(&mut tx, project).await?)
+    } else {
+        None
+    };
     tx.commit().await?;
+    if let Some(waiting) = waiting {
+        tracing::warn!(%project, waiting, limit = code_runs::CODE_RUNS_PER_DAY, "The project reached its daily limit of vocabulary runs that read code; the rest of its code waits");
+    }
     tracing::info!(run = %id, %project, mode, evidence = leased.len(), review = review.len(), "Vocabulary run claimed");
     Ok(Claim::Settled(Some(Claimed {
         id,

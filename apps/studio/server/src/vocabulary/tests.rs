@@ -836,6 +836,90 @@ async fn postgres_s3_vocabulary_review_without_new_text_starts_no_run() -> anyho
     .await
 }
 
+/// At most 100 runs in 24 hours read a project's code. The rest waits in its order and loses
+/// nothing, people's words are still learned, and the next day goes on where the last stopped.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_code_runs_stop_at_the_daily_limit() -> anyhow::Result<()> {
+    isolated("vocabulary_code_runs", |w| async move {
+        let pool = w.state.pool.clone();
+        let code = |reference: &'static str| {
+            let w = &w;
+            async move {
+                evidence::record(&w.state, w.org, w.project, evidence::Source::Inventory, reference, None, "Identifiers: pitch, slice, crew").await
+            }
+        };
+        let thread = w.conversation(w.alice, true).await?;
+        code("inventory:acme/app@c0#read-before").await?;
+        w.say(w.alice, thread, "A pitch is the agreed thing we build.").await?;
+        sqlx::query("UPDATE vocabulary_evidence SET state='settled',excerpt=NULL").execute(&pool).await?;
+        let read = |source: &'static str, hours: i32, count: i64| {
+            let (w, pool) = (&w, pool.clone());
+            async move {
+                sqlx::query("INSERT INTO vocabulary_runs(id,org_id,project_id,mode,actor_id,state,lease_until,evidence_ids,created_at) SELECT gen_random_uuid(),$1,$2,'learn',$3,'no_change',now(),ARRAY[e.id],now()-make_interval(hours=>$5) FROM vocabulary_evidence e,generate_series(1,$6) WHERE e.project_id=$2 AND e.source=$4 AND e.state='settled'")
+                    .bind(w.org).bind(w.project).bind(w.alice).bind(source).bind(hours).bind(count).execute(&pool).await
+            }
+        };
+        // 99 count; one is too old and one read no code.
+        read("inventory", 20, code_runs::CODE_RUNS_PER_DAY - 1).await?;
+        read("inventory", 25, 1).await?;
+        read("thread", 2, 1).await?;
+        for reference in ["inventory:acme/app@c1#first", "inventory:acme/app@c1#second", "inventory:acme/app@c1#third", "inventory:acme/app@c2"] {
+            code(reference).await?;
+        }
+        sqlx::query("UPDATE vocabulary_evidence SET expires_at=now()+interval '1 day' WHERE state='pending'").execute(&pool).await?;
+        sqlx::query("UPDATE vocabulary_settings SET review_due_at=now()+interval '1 day'").execute(&pool).await?;
+        // What a run reads; it then ends.
+        let finish = |run: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let read: Vec<String> = sqlx::query_scalar("SELECT reference FROM vocabulary_evidence WHERE run_id=$1 ORDER BY captured_at,id").bind(run).fetch_all(&pool).await?;
+                sqlx::query("UPDATE vocabulary_runs SET state='no_change' WHERE id=$1").bind(run).execute(&pool).await?;
+                sqlx::query("UPDATE vocabulary_evidence SET state='settled',excerpt=NULL WHERE run_id=$1").bind(run).execute(&pool).await?;
+                anyhow::Ok(read)
+            }
+        };
+        let hours = || async {
+            sqlx::query_scalar::<_, f64>("SELECT extract(epoch FROM next_due_at-now())::float8/3600 FROM vocabulary_settings")
+                .fetch_one(&pool).await
+        };
+
+        // The hundredth run reads the next folder. The project is due when the oldest are a day old.
+        let run = w.claim().await?.id;
+        assert_eq!(finish(run).await?, ["inventory:acme/app@c1#first"]);
+        let wait = hours().await?;
+        assert!((3.9..=4.0).contains(&wait), "due again in {wait} hours");
+
+        // A new commit makes the project due at once, and still no run reads code.
+        settings::due_now(&w.state, w.org, w.project, "code").await?;
+        assert!(dreaming::claim(&w.state).await?.is_none(), "no run beyond the limit");
+
+        // However much code waits, people's words are kept and learned, and no code is dropped.
+        sqlx::query("INSERT INTO vocabulary_evidence(id,org_id,project_id,source,reference,excerpt,digest,expires_at) SELECT gen_random_uuid(),org_id,project_id,source,'inventory:acme/more@c1#'||n,excerpt,digest,expires_at FROM vocabulary_evidence,generate_series(1,$1) n WHERE reference='inventory:acme/app@c2'")
+            .bind(evidence::PENDING_LIMIT).execute(&pool).await?;
+        w.say(w.alice, thread, "A slice is one step of a pitch.").await?;
+        let run = w.claim().await?.id;
+        let read_now = finish(run).await?;
+        assert!(read_now.len() == 1 && read_now[0].starts_with("message:"), "{read_now:?}");
+        let wait = hours().await?;
+        assert!((3.9..=4.0).contains(&wait), "a run over other text does not delay the code: {wait}");
+        let (waiting, kept): (i64, bool) = sqlx::query_as("SELECT count(*),min(expires_at)>now()+interval '29 days' FROM vocabulary_evidence WHERE state='pending' AND excerpt IS NOT NULL AND source='inventory'")
+            .fetch_one(&pool).await?;
+        assert_eq!((waiting, kept), (evidence::PENDING_LIMIT + 3, true), "nothing is lost while it waits");
+        assert_eq!(dreaming::status(&w.state, w.project).await?["dropped"], 0);
+        sqlx::query("DELETE FROM vocabulary_evidence WHERE reference LIKE 'inventory:acme/more@%'").execute(&pool).await?;
+
+        // The next day it goes on in the same order.
+        sqlx::query("UPDATE vocabulary_runs SET created_at=created_at-interval '5 hours'").execute(&pool).await?;
+        for expected in ["inventory:acme/app@c1#second", "inventory:acme/app@c1#third", "inventory:acme/app@c2"] {
+            let run = w.claim().await?.id;
+            assert_eq!(finish(run).await?, [expected]);
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Claims twice at the same moment; exactly one claim gets a run, and only that run exists.
 async fn one_claim_of_two(w: &World) -> anyhow::Result<dreaming::Claimed> {
     let (first, second) = studio_db::test_util::released_together(

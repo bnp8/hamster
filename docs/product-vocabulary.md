@@ -69,6 +69,12 @@ A batch is rejected whole only when its shape is wrong or nothing sound is left.
 run over the same evidence sees what was refused. While a full batch still waits, the
 project stays due (at most 24 runs a day).
 
+At most 100 runs in 24 hours read a project's code: the folders of a first scan, one per run,
+and later commits. The number is fixed in the code. Beyond it the code waits in the same order
+until the oldest of those runs is a day old, Studio logs a warning that names the project, and
+people's words are still learned. Code that waits is not dropped for the pending cap, and its
+30 days start again.
+
 A run may relate two existing terms with `relateTerms` when one sentence of its cited
 evidence names both as separate words; `same_as_in` names a term from the snapshot's
 `otherProjects` (other projects' accepted terms the evidence names, by id and names only). A
@@ -116,8 +122,8 @@ learns from what changed; `GET` lists the newest scan of each repository.
 | The feed over MCP | `read vocabulary/changes[?limit=]`: each change with a plain `says` line; a retirement carries `retired.why` as one fixed kind (`unused_90_days`, `withdrawn`, `merged` with `mergedInto`, `person`). `read vocabulary/status` adds `convergence.retired` (30 days, by kind) and `relations.byKind` |
 | Undo, Not a term, Correct | The feed, or `POST …/vocabulary/changes/<id>/undo`, `POST …/vocabulary/terms/<id>/not-a-term`, `POST …/vocabulary/terms/<id>/correct` with `{preferred, aliases, avoid:[{name,reason}], definition, instruction?, relations?:[{rel,term,project?}]}` (omit `instruction` or `relations` to keep them; empty clears) |
 
-Evidence is kept 30 days unprocessed, at most 500 pending per project; excerpts are
-cleared when settled. Forgetting a private memory (ADR 0011) does not delete a term that
+Evidence is kept 30 days unprocessed, at most 500 pending per project, not counting
+code; excerpts are cleared when settled. Forgetting a private memory (ADR 0011) does not delete a term that
 shared evidence still supports; a term resting only on withdrawn evidence (forgotten
 private messages, retired or removed documents) with no resolving code anchor is retired by
 the next review. Over the cap, agent-written items are dropped first and people's words last.

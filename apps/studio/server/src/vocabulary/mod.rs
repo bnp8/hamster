@@ -2,6 +2,7 @@
 //! OKF knowledge files (`type: term`); this module owns what surrounds them: code
 //! inventories that anchor terms, learning through project-mode dreaming, undo, and
 //! the Studio and agent surfaces that read them.
+mod code_runs;
 pub mod dreaming;
 pub mod evidence;
 pub mod feed;
