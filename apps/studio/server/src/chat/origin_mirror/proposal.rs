@@ -29,7 +29,7 @@ impl Proposal {
         kind: slack::UnfurlChannel,
         user: &str,
     ) -> AppResult<bool> {
-        let place = (self.org, self.project, self.thread);
+        let place = (self.org, self.project, Some(self.thread));
         let documents = vec![self.document];
         audience::reads_document(state, install, channel, kind, user, place, documents).await
     }
