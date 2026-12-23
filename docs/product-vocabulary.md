@@ -47,7 +47,12 @@ separately from private dreaming's two slots. A project is due when:
 | Schedule | New evidence and 6 hours since the last run, also while delivery is in progress (each delivery keeps the vocabulary it started with) |
 | Code moved | A new commit was scanned for one of its repositories |
 | Bootstrap | Its code was scanned for the first time; areas run one at a time |
-| Review | Daily, over up to 10 terms least recently reviewed |
+| Review | Daily, over up to 10 terms least recently reviewed. With new text waiting, the run reads both |
+
+A review with no new text starts no run and asks no model. Studio itself drops a code place
+that two scans did not find, retires a term that names no code place and was not used for 90
+days or rests only on withdrawn text, and marks the terms as reviewed. Terms people made are
+never retired. These changes stand in the feed without a run and can be undone.
 
 Every five minutes the vocabulary watch loop also reads each project's shared record since
 its watermarks: at most 100 new items per sweep, never filling the pending cap past 400 so
@@ -119,7 +124,8 @@ the next review. Over the cap, agent-written items are dropped first and people'
 
 Only a run the model answered counts as an attempt. After three runs in all, evidence that
 runs without an answer used up (not sent, out of time, a restart) is set aside: its text is
-kept, no run starts for it, and the status counts it as `setAside`. The next answered run,
-the daily review included, gives it back to the queue, as far as there is room. At most 500
+kept, no run starts for it, and the status counts it as `setAside`. The next answered run
+gives it back to the queue, as far as there is room; a project with nothing else waiting tries
+one item again a day after its last run. At most 500
 items per project are set aside, apart from the 500 pending; beyond that they are dropped in
 the same order, counted as `dropped` and logged. Retention runs on while text is set aside.

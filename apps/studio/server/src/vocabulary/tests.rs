@@ -638,6 +638,9 @@ async fn postgres_s3_vocabulary_seeds_and_sends_a_run_on_one_background_connecti
         let seeded = w.term("Task").await?.is_some();
         println!("MEASURE seeding on one connection: done {seeded}, after {:?}", at.elapsed());
 
+        // New text starts the run, and a review is due with it, so the claim reads knowledge.
+        let thread = w.conversation(w.alice, true).await?;
+        w.say(w.alice, thread, "A pitch is the agreed thing we build.").await?;
         settings::due_now(&w.state, w.org, w.project, "schedule").await?;
         sqlx::query("UPDATE vocabulary_settings SET review_due_at=now()-interval '1 minute' WHERE project_id=$1")
             .bind(w.project).execute(&w.state.pool).await?;
@@ -753,6 +756,8 @@ async fn postgres_s3_vocabulary_two_claims_at_once_start_one_review() -> anyhow:
     isolated("vocabulary_two_reviews", |w| async move {
         seed::seed_pending(&w.state).await?;
         assert!(w.term("Task").await?.is_some(), "the project has terms to review");
+        let thread = w.conversation(w.alice, true).await?;
+        w.say(w.alice, thread, "A pitch is the agreed thing we build.").await?;
         settings::due_now(&w.state, w.org, w.project, "schedule").await?;
         sqlx::query("UPDATE vocabulary_settings SET review_due_at=now()-interval '1 minute'")
             .execute(&w.state.pool).await?;
@@ -762,6 +767,70 @@ async fn postgres_s3_vocabulary_two_claims_at_once_start_one_review() -> anyhow:
             .bind(run.id).fetch_one(&w.state.pool).await?;
         assert!(reviewed > 0, "the run reviews terms");
         assert!(!due, "the day's review is used up once");
+        Ok(())
+    })
+    .await
+}
+
+/// Without new text no run starts and no conversation with the agent is opened. Studio retires
+/// what nobody used for 90 days and leaves people's terms and used ones alone.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_review_without_new_text_starts_no_run() -> anyhow::Result<()> {
+    isolated("vocabulary_quiet_review", |w| async move {
+        use knowledge_files::okf::Status;
+        let pool = w.state.pool.clone();
+        seed::seed_pending(&w.state).await?;
+        let brief = w.term("Brief").await?.context("a starter term")?.0;
+        terms::correct(&w.state, w.org, w.project, w.alice, Some(brief), &terms::Draft {
+            preferred: "Brief".into(),
+            definition: "Our one-page start of a piece of work.".into(),
+            ..terms::Draft::default()
+        }, "studio:test", "correct-brief").await?;
+        let task = w.term("Task").await?.context("a starter term")?.0;
+        sqlx::query("UPDATE vocabulary_changes SET created_at=now()-interval '91 days' WHERE term_id<>$1")
+            .bind(task).execute(&pool).await?;
+        let due = "UPDATE vocabulary_settings SET review_due_at=now()-interval '1 minute',next_due_at=now()-interval '1 minute'";
+        sqlx::query(due).execute(&pool).await?;
+
+        assert!(dreaming::claim(&w.state).await?.is_none(), "no run to send");
+
+        let started = || async {
+            sqlx::query_as::<_, (i64, i64)>("SELECT (SELECT count(*) FROM vocabulary_runs),(SELECT count(*) FROM agent_conversations)")
+                .fetch_one(&pool).await
+        };
+        assert_eq!(started().await?, (0, 0));
+        for (name, status) in [
+            ("Brief", Status::Accepted),
+            ("Task", Status::Accepted),
+            ("Spec", Status::Retired),
+            ("Plan", Status::Retired),
+            ("Release", Status::Retired),
+        ] {
+            assert_eq!(w.term(name).await?.context(name)?.2, Some(status), "{name}");
+        }
+        let (reviewed, later): (Value, bool) = sqlx::query_as("SELECT reviewed,review_due_at>now()+interval '23 hours' FROM vocabulary_settings WHERE project_id=$1")
+            .bind(w.project).fetch_one(&pool).await?;
+        assert_eq!(reviewed.as_object().map(serde_json::Map::len), Some(5), "{reviewed}");
+        assert!(later, "the next review is a day away");
+
+        // The feed says why, and a person can undo it as after a run.
+        let feed = feed::read(&w.state, w.project, 50).await?;
+        let retired: Vec<&Value> = feed.iter().filter(|c| c["operation"] == "retire").collect();
+        assert_eq!(retired.len(), 3);
+        assert!(retired.iter().all(|c| c["retired"]["why"] == "unused_90_days" && c["runId"].is_null()), "{retired:?}");
+        let change: Uuid = retired[0]["id"].as_str().context("a change")?.parse()?;
+        let undone: Uuid = retired[0]["termId"].as_str().context("a term")?.parse()?;
+        terms::undo(&w.state, w.org, w.project, w.bob, change).await?;
+        let graph = knowledge_files::system_graph(&w.state, w.project).await?;
+        assert_eq!(graph.nodes[&undone].concept.as_ref().and_then(|c| c.status), Some(Status::Accepted));
+
+        // The next day changes nothing and starts nothing either.
+        sqlx::query(due).execute(&pool).await?;
+        let head = knowledge_files::head(&w.state, w.project).await?;
+        assert!(dreaming::claim(&w.state).await?.is_none());
+        assert_eq!(started().await?, (0, 0));
+        assert_eq!(knowledge_files::head(&w.state, w.project).await?, head);
         Ok(())
     })
     .await

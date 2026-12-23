@@ -7,6 +7,7 @@ pub mod evidence;
 pub mod feed;
 pub mod inventory;
 pub mod record;
+mod review;
 pub mod seed;
 pub mod settings;
 pub mod status;
