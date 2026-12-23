@@ -288,7 +288,7 @@ async fn postgres_s3_dreaming_retries_starting_workspace_in_same_run() -> anyhow
         sqlx::query("UPDATE memory_dream_owners SET next_due_at=now()-interval '1 day' WHERE org_id=$1 AND owner_id=$2")
             .bind(w.org).bind(w.alice).execute(&w.state.pool).await?;
 
-        dreaming::tick(&w.state).await?;
+        dreaming::tick(&w.state, &w.state).await?;
         let (run, run_state, run_conversation, operation, error): (Uuid, String, Uuid, String, Option<String>) =
             sqlx::query_as("SELECT id,state,conversation_id,dispatch_operation,error FROM memory_dream_runs WHERE owner_id=$1")
                 .bind(w.alice).fetch_one(&w.state.pool).await?;
@@ -307,7 +307,7 @@ async fn postgres_s3_dreaming_retries_starting_workspace_in_same_run() -> anyhow
             .execute(&w.state.pool).await?;
         sqlx::query("UPDATE memory_dream_runs SET updated_at=now()-interval '16 seconds' WHERE id=$1")
             .bind(run).execute(&w.state.pool).await?;
-        dreaming::tick(&w.state).await?;
+        dreaming::tick(&w.state, &w.state).await?;
         let resumed: (Uuid, String, Uuid, String, Option<String>) =
             sqlx::query_as("SELECT id,state,conversation_id,dispatch_operation,error FROM memory_dream_runs WHERE owner_id=$1")
                 .bind(w.alice).fetch_one(&w.state.pool).await?;
@@ -317,7 +317,7 @@ async fn postgres_s3_dreaming_retries_starting_workspace_in_same_run() -> anyhow
             sqlx::query_as("SELECT state,attempts,run_id FROM memory_evidence WHERE owner_id=$1")
                 .bind(w.alice).fetch_one(&w.state.pool).await?;
         assert_eq!(evidence_after, evidence);
-        dreaming::tick(&w.state).await?;
+        dreaming::tick(&w.state, &w.state).await?;
         assert_eq!(harness.messages.lock().unwrap().len(), 1, "successful dispatch is not retried");
         server.abort();
         Ok(())
@@ -817,13 +817,13 @@ async fn postgres_s3_memory_evidence_outlives_runs_that_gave_no_answer() -> anyh
 
         // Two failed sends, then a run whose lease ran out before it was delivered.
         due().await?;
-        dreaming::tick(&w.state).await?;
+        dreaming::tick(&w.state, &w.state).await?;
         assert_eq!(evidence().await?, kept, "after one failed send");
         let first = hours().await?;
-        dreaming::tick(&w.state).await?;
+        dreaming::tick(&w.state, &w.state).await?;
         assert_eq!(runs().await?, 1, "a failing send does not repeat at once");
         due().await?;
-        dreaming::tick(&w.state).await?;
+        dreaming::tick(&w.state, &w.state).await?;
         assert_eq!(evidence().await?, kept, "after two failed sends");
         assert!(hours().await? >= first * 1.9, "the second wait is longer: {first} then {}", hours().await?);
         due().await?;
@@ -1013,4 +1013,65 @@ async fn postgres_s3_memory_set_aside_starts_no_run_and_is_bounded() -> anyhow::
         Ok(())
     })
     .await
+}
+
+/// One whole step on a background pool of one connection, as a small workspace has: the run
+/// reaches the agent, though a send holds a connection while it uses others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_memory_run_is_sent_on_one_background_connection() -> anyhow::Result<()> {
+    use crate::integrations::conversations::fake_harness::{Environment, Harness};
+    let scratch = studio_db::test_util::TestSchema::create("memory_one_connection", 2).await?;
+    let result = async {
+        let w = world(
+            crate::db_watch::pool_options(5)
+                .connect_with(scratch.options())
+                .await?,
+        )
+        .await?;
+        let small = crate::db_watch::pool_options(1)
+            .connect_with(scratch.options())
+            .await?;
+        let background = AppState {
+            authz: Arc::new(w.state.authz.on_pool(small.clone())),
+            pool: small,
+            config: w.state.config.clone(),
+        };
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let _environment = Environment::capture();
+        let harness = Harness::default();
+        let (runtime, server) = harness.serve().await?;
+        // SAFETY: isolated database smokes run serially; Environment restores these.
+        unsafe {
+            std::env::set_var("STUDIO_ORGANIZATION_EXECUTION_JSON", json!({w.org.to_string():{"tenantId":"tenant","projectId":"profile","runtimeUrl":runtime,"applicationId":"system-agent","revision":"rev"}}).to_string());
+            std::env::set_var("STUDIO_HARNESS_SERVICE_SECRET", "s".repeat(48));
+            std::env::set_var("STUDIO_HARNESS_URL", &runtime);
+            std::env::set_var("STUDIO_BACKEND_CREDENTIALS_JSON", "{}");
+        }
+        sqlx::query("INSERT INTO team_workspaces(project_id,org_id,phase,generation) VALUES($1,$2,'active',1)")
+            .bind(w.project).bind(w.org).execute(&w.state.pool).await?;
+        sqlx::query("INSERT INTO team_workspace_bindings(id,project_id,generation,sandbox_id,sandbox_name,route_url) VALUES($1,$2,1,'test','test',$3)")
+            .bind(Uuid::new_v4()).bind(w.project).bind(format!("{runtime}/sandboxes/test/"))
+            .execute(&w.state.pool).await?;
+        let conversation = w.conversation(w.alice).await?;
+        w.say(w.alice, conversation, "I prefer concise project updates").await?;
+        sqlx::query("UPDATE memory_dream_owners SET next_due_at=now()-interval '1 day' WHERE owner_id=$1")
+            .bind(w.alice).execute(&w.state.pool).await?;
+
+        let at = std::time::Instant::now();
+        let step = dreaming::tick(&background, &w.state).await;
+        let run: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT state,error FROM memory_dream_runs WHERE owner_id=$1")
+                .bind(w.alice).fetch_optional(&w.state.pool).await?;
+        let sent = harness.messages.lock().unwrap().len();
+        println!("MEASURE one memory step on one connection: {step:?}, run {run:?}, sent {sent}, after {:?}", at.elapsed());
+        server.abort();
+        step?;
+        anyhow::ensure!(run == Some(("proposing".into(), None)), "the run was not sent: {run:?}");
+        anyhow::ensure!(sent == 1, "one message starts the run, {sent} were sent");
+        Ok(())
+    }
+    .await;
+    scratch.drop().await?;
+    result
 }

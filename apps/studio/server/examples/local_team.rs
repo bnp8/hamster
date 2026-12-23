@@ -242,7 +242,7 @@ async fn serve() -> anyhow::Result<()> {
     };
     let knowledge = tokio::spawn(studio::knowledge_files::run_maintenance(
         background_state.clone(),
-        pool.clone(),
+        state.clone(),
     ));
     // As `studio serve`: memory and vocabulary dreaming claim work on the background pool, so a
     // step that needs more than that pool has shows here too.

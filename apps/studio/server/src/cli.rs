@@ -452,7 +452,7 @@ async fn serve() -> anyhow::Result<()> {
     // Product vocabulary: scan project code when it moves, for term anchors.
     let knowledge_maintenance = tokio::spawn(crate::knowledge_files::maintenance::run(
         background_state.clone(),
-        state.pool.clone(),
+        state.clone(),
     ));
     let vocabulary_watch = tokio::spawn(crate::vocabulary::watch(background_state.clone()));
     // Continuations from before migration 0117 are linked to their recovery; the task

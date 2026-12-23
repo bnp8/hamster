@@ -98,7 +98,9 @@ const TICK: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The background loop every Studio entrypoint runs: one `tick` every `TICK`. A failed step is
 /// logged and retried; claims are leased, so concurrent replicas never run one owner twice.
-/// `state` works on the background pool; vocabulary runs are sent as `sender`.
+/// `state` works on the background pool. Runs are sent as `sender`, on the pool every other
+/// agent message uses: a send holds one connection while it reaches the agent and uses others
+/// meanwhile, which a background pool of one connection cannot give it.
 pub async fn run(state: AppState, sender: AppState) {
     // Once per installation: a start that finds no order for it reads one empty table.
     for separated in [
@@ -114,7 +116,7 @@ pub async fn run(state: AppState, sender: AppState) {
         }
     }
     loop {
-        if let Err(error) = tick(&state).await {
+        if let Err(error) = tick(&state, &sender).await {
             tracing::warn!(%error, "Private memory dreaming step pending");
         }
         // Project vocabulary runs share this loop with their own limits (ADR 0012).
@@ -126,12 +128,12 @@ pub async fn run(state: AppState, sender: AppState) {
 }
 
 /// One background step: reconcile leases and retention, then claim and dispatch at most one run.
-pub async fn tick(state: &AppState) -> AppResult<()> {
+pub async fn tick(state: &AppState, sender: &AppState) -> AppResult<()> {
     expire_leases(state).await?;
     super::evidence::expire(state).await?;
-    retry_pending(state).await?;
+    retry_pending(sender).await?;
     if let Some(run) = claim(state).await? {
-        dispatch(state, &run).await?;
+        dispatch(sender, &run).await?;
     }
     Ok(())
 }
