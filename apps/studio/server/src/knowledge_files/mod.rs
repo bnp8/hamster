@@ -1777,10 +1777,8 @@ pub(crate) async fn apply_system(
     storage: &Storage,
 ) -> AppResult<Uuid> {
     let mut tx = state.pool.begin().await?;
-    let revision = apply_system_tx(
-        state, &mut tx, project, actor, operation, None, upserts, storage,
-    )
-    .await?;
+    let revision =
+        apply_system_tx(&mut tx, project, actor, operation, None, upserts, storage).await?;
     tx.commit().await?;
     Ok(revision.0)
 }
@@ -1790,7 +1788,6 @@ pub(crate) async fn apply_system(
 /// Returns the revision and whether it replays an earlier identical operation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_system_tx(
-    state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     project: Uuid,
     actor: Uuid,
@@ -1825,8 +1822,13 @@ pub(crate) async fn apply_system_tx(
         ));
     }
     let current = match head {
+        // The caller holds a connection: the manifest is found on it, never on a second one.
         Some(head) => {
-            load_unchecked(state, project, Some(head), storage)
+            let reference = manifest_reference(&mut **tx, project, head)
+                .await?
+                .ok_or(AppError::NotFound)?;
+            let manifest = read_manifest(storage, project, head, reference).await?;
+            manifest_files(project, head, manifest, storage)
                 .await?
                 .files
         }
@@ -1940,6 +1942,16 @@ pub(crate) async fn load_unchecked(
     storage: &Storage,
 ) -> AppResult<Snapshot> {
     let (revision, manifest) = manifest_at(state, project, revision, storage).await?;
+    manifest_files(project, revision, manifest, storage).await
+}
+
+/// The files a published manifest names, from the cached graph or from storage.
+async fn manifest_files(
+    project: Uuid,
+    revision: Uuid,
+    manifest: Manifest,
+    storage: &Storage,
+) -> AppResult<Snapshot> {
     if let Some(graph) = graph::cached_graph(project, revision, storage.identity())
         && graph.nodes.len() == manifest.files.len()
         && manifest.files.iter().all(|file| {
@@ -2016,7 +2028,7 @@ async fn manifest_at(
         .flatten()
         .ok_or(AppError::NotFound)?,
     };
-    let reference = manifest_reference(state, project, revision)
+    let reference = manifest_reference(&state.pool, project, revision)
         .await?
         .ok_or(AppError::NotFound)?;
     Ok((
@@ -2026,7 +2038,7 @@ async fn manifest_at(
 }
 
 async fn manifest_reference(
-    state: &AppState,
+    db: impl sqlx::PgExecutor<'_>,
     project: Uuid,
     revision: Uuid,
 ) -> AppResult<Option<Value>> {
@@ -2035,7 +2047,7 @@ async fn manifest_reference(
     )
     .bind(project)
     .bind(revision)
-    .fetch_optional(&state.pool)
+    .fetch_optional(db)
     .await?)
 }
 
@@ -2073,7 +2085,7 @@ pub(crate) async fn published_readable_candidates(
     let Some(revision) = head(state, project).await? else {
         return Ok(Some((Uuid::nil(), Vec::new())));
     };
-    let reference = manifest_reference(state, project, revision).await?;
+    let reference = manifest_reference(&state.pool, project, revision).await?;
     let load = async {
         let reference = reference.ok_or(AppError::NotFound)?;
         read_manifest(&Storage::configured()?, project, revision, reference).await

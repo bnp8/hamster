@@ -402,13 +402,13 @@ async fn postgres_s3_vocabulary_evidence_outlives_runs_that_gave_no_answer() -> 
 
         // Two failed sends, then a run whose lease ran out before it was delivered.
         due().await?;
-        dreaming::tick(&w.state).await?;
+        dreaming::tick(&w.state, &w.state).await?;
         assert_eq!(evidence().await?, kept, "after one failed send");
         let first = hours().await?;
-        dreaming::tick(&w.state).await?;
+        dreaming::tick(&w.state, &w.state).await?;
         assert_eq!(runs().await?, 1, "a failing send does not repeat at once");
         due().await?;
-        dreaming::tick(&w.state).await?;
+        dreaming::tick(&w.state, &w.state).await?;
         assert_eq!(evidence().await?, kept, "after two failed sends");
         assert!(hours().await? >= first * 1.9, "the second wait is longer: {first} then {}", hours().await?);
         due().await?;
@@ -549,4 +549,86 @@ async fn postgres_s3_vocabulary_set_aside_starts_no_run_and_is_bounded() -> anyh
         Ok(())
     })
     .await
+}
+
+/// Seeding and one whole step of the loop on a background pool of one connection, as a small
+/// workspace has. Each once held that connection and asked the pool for another, so neither ever
+/// finished there: no starter term was added and no run was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_seeds_and_sends_a_run_on_one_background_connection()
+-> anyhow::Result<()> {
+    use crate::integrations::conversations::fake_harness::{Environment, Harness};
+    let scratch = studio_db::test_util::TestSchema::create("vocabulary_one_connection", 2).await?;
+    let result = async {
+        let w = world(
+            crate::db_watch::pool_options(5)
+                .connect_with(scratch.options())
+                .await?,
+        )
+        .await?;
+        let small = crate::db_watch::pool_options(1)
+            .connect_with(scratch.options())
+            .await?;
+        let background = AppState {
+            authz: Arc::new(w.state.authz.on_pool(small.clone())),
+            pool: small,
+            config: w.state.config.clone(),
+        };
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let _environment = Environment::capture();
+        let harness = Harness::default();
+        let (runtime, server) = harness.serve().await?;
+        // SAFETY: isolated database smokes run serially; Environment restores these.
+        unsafe {
+            std::env::set_var("STUDIO_ORGANIZATION_EXECUTION_JSON", json!({w.org.to_string():{"tenantId":"tenant","projectId":"profile","runtimeUrl":runtime,"applicationId":"system-agent","revision":"rev"}}).to_string());
+            std::env::set_var("STUDIO_HARNESS_SERVICE_SECRET", "s".repeat(48));
+            std::env::set_var("STUDIO_HARNESS_URL", &runtime);
+            std::env::set_var("STUDIO_BACKEND_CREDENTIALS_JSON", "{}");
+        }
+        sqlx::query("INSERT INTO team_workspaces(project_id,org_id,phase,generation) VALUES($1,$2,'active',1)")
+            .bind(w.project).bind(w.org).execute(&w.state.pool).await?;
+        sqlx::query("INSERT INTO team_workspace_bindings(id,project_id,generation,sandbox_id,sandbox_name,route_url) VALUES($1,$2,1,'test','test',$3)")
+            .bind(Uuid::new_v4()).bind(w.project).bind(format!("{runtime}/sandboxes/test/"))
+            .execute(&w.state.pool).await?;
+        // The project has published knowledge, so both steps read it.
+        knowledge_files::apply_system(
+            &w.state,
+            w.project,
+            w.alice,
+            "seed-one-connection",
+            vec![(
+                Uuid::new_v4(),
+                "notes/one.md".into(),
+                "---\ntype: note\ntitle: \"One\"\n---\nOne connection.\n".into(),
+            )],
+            &Storage::configured()?,
+        )
+        .await?;
+
+        let at = std::time::Instant::now();
+        seed::seed_pending(&background).await?;
+        let seeded = w.term("Task").await?.is_some();
+        println!("MEASURE seeding on one connection: done {seeded}, after {:?}", at.elapsed());
+
+        settings::due_now(&w.state, w.org, w.project, "schedule").await?;
+        sqlx::query("UPDATE vocabulary_settings SET review_due_at=now()-interval '1 minute' WHERE project_id=$1")
+            .bind(w.project).execute(&w.state.pool).await?;
+        let at = std::time::Instant::now();
+        let step = dreaming::tick(&background, &w.state).await;
+        let run: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT state,error FROM vocabulary_runs WHERE project_id=$1")
+                .bind(w.project).fetch_optional(&w.state.pool).await?;
+        let sent = harness.messages.lock().unwrap().len();
+        println!("MEASURE one step on one connection: {step:?}, run {run:?}, sent {sent}, after {:?}", at.elapsed());
+        server.abort();
+        anyhow::ensure!(seeded, "the starter terms were not added");
+        step?;
+        anyhow::ensure!(run == Some(("proposing".into(), None)), "the run was not sent: {run:?}");
+        anyhow::ensure!(sent == 1, "one message starts the run, {sent} were sent");
+        Ok(())
+    }
+    .await;
+    scratch.drop().await?;
+    result
 }

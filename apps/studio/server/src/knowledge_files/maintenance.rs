@@ -601,7 +601,6 @@ async fn undo_tx(
         }
     }
     let (revision, _) = apply_system_tx(
-        state,
         tx,
         project,
         actor,

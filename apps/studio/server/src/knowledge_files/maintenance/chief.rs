@@ -444,7 +444,7 @@ pub(crate) async fn execute(
             let proposal: Proposal = serde_json::from_value(args).map_err(|_| {
                 invalid("Supply changes with a document, supporting evidence and a reason.")
             })?;
-            let (response, revision) = publish(state, &mut tx, &run, &graph, proposal).await?;
+            let (response, revision) = publish(&mut tx, &run, &graph, proposal).await?;
             published = revision;
             response
         }
@@ -899,7 +899,6 @@ fn document(node: &Node, offset: usize, limit: usize) -> Value {
 }
 
 async fn publish(
-    state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     run: &sqlx::postgres::PgRow,
     graph: &graph::Graph,
@@ -1084,7 +1083,6 @@ async fn publish(
     if !updates.is_empty() {
         result = Some(
             apply_system_tx(
-                state,
                 tx,
                 project,
                 ACTOR,

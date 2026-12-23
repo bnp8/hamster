@@ -391,6 +391,7 @@ async fn serve() -> anyhow::Result<()> {
     // Private memory dreaming and vocabulary dreaming claim work on the background pool.
     let dreaming = tokio::spawn(crate::intelligence::memory::dreaming::run(
         background_state.clone(),
+        state.clone(),
     ));
     let signals_discovery = crate::signal_discovery::start(state.clone())?;
     let incident_notices = crate::signal_discovery::incident_reader::start(state.clone());

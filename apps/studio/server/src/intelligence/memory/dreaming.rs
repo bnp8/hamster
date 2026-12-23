@@ -98,7 +98,8 @@ const TICK: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The background loop every Studio entrypoint runs: one `tick` every `TICK`. A failed step is
 /// logged and retried; claims are leased, so concurrent replicas never run one owner twice.
-pub async fn run(state: AppState) {
+/// `state` works on the background pool; vocabulary runs are sent as `sender`.
+pub async fn run(state: AppState, sender: AppState) {
     // Once per installation: a start that finds no order for it reads one empty table.
     for separated in [
         separate_unanswered(&state).await,
@@ -117,7 +118,7 @@ pub async fn run(state: AppState) {
             tracing::warn!(%error, "Private memory dreaming step pending");
         }
         // Project vocabulary runs share this loop with their own limits (ADR 0012).
-        if let Err(error) = crate::vocabulary::dreaming::tick(&state).await {
+        if let Err(error) = crate::vocabulary::dreaming::tick(&state, &sender).await {
             tracing::warn!(%error, "Vocabulary dreaming step pending");
         }
         tokio::time::sleep(TICK).await;
