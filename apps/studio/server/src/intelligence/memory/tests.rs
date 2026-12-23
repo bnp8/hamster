@@ -1144,3 +1144,70 @@ async fn postgres_s3_memory_set_aside_is_taken_up_once_runs_are_answered() -> an
     })
     .await
 }
+
+/// Two replicas claim at the same moment. With one person due, one run takes their items once;
+/// with one place left and two people due, only one more run starts.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_memory_two_claims_at_once_start_one_run() -> anyhow::Result<()> {
+    isolated("memory_two_claims", |w| async move {
+        let pool = w.state.pool.clone();
+        let at_once = || {
+            studio_db::test_util::released_together(
+                &w.state.pool,
+                "memory-dream-claim",
+                dreaming::claim(&w.state),
+                dreaming::claim(&w.state),
+            )
+        };
+        let conversation = w.conversation(w.alice).await?;
+        for text in ["I prefer concise project updates", "I prefer tabs"] {
+            w.say(w.alice, conversation, text).await?;
+        }
+        sqlx::query("UPDATE memory_dream_owners SET next_due_at=now()-interval '1 minute'")
+            .execute(&pool)
+            .await?;
+        let run = only_run(at_once().await?)?;
+        assert_eq!(run.scope.owner, w.alice);
+        let taken: Vec<(String, Option<Uuid>, i64)> =
+            sqlx::query_as("SELECT state,run_id,count(*) FROM memory_evidence GROUP BY 1,2")
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(taken, vec![("claimed".into(), Some(run.id), 2)]);
+
+        // Alice's run keeps one of the two places.
+        assert_eq!(dreaming::MAX_ACTIVE, 2);
+        for owner in [w.bob, w.impostor] {
+            let conversation = w.conversation(owner).await?;
+            w.say(owner, conversation, "I prefer YAML configs").await?;
+        }
+        sqlx::query("UPDATE memory_dream_owners SET next_due_at=now()-interval '1 minute'")
+            .execute(&pool)
+            .await?;
+        let next = only_run(at_once().await?)?;
+        assert_ne!(next.scope.owner, w.alice);
+        let active: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM memory_dream_runs WHERE state='proposing'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(active, 2);
+        let waiting: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM memory_evidence WHERE state='pending'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(waiting, 1, "the other person still waits");
+        Ok(())
+    })
+    .await
+}
+
+type ClaimResult = AppResult<Option<dreaming::Run>>;
+
+/// The run of two claims made at once, when exactly one of them got one.
+fn only_run((first, second): (ClaimResult, ClaimResult)) -> anyhow::Result<dreaming::Run> {
+    match (first?, second?) {
+        (Some(run), None) | (None, Some(run)) => Ok(run),
+        (Some(_), Some(_)) => anyhow::bail!("both claims started a run"),
+        (None, None) => anyhow::bail!("neither claim started a run"),
+    }
+}
