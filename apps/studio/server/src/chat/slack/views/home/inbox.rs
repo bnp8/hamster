@@ -127,6 +127,18 @@ pub(super) async fn act(
     Ok(false)
 }
 
+/// The head is the one Home showed, even when `detail` has a newer one.
+fn review_form(project: Uuid, change: &str, head: &str, approve: bool, detail: &Value) -> Request {
+    let base = word(&detail["baseSha"]).filter(|_| approve);
+    Request::ReviewChange {
+        project,
+        change: change.to_owned(),
+        head: head.to_owned(),
+        base: base.map(str::to_owned),
+        approve,
+    }
+}
+
 /// The menu's Approve & merge or Request changes: what it acts on, and nothing until submit.
 pub(super) fn review_modal(form: Form, approve: bool, title: &str, url: &str) -> AppResult<Value> {
     let (heading, submit, said) = if approve {
@@ -184,6 +196,15 @@ pub(super) fn review_outcome(
     })
 }
 
+fn review_args(change: &str, head: &str, base: Option<String>, event_id: &str) -> Value {
+    let mut args = json!({"changeId": change, "headSha": head,
+        "operationId": format!("slack-home-review-{event_id}")});
+    if let Some(base) = base {
+        args["baseSha"] = json!(base);
+    }
+    args
+}
+
 /// Approves or sends back the change at the head Home showed, then tells the member.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::chat::slack::views) async fn review_submit(
@@ -194,6 +215,7 @@ pub(in crate::chat::slack::views) async fn review_submit(
     user: &str,
     change: &str,
     head: &str,
+    base: Option<String>,
     approve: bool,
 ) -> AppResult<bool> {
     let capability = if approve {
@@ -201,8 +223,7 @@ pub(in crate::chat::slack::views) async fn review_submit(
     } else {
         "changes.reject"
     };
-    let args = json!({"changeId": change, "headSha": head,
-        "operationId": format!("slack-home-review-{event_id}")});
+    let args = review_args(change, head, base, event_id);
     let result = worker::run(state, grant, capability, args).await;
     let url = links::change(state.config.origin(), grant.project_id, change);
     let Some((said, done)) = review_outcome(&result, approve, &url) else {
@@ -356,12 +377,7 @@ pub(in crate::chat::slack::views) async fn form(
         let form = Form {
             user: user.to_owned(),
             connection: person.connection,
-            request: Request::ReviewChange {
-                project,
-                change: change.to_owned(),
-                head: head.to_owned(),
-                approve,
-            },
+            request: review_form(project, change, head, approve, &detail),
         };
         return review_modal(form, approve, title, &url);
     }
@@ -577,6 +593,7 @@ mod tests {
                 project: Uuid::nil(),
                 change: "submission:1".into(),
                 head: "abc".into(),
+                base: None,
                 approve: true,
             },
         };
@@ -605,6 +622,55 @@ mod tests {
             review_outcome(&Err(AppError::from(anyhow::anyhow!("db"))), true, "u").is_none(),
             "retried, not reported"
         );
+    }
+
+    #[test]
+    fn an_approval_sends_the_head_home_showed_and_the_base_the_form_opened_with() {
+        // Home showed "abc"; the change has a newer head by the time the form opens.
+        let detail = json!({"title": "T", "headSha": "def", "baseSha": "123"});
+        let saved = |approve: bool, detail: &Value| -> Value {
+            let form = Form {
+                user: "U1".into(),
+                connection: Uuid::nil(),
+                request: review_form(Uuid::nil(), "github:1", "abc", approve, detail),
+            };
+            let view = review_modal(form, approve, "T", "https://h/c/1").unwrap();
+            serde_json::from_str(view["private_metadata"].as_str().unwrap()).unwrap()
+        };
+        let sent = |saved: Value| -> Value {
+            let form: Form = serde_json::from_value(saved).unwrap();
+            let Request::ReviewChange {
+                change, head, base, ..
+            } = form.request
+            else {
+                panic!("not a review form");
+            };
+            review_args(&change, &head, base, "ev1")
+        };
+        let without_base = json!({"changeId": "github:1", "headSha": "abc",
+            "operationId": "slack-home-review-ev1"});
+
+        let approval = saved(true, &detail);
+        assert_eq!(
+            approval["request"]["ReviewChange"],
+            json!({"project": Uuid::nil(), "change": "github:1", "head": "abc",
+                "base": "123", "approve": true})
+        );
+        assert_eq!(
+            sent(approval),
+            json!({"changeId": "github:1", "headSha": "abc", "baseSha": "123",
+                "operationId": "slack-home-review-ev1"})
+        );
+
+        // A form saved before forms carried a base, and a change that has none.
+        let old = json!({"user": "U1", "connection": Uuid::nil(), "request": {"ReviewChange":
+            {"project": Uuid::nil(), "change": "github:1", "head": "abc", "approve": true}}});
+        assert_eq!(saved(true, &json!({"headSha": "def"})), old);
+        assert_eq!(sent(old), without_base);
+
+        let send_back = saved(false, &detail);
+        assert!(send_back["request"]["ReviewChange"].get("base").is_none());
+        assert_eq!(sent(send_back), without_base);
     }
 
     #[test]
