@@ -1905,7 +1905,16 @@ async fn refresh_card_with_install(
         }
         Err(error) => {
             if is_permanent_slack_error(&error.to_string()) {
-                close_posted(pool, card.id).await?;
+                sqlx::query(
+                    "UPDATE slack_alignment_cards \
+                     SET state='closed', \
+                         detail=(detail - 'needsRefresh' - 'updatedByName' - 'revisionDiff' - 'claimedUntil' - 'nextAttemptAt'), \
+                         updated_at=now() \
+                     WHERE id=$1",
+                )
+                .bind(card.id)
+                .execute(pool)
+                .await?;
             } else {
                 schedule_retry_backoff(pool, card.id, 1).await?;
                 return Err(error);
@@ -1916,7 +1925,8 @@ async fn refresh_card_with_install(
 }
 
 /// Takes a posted card's text out of a channel where somebody may no longer read the proposal,
-/// and closes the card, so its next revision asks people directly.
+/// and closes the card, so its next revision asks people directly. The record forgets the text
+/// too: a question to Chief in the card's thread quotes it.
 async fn withdraw_card(
     pool: &PgPool,
     install: &Install,
@@ -1935,18 +1945,16 @@ async fn withdraw_card(
         schedule_retry_backoff(pool, card.id, 1).await?;
         return Err(error);
     }
-    close_posted(pool, card.id).await
-}
-
-async fn close_posted(pool: &PgPool, id: Uuid) -> AppResult<()> {
     sqlx::query(
         "UPDATE slack_alignment_cards \
          SET state='closed', \
-             detail=(detail - 'needsRefresh' - 'updatedByName' - 'revisionDiff' - 'claimedUntil' - 'nextAttemptAt'), \
+             detail=(detail - ARRAY['card','text','needsRefresh','updatedByName','revisionDiff', \
+                                    'claimedUntil','nextAttemptAt','deleteIfEmpty']) \
+                    || jsonb_build_object('shown', true), \
              updated_at=now() \
          WHERE id=$1",
     )
-    .bind(id)
+    .bind(card.id)
     .execute(pool)
     .await?;
     Ok(())
@@ -2005,15 +2013,16 @@ pub(crate) async fn settle_next(state: &AppState) -> AppResult<bool> {
         mark_outcome_shown(&state.pool, card.id).await?;
         return Ok(true);
     };
-    settle_card_with_install(&state.pool, &install, &card).await?;
+    settle_card_with_install(state, &install, &card).await?;
     Ok(true)
 }
 
 async fn settle_card_with_install(
-    pool: &PgPool,
+    state: &AppState,
     install: &Install,
     card: &CardRow,
 ) -> AppResult<()> {
+    let pool = &state.pool;
     let Some(ts) = card.message_ts.as_deref() else {
         mark_outcome_shown(pool, card.id).await?;
         return Ok(());
@@ -2061,6 +2070,14 @@ async fn settle_card_with_install(
                 }
             }
         }
+    }
+
+    let Some(org) = install_org_id(pool, install.id).await? else {
+        mark_outcome_shown(pool, card.id).await?;
+        return Ok(());
+    };
+    if !channel_reads_card(state, install, org, card).await? {
+        return withdraw_card(pool, install, card, ts).await;
     }
 
     let question = card.detail["text"].as_str().unwrap_or("Team decision");
@@ -2287,7 +2304,7 @@ pub(crate) async fn handle_click(
         if card.detail["outcome"]["event"].as_str() == Some(event_id)
             && !card.detail["shown"].as_bool().unwrap_or(false)
         {
-            let _ = settle_card_with_install(&state.pool, install, &card).await;
+            let _ = settle_card_with_install(state, install, &card).await;
             return Ok(true);
         }
         let notice = already_settled_notice(&card.detail);
@@ -2345,6 +2362,31 @@ pub(crate) async fn handle_click(
             &format!("You need Approve permission on {project_name} to decide this proposal."),
         )
         .await;
+        return Ok(true);
+    }
+
+    // Every step below draws the card again, so it is taken out of a channel where somebody may
+    // no longer read it.
+    let notice = match channel_reads_card(state, install, install_org, &card).await {
+        Ok(true) => None,
+        Ok(false) => {
+            if let Err(error) = withdraw_card(&state.pool, install, &card, &click.message_ts).await
+            {
+                tracing::warn!(%error, card = %card.id, "alignment card could not be withdrawn");
+            }
+            Some(format!(
+                "Not everyone in this channel can read this proposal. Open it in {PRODUCT_NAME} to decide."
+            ))
+        }
+        Err(error) => {
+            tracing::warn!(%error, card = %card.id, "alignment card readers could not be checked");
+            Some(format!(
+                "{PRODUCT_NAME} could not record that decision right now. Try again in a moment."
+            ))
+        }
+    };
+    if let Some(notice) = notice {
+        let _ = worker::tell(install, &msg, &notice).await;
         return Ok(true);
     }
 
@@ -3179,6 +3221,21 @@ g2
         read_card(pool, id).await
     }
 
+    /// Every edit so far took the proposal's text away.
+    fn assert_withdrawn(calls: &Mutex<Vec<(String, Value)>>) {
+        let log = calls.lock().unwrap();
+        let edits: Vec<String> = log
+            .iter()
+            .filter(|(m, _)| m == "chat.update")
+            .map(|(_, body)| body.to_string())
+            .collect();
+        assert!(!edits.is_empty());
+        for edit in edits {
+            assert!(edit.contains("no longer shown"), "{edit}");
+            assert!(!edit.contains("Pay bands"), "{edit}");
+        }
+    }
+
     fn posts(calls: &Mutex<Vec<(String, Value)>>) -> usize {
         let log = calls.lock().unwrap();
         log.iter().filter(|(m, _)| m == "chat.postMessage").count()
@@ -3915,7 +3972,7 @@ g2
                     .fetch_one(&pool)
                     .await?,
                 );
-                settle_card_with_install(&pool, &install, &perm_row).await?;
+                settle_card_with_install(&state, &install, &perm_row).await?;
                 *fail_update_permanent.lock().unwrap() = false;
                 let perm_shown: Option<bool> = sqlx::query_scalar(
                     "SELECT (detail->>'shown')::boolean FROM slack_alignment_cards WHERE id=$1",
@@ -4383,7 +4440,7 @@ g2
                     .await?,
                 );
                 assert_eq!(del_settled.detail["deleteIfEmpty"], json!(true));
-                settle_card_with_install(&pool, &install, &del_settled).await?;
+                settle_card_with_install(&state, &install, &del_settled).await?;
                 let (del_state, del_detail): (String, Value) = sqlx::query_as(
                     "SELECT state, detail FROM slack_alignment_cards WHERE id=$1",
                 )
@@ -4442,7 +4499,7 @@ g2
                     .fetch_one(&pool)
                     .await?,
                 );
-                settle_card_with_install(&pool, &install, &replied_row).await?;
+                settle_card_with_install(&state, &install, &replied_row).await?;
                 let (replied_state, replied_detail): (String, Value) = sqlx::query_as(
                     "SELECT state, detail FROM slack_alignment_cards WHERE id=$1",
                 )
@@ -4507,7 +4564,7 @@ g2
                     .fetch_one(&pool)
                     .await?,
                 );
-                settle_card_with_install(&pool, &install, &cant_del_row).await?;
+                settle_card_with_install(&state, &install, &cant_del_row).await?;
                 *delete_error.lock().unwrap() = None;
                 let (cant_del_state, cant_del_detail): (String, Value) = sqlx::query_as(
                     "SELECT state, detail FROM slack_alignment_cards WHERE id=$1",
@@ -4574,7 +4631,7 @@ g2
                     diff_row.detail.get("deleteIfEmpty").is_none(),
                     "different decider must NOT set deleteIfEmpty"
                 );
-                settle_card_with_install(&pool, &install, &diff_row).await?;
+                settle_card_with_install(&state, &install, &diff_row).await?;
                 {
                     let log = calls.lock().unwrap();
                     assert!(!log.iter().any(|(m, _)| m == "conversations.replies"));
@@ -4628,7 +4685,7 @@ g2
                     old_row.detail.get("deleteIfEmpty").is_none(),
                     "self-accept outside 3-min window must NOT set deleteIfEmpty"
                 );
-                settle_card_with_install(&pool, &install, &old_row).await?;
+                settle_card_with_install(&state, &install, &old_row).await?;
                 {
                     let log = calls.lock().unwrap();
                     assert!(!log.iter().any(|(m, _)| m == "conversations.replies"));
@@ -4695,13 +4752,44 @@ g2
                 let withdrawn = read_card(&pool, shown.id).await?;
                 assert_eq!(withdrawn.state, "closed");
                 assert!(withdrawn.detail.get("needsRefresh").is_none());
+                assert!(!withdrawn.detail.to_string().contains("Pay bands"));
                 assert_eq!(posts(&calls), 0, "no note on what changed");
-                {
-                    let log = calls.lock().unwrap();
-                    let edit = log.iter().find(|(m, _)| m == "chat.update").expect("edited");
-                    assert!(!edit.1.to_string().contains("Pay bands"), "{edit:?}");
-                    assert!(edit.1.to_string().contains("no longer shown"), "{edit:?}");
-                }
+                assert_withdrawn(&calls);
+
+                // Nor is an outcome and its reason written onto such a card.
+                let decided = pay_card(&pool, place, "C_APPROVERS", closed_doc, None).await?;
+                sqlx::query("UPDATE slack_alignment_cards SET state='settled',message_ts='1700000201.000100',detail=detail || $2 WHERE id=$1")
+                    .bind(decided.id)
+                    .bind(json!({"outcome": {"answer": "Accepted: Pay bands stay", "name": "Approver One"}}))
+                    .execute(&pool)
+                    .await?;
+                calls.lock().unwrap().clear();
+                let decided = read_card(&pool, decided.id).await?;
+                settle_card_with_install(&state, &install, &decided).await?;
+                let decided = read_card(&pool, decided.id).await?;
+                assert_eq!(decided.state, "closed");
+                assert_eq!(decided.detail["shown"], true, "and it is not tried again");
+                assert_withdrawn(&calls);
+
+                // A click draws the card again, so it withdraws it and decides nothing.
+                let clicked = pay_card(&pool, place, "C_APPROVERS", closed_doc, None).await?;
+                sqlx::query("UPDATE slack_alignment_cards SET message_ts='1700000202.000100' WHERE id=$1")
+                    .bind(clicked.id)
+                    .execute(&pool)
+                    .await?;
+                calls.lock().unwrap().clear();
+                let click = AlignmentDecisionClick {
+                    user: "U_APPROVER".into(),
+                    conversation: "C_APPROVERS".into(),
+                    message_ts: "1700000202.000100".into(),
+                    card_id: clicked.id,
+                    action: "accept".into(),
+                };
+                assert!(handle_click(&state, &install, click, "ev-withdrawn").await?);
+                let clicked = read_card(&pool, clicked.id).await?;
+                assert_eq!(clicked.state, "closed");
+                assert!(clicked.detail.get("outcome").is_none());
+                assert_withdrawn(&calls);
 
                 Ok(())
             }
