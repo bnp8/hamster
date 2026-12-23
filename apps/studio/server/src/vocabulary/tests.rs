@@ -712,3 +712,78 @@ async fn postgres_s3_vocabulary_set_aside_is_taken_up_once_runs_are_answered() -
     })
     .await
 }
+
+/// Two replicas claim at the same moment with two projects due: one run starts, its project's
+/// text is taken once, and the other project's text still waits.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_two_claims_at_once_start_one_run() -> anyhow::Result<()> {
+    isolated("vocabulary_two_claims", |w| async move {
+        let pool = w.state.pool.clone();
+        let other = Uuid::new_v4();
+        sqlx::query("INSERT INTO projects(id,org_id,name,slug) VALUES($1,$2,'Other','other')")
+            .bind(other).bind(w.org).execute(&pool).await?;
+        sqlx::query("INSERT INTO resources(id,org_id,project_id,parent_id,kind,creator_id) VALUES($1,$2,$1,$2,'project',$3)")
+            .bind(other).bind(w.org).bind(w.alice).execute(&pool).await?;
+        for project in [w.project, other] {
+            let thread = w.conversation_in(w.alice, true, project).await?;
+            for text in ["A pitch is the agreed thing we build.", "A slice is one step of a pitch."] {
+                w.say(w.alice, thread, text).await?;
+            }
+        }
+        sqlx::query("UPDATE vocabulary_settings SET review_due_at=now()+interval '1 day',next_due_at=now()-interval '1 minute'").execute(&pool).await?;
+        let waiting: i64 = sqlx::query_scalar("SELECT count(DISTINCT project_id) FROM vocabulary_evidence WHERE state='pending'").fetch_one(&pool).await?;
+        assert_eq!(waiting, 2, "both projects are due");
+
+        let run = one_claim_of_two(&w).await?;
+        let taken: Vec<(Uuid, String, Option<Uuid>, i64)> = sqlx::query_as("SELECT project_id,state,run_id,count(*) FROM vocabulary_evidence GROUP BY 1,2,3 ORDER BY state")
+            .fetch_all(&pool).await?;
+        let left = if run.project == w.project { other } else { w.project };
+        assert_eq!(taken, vec![(run.project, "claimed".into(), Some(run.id), 2), (left, "pending".into(), None, 2)]);
+        Ok(())
+    })
+    .await
+}
+
+/// The same with a review due, where both claims first read the project's knowledge, outside
+/// the claim, and then try again.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_two_claims_at_once_start_one_review() -> anyhow::Result<()> {
+    isolated("vocabulary_two_reviews", |w| async move {
+        seed::seed_pending(&w.state).await?;
+        assert!(w.term("Task").await?.is_some(), "the project has terms to review");
+        settings::due_now(&w.state, w.org, w.project, "schedule").await?;
+        sqlx::query("UPDATE vocabulary_settings SET review_due_at=now()-interval '1 minute'")
+            .execute(&w.state.pool).await?;
+
+        let run = one_claim_of_two(&w).await?;
+        let (reviewed, due): (i32, bool) = sqlx::query_as("SELECT cardinality(r.review_ids),s.review_due_at<=now() FROM vocabulary_runs r JOIN vocabulary_settings s USING(project_id) WHERE r.id=$1")
+            .bind(run.id).fetch_one(&w.state.pool).await?;
+        assert!(reviewed > 0, "the run reviews terms");
+        assert!(!due, "the day's review is used up once");
+        Ok(())
+    })
+    .await
+}
+
+/// Claims twice at the same moment; exactly one claim gets a run, and only that run exists.
+async fn one_claim_of_two(w: &World) -> anyhow::Result<dreaming::Claimed> {
+    let (first, second) = studio_db::test_util::released_together(
+        &w.state.pool,
+        "vocabulary-dream-claim",
+        dreaming::claim(&w.state),
+        dreaming::claim(&w.state),
+    )
+    .await?;
+    let run = match (first?, second?) {
+        (Some(run), None) | (None, Some(run)) => run,
+        (Some(_), Some(_)) => anyhow::bail!("both claims started a run"),
+        (None, None) => anyhow::bail!("neither claim started a run"),
+    };
+    let runs: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM vocabulary_runs")
+        .fetch_all(&w.state.pool)
+        .await?;
+    anyhow::ensure!(runs == [run.id], "one run exists: {runs:?}");
+    Ok(run)
+}
