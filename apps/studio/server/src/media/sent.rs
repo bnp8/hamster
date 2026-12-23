@@ -7,7 +7,7 @@
 //! thread itself, or put there in another way, shows to everyone who reads the thread.
 //!
 //! The places come from the messages themselves (`provenance.mediaIds` and `context_id`), so
-//! nothing else is stored.
+//! nothing else is stored. A message and its attachments are written in one transaction.
 use super::{Source, Target, TargetRef};
 use crate::{
     AppState,
@@ -17,17 +17,27 @@ use sqlx::PgConnection;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-/// Live composer attachments of the items `$1` that were sent only in a discussion or on a
-/// document: the item, its thread, and those places. An item the thread's own conversation
-/// also holds, in a message or a comment, has no row.
-const PLACES: &str = "SELECT a.media_id,m.thread_id,array_agg(DISTINCT m.context_id) AS places \
-     FROM media_attachments a JOIN workspace_messages m \
-       ON m.thread_id=CASE WHEN a.target_kind='thread' THEN a.target_id::uuid END \
-      AND m.provenance->'mediaIds' ? a.media_id::text \
-     WHERE a.media_id=ANY($1) AND a.target_kind='thread' AND a.source='composer' AND a.removed_at IS NULL \
-       AND NOT EXISTS(SELECT 1 FROM thread_activity e WHERE e.thread_id=m.thread_id AND e.kind='comment' \
-                        AND e.data->'mediaIds' ? a.media_id::text) \
-     GROUP BY a.media_id,m.thread_id HAVING bool_and(m.context_id IS NOT NULL)";
+/// Live composer attachments of the items `$1` that the thread's own conversation does not
+/// hold, in a message or a comment: the item, its thread, and the discussions and documents it
+/// was sent in. No place at all means that nothing says any more who it was for, such as after
+/// its message was deleted, so nobody gets it. Each thread's messages and comments are read once,
+/// however many items are asked about.
+const PLACES: &str = "WITH asked AS (\
+       SELECT a.media_id,CASE WHEN a.target_kind='thread' THEN a.target_id::uuid END AS thread_id \
+       FROM media_attachments a \
+       WHERE a.media_id=ANY($1) AND a.target_kind='thread' AND a.source='composer' AND a.removed_at IS NULL), \
+     threads AS (SELECT DISTINCT thread_id FROM asked), \
+     held AS (\
+       SELECT m.thread_id,m.context_id,item.id FROM threads JOIN workspace_messages m ON m.thread_id=threads.thread_id \
+         CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.provenance->'mediaIds')='array' THEN m.provenance->'mediaIds' END) AS item(id) \
+       UNION ALL \
+       SELECT e.thread_id,NULL::uuid,item.id FROM threads JOIN thread_activity e ON e.thread_id=threads.thread_id AND e.kind='comment' AND e.subject_kind IS NULL \
+         CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(e.data->'mediaIds')='array' THEN e.data->'mediaIds' END) AS item(id)) \
+     SELECT asked.media_id,asked.thread_id,\
+       COALESCE(array_agg(DISTINCT held.context_id) FILTER (WHERE held.context_id IS NOT NULL),'{}'::uuid[]) AS places \
+     FROM asked LEFT JOIN held ON held.thread_id=asked.thread_id AND held.id=asked.media_id::text \
+     GROUP BY asked.media_id,asked.thread_id \
+     HAVING count(*) FILTER (WHERE held.id IS NOT NULL AND held.context_id IS NULL)=0";
 
 /// Whom a thread's media is shown to.
 #[derive(Clone, Copy, Debug)]
@@ -101,7 +111,7 @@ pub(crate) async fn withheld(
     Ok(withheld)
 }
 
-/// Whether everyone who reads `thread` may read `place` on it.
+/// Whether everyone who reads `thread` may read `place` on it. A plain read: it takes no lock.
 async fn follows_thread(
     state: &AppState,
     conn: &mut PgConnection,

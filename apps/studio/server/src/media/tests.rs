@@ -633,6 +633,10 @@ async fn postgres_composer_media_attach_with_their_message_and_reach_the_agent_a
         assert!(matches!(&foreign, Err(AppError::Invalid(m)) if m.contains("missing")), "{foreign:?}");
 
         // Storing the message attaches it to the thread, once, as a composer item.
+        sqlx::query("INSERT INTO workspace_threads(id,title,brief) VALUES($1,'Plans','Pick one')")
+            .bind(thread_id).execute(&pool).await?;
+        sqlx::query("INSERT INTO workspace_messages(id,thread_id,author_id,text,operation_id,provenance) VALUES($1,$2,$3,'Look','look',$4)")
+            .bind(Uuid::new_v4()).bind(thread_id).bind(owner).bind(json!({"mediaIds": [item.id]})).execute(&pool).await?;
         for _ in 0..2 {
             let mut tx = pool.begin().await?;
             attach_to_message(&state, &mut tx, owner, thread_id, &[item.id]).await?;

@@ -175,12 +175,13 @@ async fn postgres_an_item_sent_in_a_discussion_shows_to_that_discussions_readers
     .await
 }
 
-/// A comment on the thread carries its media to everyone on it, also media a discussion had
-/// first.
+/// An item whose discussion or message is deleted does not open to the thread; a comment that
+/// carries it does open it. Prints how long the lookup takes on a long thread.
 #[tokio::test]
 #[ignore = "isolated TEST_DATABASE_URL and S3 endpoint"]
-async fn postgres_an_item_in_a_comment_shows_to_the_threads_readers() -> anyhow::Result<()> {
-    studio_db::test_util::isolated("media_commented", |pool| async move {
+async fn postgres_an_item_of_a_deleted_discussion_stays_hidden_until_it_is_sent_again()
+-> anyhow::Result<()> {
+    studio_db::test_util::isolated("media_unsent", |pool| async move {
         let owner = Uuid::new_v4();
         let authz = crate::authz::Authorization::new(pool.clone()).await?;
         let state = state(&pool, authz);
@@ -196,14 +197,45 @@ async fn postgres_an_item_in_a_comment_shows_to_the_threads_readers() -> anyhow:
         let thread_id = thread(&pool, org, project, owner).await;
         sqlx::query("INSERT INTO workspace_threads(id,title,brief) VALUES($1,'Checkout','Fix it')")
             .bind(thread_id).execute(&pool).await?;
-        let closed = discussion(&pool, org, thread_id, owner).await?;
+        let place = discussion(&pool, org, thread_id, owner).await?;
         let shot = png(320, 200);
         let item = create(&state, new(org, project, owner, &shot, "image/png", vec![])).await?;
-        let item = finish(&state, item.id, owner, shot).await?.id;
-        say(&state, owner, thread_id, Some(closed), item).await?;
-        // Nobody by this id reads the discussion.
-        let stranger = [Uuid::new_v4()];
-        assert!(withheld(&state, org, &[item], Readers::Members(&stranger)).await?.contains(&(item, thread_id)));
+        let item = finish(&state, item.id, owner, shot).await?;
+        say(&state, owner, thread_id, Some(place), item.id).await?;
+        let shows = async || -> anyhow::Result<(bool, bool, bool)> {
+            Ok((
+                can_read(&state, owner, &item).await?,
+                !thread_media(&state, owner, org, thread_id).await?.is_empty(),
+                withheld(&state, org, &[item.id], Readers::Thread).await?.is_empty(),
+            ))
+        };
+        assert_eq!(shows().await?, (true, true, true), "Ana reads the discussion, as everyone on the thread does");
+
+        // A long thread: the lookup reads its messages and comments once.
+        for sql in [
+            "INSERT INTO workspace_messages(id,thread_id,author_id,text,operation_id,provenance) SELECT gen_random_uuid(),$1,$2,'Said '||g,'long-'||g,jsonb_build_object('mediaIds',jsonb_build_array(gen_random_uuid())) FROM generate_series(1,5000) g",
+            "INSERT INTO thread_activity(org_id,project_id,thread_id,actor_id,kind,body,data,operation_id) SELECT r.org_id,r.project_id,r.id,$2,'comment','Said '||g,'{\"mediaIds\":[]}'::jsonb,'long-comment-'||g FROM resources r, generate_series(1,5000) g WHERE r.id=$1",
+        ] {
+            sqlx::query(sql).bind(thread_id).bind(owner).execute(&pool).await?;
+        }
+        sqlx::query("ANALYZE workspace_messages").execute(&pool).await?;
+        sqlx::query("ANALYZE thread_activity").execute(&pool).await?;
+        let mut took = Vec::new();
+        for _ in 0..10 {
+            let started = std::time::Instant::now();
+            assert!(withheld(&state, org, &[item.id], Readers::Members(&[owner])).await?.is_empty());
+            took.push(started.elapsed());
+        }
+        took.sort_unstable();
+        eprintln!("who sees an item, on a thread with 5000 messages and 5000 comments: median {:?}, slowest {:?}", took[5], took[9]);
+
+        // The discussion goes, then its message too: nothing says who the item was for.
+        sqlx::query("DELETE FROM workspace_discussions WHERE id=$1").bind(place).execute(&pool).await?;
+        sqlx::query("DELETE FROM resources WHERE id=$1").bind(place).execute(&pool).await?;
+        assert_eq!(shows().await?, (false, false, false), "the discussion is deleted");
+        sqlx::query("DELETE FROM workspace_messages WHERE context_id=$1").bind(place).execute(&pool).await?;
+        assert_eq!(shows().await?, (false, false, false), "its message is deleted too");
+
         let mut conn = pool.acquire().await?;
         crate::thread_conversation::record(
             &mut conn,
@@ -216,12 +248,13 @@ async fn postgres_an_item_in_a_comment_shows_to_the_threads_readers() -> anyhow:
                 subject: None,
                 addressed: Vec::new(),
                 body: Some("Look"),
-                data: json!({"mediaIds": [item]}),
+                data: json!({"mediaIds": [item.id]}),
                 operation: Uuid::new_v4().to_string(),
             },
         )
         .await?;
-        assert!(withheld(&state, org, &[item], Readers::Members(&stranger)).await?.is_empty());
+        drop(conn);
+        assert_eq!(shows().await?, (true, true, true), "a comment on the thread carries it");
         Ok(())
     })
     .await
