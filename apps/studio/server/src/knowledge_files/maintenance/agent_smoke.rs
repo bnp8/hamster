@@ -203,13 +203,27 @@ async fn postgres_knowledge_review_is_sent_on_one_background_connection() -> any
         sqlx::query("INSERT INTO knowledge_maintenance_projects(project_id,granted_by,enabled,comparisons,next_review) VALUES($1,$2,true,3,now())")
             .bind(project).bind(actor).execute(&live).await?;
         let started = std::time::Instant::now();
-        // The stand-in answers without a review, so the step ends there; what counts is that it
-        // was asked.
+        // The review waits until its turn ends, and the stand-in only answers: end the turn once it
+        // was asked. It ends without a review; what counts is that it was asked.
+        let agent = harness.clone();
+        let turn = tokio::spawn(async move {
+            loop {
+                let asked = (agent.sessions.lock().unwrap().iter())
+                    .find(|(_, events)| !events.is_empty())
+                    .map(|(session, _)| session.clone());
+                if let Some(session) = asked {
+                    return agent.emit(&session, json!({"type":"turn.completed","data":{"turnId":0}}));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
         let step = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             tick_with_contention(&background, Some(&state)),
         )
-        .await?;
+        .await;
+        turn.abort();
+        let step = step?;
         let sent = harness.messages.lock().unwrap().len();
         println!(
             "MEASURE one review step on one connection: {step:?}, sent {sent}, after {:?}",
