@@ -299,6 +299,11 @@ pub enum Refusal {
     UnsupportedDefinition {
         at: String,
     },
+    /// A definition or another text field uses a word that the run knows only from a person's
+    /// private message. It never says which: people read why an operation was refused.
+    PrivateWording {
+        at: String,
+    },
     AnchorUnresolved {
         at: String,
         anchor: String,
@@ -350,6 +355,7 @@ impl Refusal {
             Self::UncitedOrForeignEvidence { .. } => "uncited_or_foreign_evidence",
             Self::NameNotInEvidence { .. } => "name_not_in_evidence",
             Self::UnsupportedDefinition { .. } => "unsupported_definition",
+            Self::PrivateWording { .. } => "private_wording",
             Self::AnchorUnresolved { .. } => "anchor_unresolved",
             Self::AnchorNotCandidate { .. } => "anchor_not_candidate",
             Self::ReviseExisting { .. } => "revise_existing",
@@ -379,6 +385,8 @@ impl Refusal {
             }
             Self::UndeclaredCollision { at, phrase } => json!({"at":at,"phrase":phrase}),
             Self::NotProven { at, detail } => json!({"at":at,"detail":detail}),
+            Self::PrivateWording { at } => json!({"at":at,
+                "detail":"A definition, identity, state or reason uses a word that only a private message uses. Say it in the words of shared evidence."}),
             Self::UncitedOrForeignEvidence { at }
             | Self::UnsupportedDefinition { at }
             | Self::AuthorityClaim { at }
@@ -479,9 +487,15 @@ fn same_name(a: &str, b: &str) -> bool {
 pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Refusal>> {
     let mut refusals = Vec::new();
     let mut verified = Verified::default();
+    let private = private_words(ctx);
     match (&proposal.no_change, proposal.operations.is_empty()) {
         (Some(reason), true) => {
-            verified.no_change = Some(reason.reason.chars().take(500).collect());
+            // People read the reason in the project's status.
+            verified.no_change = Some(if support::words(&reason.reason).is_disjoint(&private) {
+                reason.reason.chars().take(500).collect()
+            } else {
+                "The reason uses words from a private message and is not shown.".into()
+            });
             return Ok(verified);
         }
         (None, false) => {}
@@ -578,7 +592,7 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
                         });
                         break 'op;
                     }
-                    check_text(&at, &spec, &cited, true, &mut refusals);
+                    check_text(&at, &spec, &cited, true, &private, &mut refusals);
                     check_anchors(ctx, &at, &spec.represents, &mut refusals);
                     if let Err(error) = check_bounds(&spec) {
                         refusals.push(Refusal::Bounds(format!("{at}: {error}")));
@@ -689,6 +703,7 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
                         &spec,
                         &cited,
                         patch.definition.is_some(),
+                        &private,
                         &mut refusals,
                     );
                     if spec.origin == Origin::Seed {
@@ -1314,14 +1329,79 @@ fn folder_name(
     (placed || !prose).then(|| names[0].trim().to_owned())
 }
 
+/// The words the run knows only from a person's private messages: no shared evidence it leased,
+/// no code identifier and no current term uses them.
+fn private_words(ctx: &RunContext) -> BTreeSet<String> {
+    let mut private: BTreeSet<String> = ctx
+        .evidence
+        .iter()
+        .filter(|e| e.private)
+        .flat_map(|e| support::words(&e.text))
+        .collect();
+    if private.is_empty() {
+        return private;
+    }
+    let shared = ctx
+        .evidence
+        .iter()
+        .filter(|e| !e.private)
+        .flat_map(|e| support::words(&e.text));
+    let identifiers = ctx
+        .inventories
+        .iter()
+        .flat_map(|i| i.identifiers.keys())
+        .flat_map(|phrase| support::words(phrase));
+    let terms = ctx.terms.values().flat_map(|t| {
+        let names = name_text(&t.spec);
+        let instruction = t.spec.instruction.as_deref().unwrap_or_default();
+        support::words(&format!("{names}\n{}\n{instruction}", free_text(&t.spec)))
+    });
+    for word in shared.chain(identifiers).chain(terms) {
+        private.remove(&word);
+    }
+    private
+}
+
+/// Every name a term gives, those to avoid included.
+fn name_text(spec: &TermSpec) -> String {
+    spec.names()
+        .chain(spec.avoid.iter().map(|a| a.name.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What a term says besides its names: definition, identity, states and reasons to avoid a name.
+fn free_text(spec: &TermSpec) -> String {
+    std::iter::once(spec.definition.as_str())
+        .chain(spec.identity.as_deref())
+        .chain(spec.states.iter().map(String::as_str))
+        .chain(spec.avoid.iter().map(|a| a.reason.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether a term says a private word anywhere but in a name, which has its own rule
+/// ([`check_names`]).
+fn says_private(spec: &TermSpec, private: &BTreeSet<String>) -> bool {
+    if private.is_empty() {
+        return false;
+    }
+    let names = support::words(&name_text(spec));
+    support::words(&free_text(spec))
+        .iter()
+        .any(|word| private.contains(word) && !names.contains(word))
+}
+
 /// A new or changed definition must be supported by the cited evidence (or the code's
 /// identifiers), and no text may read as an instruction. Everyone who reads the project reads
-/// the definition, so a person's private message supports none of it, whoever else uses the name.
+/// the definition, so a person's private message supports none of it, whoever else uses the name,
+/// and no text of the term may use a word of `private`, except in its names.
 fn check_text(
     at: &str,
     spec: &TermSpec,
     cited: &[&Evidence],
     definition_changed: bool,
+    private: &BTreeSet<String>,
     refusals: &mut Vec<Refusal>,
 ) {
     if support::instruction_like(&spec.definition)
@@ -1331,6 +1411,10 @@ fn check_text(
             .is_some_and(support::instruction_like)
     {
         refusals.push(Refusal::InstructionShaped { at: at.to_owned() });
+        return;
+    }
+    if says_private(spec, private) {
+        refusals.push(Refusal::PrivateWording { at: at.to_owned() });
         return;
     }
     if !definition_changed {
@@ -1584,7 +1668,9 @@ mod tests {
         let mut task = current("Task", &[], Origin::Learned);
         task.spec.represents = vec!["table:tasks".into()];
         let id = task.id;
-        let ctx = ctx(vec![private.clone(), shared.clone()], vec![task]);
+        // Shared text uses each of the words too, but none that is cited says it of the name.
+        let words = evidence("Quiet, please: buying Acme.", false);
+        let ctx = ctx(vec![private.clone(), shared.clone(), words], vec![task]);
         let quiet = "Our quiet plan for buying Acme.";
         for cited in [vec![&private], vec![&private, &shared]] {
             assert_eq!(
@@ -1621,6 +1707,140 @@ mod tests {
         )
         .unwrap();
         assert_eq!(done.outcomes.len(), 1);
+    }
+
+    #[test]
+    fn a_word_only_a_private_message_uses_stays_out_of_every_text_but_a_name() {
+        let private = evidence(
+            "At Acme a brief is the plan for one piece of work, split into tasks. Lighthouse too.",
+            true,
+        );
+        let shared = evidence(
+            "A brief, not a memo, is the plan for one piece of work.",
+            false,
+        );
+        let draft = || Draft {
+            preferred: "Brief".into(),
+            definition: "The plan for one piece of work.".into(),
+            ..Draft::default()
+        };
+        let avoid = |reason: &str| {
+            vec![AvoidName {
+                name: "memo".into(),
+                reason: reason.into(),
+            }]
+        };
+        let create = |term: Draft| {
+            proposal(vec![Operation::CreateTerm {
+                term,
+                evidence: vec![private.id, shared.id],
+                links: Vec::new(),
+            }])
+        };
+        let ctx = ctx_with(vec![private.clone(), shared.clone()]);
+        // Most of each text is shared, so support alone would let the word through.
+        for told in [
+            Draft {
+                definition: "The plan for one piece of work at Acme.".into(),
+                ..draft()
+            },
+            Draft {
+                identity: Some("One for each piece of Acme work.".into()),
+                ..draft()
+            },
+            Draft {
+                states: vec!["Acme".into()],
+                ..draft()
+            },
+            Draft {
+                avoid: avoid("Acme says it."),
+                ..draft()
+            },
+        ] {
+            assert_eq!(codes(verify(&ctx, &create(told))), vec!["private_wording"]);
+        }
+        let refused = Refusal::PrivateWording { at: "at".into() }.json();
+        assert!(!refused.to_string().to_lowercase().contains("acme"));
+
+        // What shared evidence or the code says too is fine, although the message says it as well.
+        let said = Draft {
+            definition: "The plan for one piece of work, with its tasks.".into(),
+            avoid: avoid("A brief is a plan."),
+            ..draft()
+        };
+        assert_eq!(verify(&ctx, &create(said)).unwrap().outcomes.len(), 1);
+
+        // So is a word of a current term, and the new term's own name once it is confirmed.
+        let mut confirmed = ctx_with(vec![private.clone(), shared.clone()]);
+        confirmed.corroborating = vec!["The Lighthouse is open.".into()];
+        let named = Draft {
+            preferred: "Lighthouse".into(),
+            definition: "The Lighthouse is the plan for one piece of work.".into(),
+            ..Draft::default()
+        };
+        assert_eq!(
+            verify(&confirmed, &create(named)).unwrap().outcomes.len(),
+            1
+        );
+        let mut customer = current("Customer", &[], Origin::Human);
+        customer.spec.definition = "A company such as Acme.".into();
+        let known = self::ctx(vec![private.clone(), shared.clone()], vec![customer]);
+        let told = Draft {
+            definition: "The plan for one piece of work at Acme.".into(),
+            ..draft()
+        };
+        assert_eq!(verify(&known, &create(told)).unwrap().outcomes.len(), 1);
+
+        // The reason for changing nothing is shown to people too.
+        let reason = |text: &str| Proposal {
+            run_id: Uuid::new_v4(),
+            operations: Vec::new(),
+            no_change: Some(NoChange {
+                reason: text.into(),
+            }),
+        };
+        let shown = |text: &str| verify(&ctx, &reason(text)).unwrap().no_change.unwrap();
+        assert_eq!(shown("Only the plan is named."), "Only the plan is named.");
+        assert!(!shown("Only Acme is named.").contains("Acme"));
+    }
+
+    #[test]
+    fn a_revision_adds_no_word_that_only_a_private_message_uses() {
+        let private = evidence("A task is one piece of work for Acme.", true);
+        let shared = evidence("A task is one piece of work.", false);
+        let task = current("Task", &[], Origin::Learned);
+        let id = task.id;
+        let ctx = ctx(vec![private.clone(), shared.clone()], vec![task]);
+        let revise = |patch: Patch| {
+            proposal(vec![Operation::ReviseTerm {
+                target: id,
+                expected_sha: "sha".into(),
+                patch,
+                evidence: vec![shared.id],
+                links: Vec::new(),
+            }])
+        };
+        for patch in [
+            Patch {
+                definition: Some("One piece of work for Acme.".into()),
+                ..Patch::default()
+            },
+            Patch {
+                identity: Some("One for Acme.".into()),
+                ..Patch::default()
+            },
+        ] {
+            assert_eq!(
+                codes(verify(&ctx, &revise(patch))),
+                vec!["private_wording"],
+                "also when the operation does not cite the private message"
+            );
+        }
+        let fine = Patch {
+            definition: Some("One piece of work.".into()),
+            ..Patch::default()
+        };
+        assert_eq!(verify(&ctx, &revise(fine)).unwrap().outcomes.len(), 1);
     }
 
     fn ctx_with(evidence: Vec<Evidence>) -> RunContext {
