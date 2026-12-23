@@ -495,56 +495,83 @@ async fn postgres_s3_vocabulary_evidence_outlives_runs_that_gave_no_answer() -> 
     .await
 }
 
-/// Text set aside is kept and starts no run, also not after another run was answered. Only so
-/// much of it is kept, and what goes over the limit is counted.
+/// What runs without an answer set aside waits for a run again once one is answered, as far as
+/// there is room, and only so much of it is kept. What goes over the limit is counted.
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
-async fn postgres_s3_vocabulary_set_aside_starts_no_run_and_is_bounded() -> anyhow::Result<()> {
-    isolated("vocabulary_set_aside", |w| async move {
+async fn postgres_s3_vocabulary_set_aside_comes_back_after_an_answer_and_is_bounded()
+-> anyhow::Result<()> {
+    isolated("vocabulary_taken_up", |w| async move {
         let pool = w.state.pool.clone();
+        let other = Uuid::new_v4();
+        sqlx::query("INSERT INTO projects(id,org_id,name,slug) VALUES($1,$2,'Other','other')")
+            .bind(other).bind(w.org).execute(&pool).await?;
         let thread = w.conversation(w.alice, true).await?;
-        w.say(w.alice, thread, "A pitch is the agreed thing we build.").await?;
+        for text in ["A pitch is the agreed thing we build.", "A slice is one step of a pitch."] {
+            w.say(w.alice, thread, text).await?;
+        }
         sqlx::query("UPDATE vocabulary_settings SET review_due_at=now()+interval '1 day'").execute(&pool).await?;
-        sqlx::query("UPDATE vocabulary_evidence SET unanswered=3").execute(&pool).await?;
-        let copies = |name: &'static str, author: Option<Uuid>, count: i64| {
+        let copies = |project: Uuid, name: &'static str, author: Option<Uuid>, count: i64| {
             let pool = pool.clone();
             async move {
-                sqlx::query("INSERT INTO vocabulary_evidence(id,org_id,project_id,source,reference,private,author_id,excerpt,digest,expires_at,unanswered) SELECT gen_random_uuid(),org_id,project_id,source,$1||n,private,$2,excerpt,digest,expires_at,3 FROM vocabulary_evidence,generate_series(1,$3) n WHERE excerpt LIKE 'A pitch%' AND reference LIKE 'message:%'")
-                    .bind(name).bind(author).bind(count).execute(&pool).await
+                sqlx::query("INSERT INTO vocabulary_evidence(id,org_id,project_id,source,reference,private,author_id,excerpt,digest,expires_at,unanswered) SELECT gen_random_uuid(),org_id,$1,source,$2||n,private,$3,excerpt,digest,expires_at,3 FROM vocabulary_evidence,generate_series(1,$4) n WHERE excerpt LIKE 'A pitch%' AND reference LIKE 'message:%'")
+                    .bind(project).bind(name).bind(author).bind(count).execute(&pool).await
             }
         };
-        // Texts kept: waiting for a run, and set aside.
+        copies(other, "elsewhere:", Some(w.alice), 1).await?;
+        sqlx::query("UPDATE vocabulary_evidence SET unanswered=3").execute(&pool).await?;
+        // Texts kept in this project: waiting for a run, and set aside.
         let texts = || async {
-            sqlx::query_as::<_, (i64, i64)>("SELECT count(*) FILTER (WHERE attempts+unanswered<3),count(*) FILTER (WHERE attempts+unanswered>=3) FROM vocabulary_evidence WHERE state='pending' AND excerpt IS NOT NULL")
-                .fetch_one(&pool).await
+            sqlx::query_as::<_, (i64, i64)>("SELECT count(*) FILTER (WHERE attempts+unanswered<3),count(*) FILTER (WHERE attempts+unanswered>=3) FROM vocabulary_evidence WHERE project_id=$1 AND state='pending' AND excerpt IS NOT NULL")
+                .bind(w.project).fetch_one(&pool).await
         };
+        let answer = |cites: &'static str| {
+            let w = &w;
+            async move {
+                let run = w.claim().await?;
+                let snapshot = w.snapshot(run.id).await?;
+                assert_eq!(snapshot["evidence"].as_array().map(Vec::len), Some(1), "only what is not set aside");
+                let cited = World::evidence_id(&snapshot, cites);
+                let answered = w.propose(json!({"runId":run.id,"operations":[{"op":"createTerm","term":{"preferred":"Nightjar","definition":"A name nobody used."},"evidence":[cited]}]})).await?;
+                assert_eq!(answered["outcome"], "rejected", "{answered}");
+                anyhow::Ok(())
+            }
+        };
+        assert_eq!(texts().await?, (0, 2));
 
-        // An answered run reads only what waits and brings nothing back.
+        // A refused answer is an answer: the project's own texts wait again, no other's.
         w.say(w.alice, thread, "A crew ships a slice.").await?;
-        let run = w.claim().await?;
-        let snapshot = w.snapshot(run.id).await?;
-        assert_eq!(snapshot["evidence"].as_array().map(Vec::len), Some(1), "only what is not set aside");
-        let answered = w.propose(json!({"runId":run.id,"noChange":{"reason":"Nothing to learn."}})).await?;
-        assert_eq!(answered["outcome"], "no_change", "{answered}");
-        assert_eq!(texts().await?, (0, 1));
-        sqlx::query("UPDATE vocabulary_settings SET next_due_at=now()-interval '1 minute'").execute(&pool).await?;
-        assert!(dreaming::claim(&w.state).await?.is_none(), "text set aside starts no run");
+        answer("crew").await?;
+        assert_eq!(texts().await?, (3, 0));
+        let elsewhere: i64 = sqlx::query_scalar("SELECT unanswered FROM vocabulary_evidence WHERE project_id=$1").bind(other).fetch_one(&pool).await?;
+        assert_eq!(elsewhere, 3);
+        let next = w.claim().await?;
+        assert_eq!(w.snapshot(next.id).await?["evidence"].as_array().map(Vec::len), Some(3));
+        sqlx::query("UPDATE vocabulary_runs SET state='stale' WHERE id=$1").bind(next.id).execute(&pool).await?;
+
+        // More than there is room for: some come back, the rest stay set aside, none is lost.
+        sqlx::query("UPDATE vocabulary_evidence SET state='pending',run_id=NULL,unanswered=3 WHERE project_id=$1").bind(w.project).execute(&pool).await?;
+        copies(w.project, "aside:", Some(w.alice), evidence::PENDING_LIMIT).await?;
+        w.say(w.alice, thread, "A bet is a pitch we chose.").await?;
+        answer("A bet").await?;
+        let room = evidence::PENDING_LIMIT - record::HEADROOM;
+        assert_eq!(texts().await?, (room, evidence::PENDING_LIMIT + 4 - room));
+        assert_eq!(dreaming::status(&w.state, w.project).await?["dropped"], 0);
 
         // A run that sets one more aside keeps the limit: agent-written text goes first, then the
         // oldest, and the status counts all of it.
-        copies("aside:", Some(w.alice), evidence::PENDING_LIMIT).await?;
-        copies("agent:", None, 1).await?;
+        sqlx::query("UPDATE vocabulary_evidence SET unanswered=3 WHERE project_id=$1").bind(w.project).execute(&pool).await?;
+        copies(w.project, "agent:", None, 1).await?;
         w.say(w.alice, thread, "A cooldown follows each cycle.").await?;
-        assert_eq!(texts().await?, (1, evidence::PENDING_LIMIT + 2));
         sqlx::query("UPDATE vocabulary_evidence SET unanswered=2 WHERE excerpt LIKE 'A cooldown%'").execute(&pool).await?;
         w.claim().await?;
         sqlx::query("UPDATE vocabulary_runs SET lease_until=now()-interval '1 second' WHERE state='proposing'").execute(&pool).await?;
         assert_eq!(dreaming::expire_leases(&w.state).await?, 1);
         assert_eq!(texts().await?, (0, evidence::PENDING_LIMIT));
         let status = dreaming::status(&w.state, w.project).await?;
-        assert_eq!((status["setAside"].as_i64(), status["dropped"].as_i64()), (Some(evidence::PENDING_LIMIT), Some(3)), "{status}");
-        let kept: (bool, bool) = sqlx::query_as("SELECT bool_or(excerpt LIKE 'A cooldown%'),bool_or(author_id IS NULL) FROM vocabulary_evidence WHERE state='pending' AND excerpt IS NOT NULL")
-            .fetch_one(&pool).await?;
+        assert_eq!((status["setAside"].as_i64(), status["dropped"].as_i64()), (Some(evidence::PENDING_LIMIT), Some(6)), "{status}");
+        let kept: (bool, bool) = sqlx::query_as("SELECT bool_or(excerpt LIKE 'A cooldown%'),bool_or(author_id IS NULL) FROM vocabulary_evidence WHERE project_id=$1 AND state='pending' AND excerpt IS NOT NULL")
+            .bind(w.project).fetch_one(&pool).await?;
         assert_eq!(kept, (true, false), "the newest words of a person stay, agent-written text goes");
         Ok(())
     })

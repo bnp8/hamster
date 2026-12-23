@@ -964,51 +964,69 @@ async fn postgres_s3_memory_set_aside_is_still_removed_with_its_member() -> anyh
     .await
 }
 
-/// Text set aside is kept and starts no run, also not after another run was answered. Only so
-/// much of it is kept, and what goes over the limit is counted.
+/// What runs without an answer set aside waits for a run again once one is answered, as far as
+/// there is room, and only so much of it is kept. What goes over the limit is counted.
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
-async fn postgres_s3_memory_set_aside_starts_no_run_and_is_bounded() -> anyhow::Result<()> {
-    isolated("memory_set_aside_limit", |w| async move {
+async fn postgres_s3_memory_set_aside_comes_back_after_an_answer_and_is_bounded()
+-> anyhow::Result<()> {
+    isolated("memory_taken_up", |w| async move {
         let pool = w.state.pool.clone();
         let conversation = w.conversation(w.alice).await?;
-        w.say(w.alice, conversation, "I prefer concise project updates").await?;
+        for text in ["I prefer concise project updates", "I prefer tabs"] {
+            w.say(w.alice, conversation, text).await?;
+        }
+        let other = w.conversation(w.bob).await?;
+        w.say(w.bob, other, "I prefer YAML configs").await?;
         sqlx::query("UPDATE memory_evidence SET unanswered=3").execute(&pool).await?;
-        // Texts kept: waiting for a run, and set aside.
-        let texts = || async {
-            sqlx::query_as::<_, (i64, i64)>("SELECT count(*) FILTER (WHERE attempts+unanswered<3),count(*) FILTER (WHERE attempts+unanswered>=3) FROM memory_evidence WHERE state='pending' AND excerpt IS NOT NULL")
-                .fetch_one(&pool).await
+        // Texts kept for a member: waiting for a run, and set aside.
+        let texts = |owner: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (i64, i64)>("SELECT count(*) FILTER (WHERE attempts+unanswered<3),count(*) FILTER (WHERE attempts+unanswered>=3) FROM memory_evidence WHERE owner_id=$1 AND state='pending' AND excerpt IS NOT NULL")
+                    .bind(owner).fetch_one(&pool).await
+            }
         };
-        let due = || async {
-            sqlx::query("UPDATE memory_dream_owners SET next_due_at=now()-interval '1 minute'").execute(&pool).await
+        let claim = || async {
+            sqlx::query("UPDATE memory_dream_owners SET next_due_at=now()-interval '1 minute'").execute(&pool).await?;
+            dreaming::claim(&w.state).await?.context("a due run")
+        };
+        let answer = || async {
+            let run = claim().await?;
+            let read: i64 = sqlx::query_scalar("SELECT cardinality(evidence_ids)::bigint FROM memory_dream_runs WHERE id=$1").bind(run.id).fetch_one(&pool).await?;
+            let answered = w.direct(w.alice, "memory.dream_propose", json!({"runId":run.id,"noChange":{"reason":"Nothing durable."}})).await?;
+            assert_eq!(answered["outcome"], "no_change", "{answered}");
+            anyhow::Ok(read)
         };
 
-        // An answered run reads only what waits and brings nothing back.
+        // The answer brings back the member's own texts, no other member's.
         w.say(w.alice, conversation, "I prefer short meetings").await?;
-        due().await?;
-        let run = dreaming::claim(&w.state).await?.context("a due run")?;
-        let read: i64 = sqlx::query_scalar("SELECT cardinality(evidence_ids)::bigint FROM memory_dream_runs WHERE id=$1").bind(run.id).fetch_one(&pool).await?;
-        assert_eq!(read, 1, "only what is not set aside");
-        let answered = w.direct(w.alice, "memory.dream_propose", json!({"runId":run.id,"noChange":{"reason":"Nothing durable."}})).await?;
-        assert_eq!(answered["outcome"], "no_change", "{answered}");
-        assert_eq!(texts().await?, (0, 1));
-        due().await?;
-        assert!(dreaming::claim(&w.state).await?.is_none(), "text set aside starts no run");
+        assert_eq!(answer().await?, 1, "only what is not set aside");
+        assert_eq!((texts(w.alice).await?, texts(w.bob).await?), ((2, 0), (0, 1)));
+        assert_eq!(answer().await?, 2, "the next run reads them");
+
+        // More than there is room for: some come back, the rest stay set aside, none is lost.
+        let extra = evidence::PENDING_LIMIT + 50;
+        sqlx::query("INSERT INTO memory_evidence(id,org_id,owner_id,conversation_id,source_operation_id,excerpt,digest,expires_at,unanswered) SELECT gen_random_uuid(),org_id,owner_id,conversation_id,'aside:'||n,'I prefer dark mode',digest,expires_at,3 FROM memory_evidence,generate_series(1,$2) n WHERE owner_id=$1 AND id=(SELECT id FROM memory_evidence WHERE owner_id=$1 LIMIT 1)")
+            .bind(w.alice).bind(extra).execute(&pool).await?;
+        w.say(w.alice, conversation, "I prefer plain words").await?;
+        assert_eq!(answer().await?, 1);
+        let room = evidence::PENDING_LIMIT - dreaming::BATCH;
+        assert_eq!(texts(w.alice).await?, (room, extra - room));
+        let status = || w.browser(w.alice, "memory.dreaming", json!({"action":"status"}));
+        assert_eq!(status().await?["droppedOverflow"], 0);
 
         // A run that sets one more aside keeps the limit: the oldest go, and the status counts them.
-        sqlx::query("INSERT INTO memory_evidence(id,org_id,owner_id,conversation_id,source_operation_id,excerpt,digest,expires_at,unanswered) SELECT gen_random_uuid(),org_id,owner_id,conversation_id,'aside:'||n,excerpt,digest,expires_at,3 FROM memory_evidence,generate_series(1,$1) n WHERE excerpt LIKE 'I prefer concise%'")
-            .bind(evidence::PENDING_LIMIT).execute(&pool).await?;
+        sqlx::query("UPDATE memory_evidence SET unanswered=3 WHERE owner_id=$1").bind(w.alice).execute(&pool).await?;
         w.say(w.alice, conversation, "I prefer morning calls").await?;
-        assert_eq!(texts().await?, (1, evidence::PENDING_LIMIT + 1));
         sqlx::query("UPDATE memory_evidence SET unanswered=2 WHERE excerpt='I prefer morning calls'").execute(&pool).await?;
-        due().await?;
-        dreaming::claim(&w.state).await?.context("a due run")?;
+        claim().await?;
         sqlx::query("UPDATE memory_dream_runs SET lease_until=now()-interval '1 second' WHERE state='proposing'").execute(&pool).await?;
         assert_eq!(dreaming::expire_leases(&w.state).await?, 1);
-        assert_eq!(texts().await?, (0, evidence::PENDING_LIMIT));
-        let shown = w.browser(w.alice, "memory.dreaming", json!({"action":"status"})).await?;
-        assert_eq!((shown["setAside"].as_i64(), shown["droppedOverflow"].as_i64()), (Some(evidence::PENDING_LIMIT), Some(2)), "{shown}");
-        let newest: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE excerpt='I prefer morning calls')").fetch_one(&pool).await?;
+        assert_eq!(texts(w.alice).await?, (0, evidence::PENDING_LIMIT));
+        let shown = status().await?;
+        assert_eq!((shown["setAside"].as_i64(), shown["droppedOverflow"].as_i64()), (Some(evidence::PENDING_LIMIT), Some(51)), "{shown}");
+        let newest: bool = sqlx::query_scalar("SELECT excerpt IS NOT NULL FROM memory_evidence WHERE source_operation_id NOT LIKE 'aside:%' AND owner_id=$1 ORDER BY captured_at DESC LIMIT 1").bind(w.alice).fetch_one(&pool).await?;
         assert!(newest, "the newest text stays");
         Ok(())
     })

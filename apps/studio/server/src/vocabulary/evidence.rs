@@ -68,6 +68,12 @@ impl Written {
 /// [`Written::of`] in SQL over a `vocabulary_evidence` row.
 pub const WRITTEN_SQL: &str = "CASE WHEN source='inventory' OR reference LIKE 'research:%' THEN 'code' WHEN author_id IS NOT NULL THEN 'person' ELSE 'agent' END";
 
+/// SQL order that puts first what a limit keeps longest: people's own words, then the code's, and
+/// agent-written items last.
+pub fn keep_first() -> String {
+    format!("CASE {WRITTEN_SQL} WHEN 'person' THEN 0 WHEN 'code' THEN 1 ELSE 2 END")
+}
+
 impl Source {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -198,7 +204,8 @@ pub(super) async fn drop_over_limit(
     project: Uuid,
     which: &str,
 ) -> AppResult<()> {
-    let dropped = sqlx::query(&format!("UPDATE vocabulary_evidence SET state='expired',excerpt=NULL WHERE id IN (SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND {which} ORDER BY CASE {WRITTEN_SQL} WHEN 'person' THEN 0 WHEN 'code' THEN 1 ELSE 2 END,captured_at DESC,id OFFSET $2)"))
+    let keep_first = keep_first();
+    let dropped = sqlx::query(&format!("UPDATE vocabulary_evidence SET state='expired',excerpt=NULL WHERE id IN (SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND {which} ORDER BY {keep_first},captured_at DESC,id OFFSET $2)"))
         .bind(project).bind(PENDING_LIMIT).execute(&mut **tx).await?.rows_affected();
     if dropped > 0 {
         sqlx::query("UPDATE vocabulary_settings SET dropped=dropped+$2,updated_at=now() WHERE project_id=$1")

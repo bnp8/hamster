@@ -119,6 +119,7 @@ the next review. Over the cap, agent-written items are dropped first and people'
 
 Only a run the model answered counts as an attempt. After three runs in all, evidence that
 runs without an answer used up (not sent, out of time, a restart) is set aside: its text is
-kept, no run starts for it, and the status counts it as `setAside`. At most 500 items per
-project are set aside, apart from the 500 pending; beyond that they are dropped in the same
-order, counted as `dropped` and logged. Retention runs on while text is set aside.
+kept, no run starts for it, and the status counts it as `setAside`. The next answered run,
+the daily review included, gives it back to the queue, as far as there is room. At most 500
+items per project are set aside, apart from the 500 pending; beyond that they are dropped in
+the same order, counted as `dropped` and logged. Retention runs on while text is set aside.

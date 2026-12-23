@@ -171,7 +171,7 @@ async fn release(tx: &mut Transaction<'_, Postgres>, run: Uuid, ended: Ended) ->
 
 /// Evidence a run may lease: waiting, and not set aside. Evidence is tried at most
 /// `MAX_ATTEMPTS` times in all. What only judged proposals used up is deleted; what other runs
-/// used up is set aside with its text until its retention ends.
+/// used up is set aside with its text, until a run is answered ([`take_up`]) or its retention ends.
 pub(super) fn ready() -> String {
     format!("state='pending' AND attempts+unanswered<{MAX_ATTEMPTS}")
 }
@@ -179,6 +179,21 @@ pub(super) fn ready() -> String {
 /// Evidence set aside after runs that gave no answer.
 pub(super) fn aside() -> String {
     format!("state='pending' AND attempts+unanswered>={MAX_ATTEMPTS}")
+}
+
+/// A run was answered, so runs reach the model again: the owner's evidence gets back the tries
+/// that runs without an answer used up. What was set aside comes back oldest first, and only as
+/// much as leaves a batch of room for new text under `PENDING_LIMIT`, so nothing is dropped for
+/// it; a later answer brings the rest.
+async fn take_up(tx: &mut Transaction<'_, Postgres>, run: Uuid) -> AppResult<()> {
+    let (ready, aside) = (ready(), aside());
+    // Text being captured or dropped at this moment is left for the next answer.
+    let taken_up = sqlx::query(&format!("WITH run AS (SELECT org_id,owner_id FROM memory_dream_runs WHERE id=$1) UPDATE memory_evidence SET unanswered=0 WHERE id IN (SELECT id FROM memory_evidence WHERE (org_id,owner_id)=(SELECT org_id,owner_id FROM run) AND state='pending' AND unanswered>0 ORDER BY ({aside}),captured_at,id LIMIT GREATEST(0,$2-(SELECT count(*) FROM memory_evidence WHERE (org_id,owner_id)=(SELECT org_id,owner_id FROM run) AND {ready} AND unanswered=0)) FOR UPDATE SKIP LOCKED)"))
+        .bind(run).bind(super::evidence::PENDING_LIMIT - BATCH).execute(&mut **tx).await?.rows_affected();
+    if taken_up > 0 {
+        tracing::info!(%run, taken_up, "Evidence from runs that gave no answer waits for a run again");
+    }
+    Ok(())
 }
 
 /// Evidence still waiting from before runs without an answer were counted apart carries them as
@@ -718,6 +733,7 @@ pub(crate) async fn propose(
             "message":"Memory changed after the snapshot; System will re-snapshot in a later run."});
         sqlx::query("UPDATE memory_dream_runs SET state='stale',proposal_sha256=$2,outcome=$3,updated_at=now() WHERE id=$1")
             .bind(proposal.run_id).bind(&fingerprint).bind(&outcome).execute(&mut *tx).await?;
+        take_up(&mut tx, proposal.run_id).await?;
         tx.commit().await?;
         return Ok(outcome);
     }
@@ -802,6 +818,7 @@ async fn settle(
     } else {
         release(&mut tx, run, Ended::Judged).await?;
     }
+    take_up(&mut tx, run).await?;
     tx.commit().await?;
     Ok(outcome)
 }

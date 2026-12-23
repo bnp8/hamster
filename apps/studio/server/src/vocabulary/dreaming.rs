@@ -113,7 +113,7 @@ async fn release(tx: &mut Transaction<'_, Postgres>, run: Uuid, ended: Ended) ->
 
 /// Evidence a run may lease: waiting, and not set aside. Evidence is tried at most
 /// `MAX_ATTEMPTS` times in all. What only judged proposals used up is deleted; what other runs
-/// used up is set aside with its text until its retention ends.
+/// used up is set aside with its text, until a run is answered ([`take_up`]) or its retention ends.
 pub(super) fn ready() -> String {
     format!("state='pending' AND excerpt IS NOT NULL AND attempts+unanswered<{MAX_ATTEMPTS}")
 }
@@ -121,6 +121,21 @@ pub(super) fn ready() -> String {
 /// Evidence set aside after runs that gave no answer.
 pub(super) fn aside() -> String {
     format!("state='pending' AND excerpt IS NOT NULL AND attempts+unanswered>={MAX_ATTEMPTS}")
+}
+
+/// A run was answered, so runs reach the model again: the project's evidence gets back the tries
+/// that runs without an answer used up. What was set aside comes back in the order the limit
+/// keeps it, oldest first, and only as much as leaves room for new text under `PENDING_LIMIT`, so
+/// nothing is dropped for it; a later answer brings the rest.
+async fn take_up(tx: &mut Transaction<'_, Postgres>, project: Uuid) -> AppResult<()> {
+    let (ready, aside, keep_first) = (ready(), aside(), evidence::keep_first());
+    // Text being captured or dropped at this moment is left for the next answer.
+    let taken_up = sqlx::query(&format!("UPDATE vocabulary_evidence SET unanswered=0 WHERE id IN (SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND state='pending' AND excerpt IS NOT NULL AND unanswered>0 ORDER BY ({aside}),{keep_first},captured_at,id LIMIT GREATEST(0,$2-(SELECT count(*) FROM vocabulary_evidence WHERE project_id=$1 AND {ready} AND unanswered=0)) FOR UPDATE SKIP LOCKED)"))
+        .bind(project).bind(evidence::PENDING_LIMIT - super::record::HEADROOM).execute(&mut **tx).await?.rows_affected();
+    if taken_up > 0 {
+        tracing::info!(%project, taken_up, "Evidence from runs that gave no answer waits for a run again");
+    }
+    Ok(())
 }
 
 /// Evidence still waiting from before runs without an answer were counted apart carries them as
@@ -1181,6 +1196,7 @@ async fn release_dropped(
     Ok(())
 }
 
+/// Records how an answered run ended, and takes up what runs without an answer had set aside.
 async fn settle_run(
     tx: &mut Transaction<'_, Postgres>,
     run: Uuid,
@@ -1188,9 +1204,9 @@ async fn settle_run(
     state: &str,
     outcome: &Value,
 ) -> AppResult<()> {
-    sqlx::query("UPDATE vocabulary_runs SET state=$2,proposal_sha256=$3,outcome=$4,updated_at=now() WHERE id=$1")
-        .bind(run).bind(state).bind(fingerprint).bind(outcome).execute(&mut **tx).await?;
-    Ok(())
+    let project: Uuid = sqlx::query_scalar("UPDATE vocabulary_runs SET state=$2,proposal_sha256=$3,outcome=$4,updated_at=now() WHERE id=$1 RETURNING project_id")
+        .bind(run).bind(state).bind(fingerprint).bind(outcome).fetch_one(&mut **tx).await?;
+    take_up(tx, project).await
 }
 
 async fn mark_reviewed(
