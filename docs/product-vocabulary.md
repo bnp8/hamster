@@ -83,7 +83,8 @@ people's words are still learned. Code that waits is not dropped for the pending
 
 A run may relate two existing terms with `relateTerms` when one sentence of its cited
 evidence names both as separate words; `same_as_in` names a term from the snapshot's
-`otherProjects` (other projects' accepted terms the evidence names, by id and names only). A
+`otherProjects` (accepted terms the evidence names, by id and names only, of other projects the
+run's member may read). A
 shared name alone never relates terms. A relation only agent-written or private text states is
 held like a name; an undone relation is not learned again, while the names it joined still are.
 

@@ -784,12 +784,16 @@ pub(super) async fn context(
     .bind(CORROBORATING)
     .fetch_all(&state.pool)
     .await?;
+    // Only projects the run's member may read; a review without a run has no member and needs none.
     let neighbour_projects: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT p.id,p.name FROM projects p JOIN vocabulary_settings v ON v.project_id=p.id WHERE p.org_id=$1 AND p.id<>$2 AND p.archived_at IS NULL ORDER BY p.id LIMIT $3",
+        "SELECT p.id,p.name FROM projects p JOIN vocabulary_settings v ON v.project_id=p.id JOIN vocabulary_runs r ON r.id=$4 \
+         WHERE p.org_id=$1 AND p.id<>$2 AND p.archived_at IS NULL \
+         AND authz_permission_valid(p.org_id,r.actor_id,p.id,'read',false,ARRAY[]::uuid[]) ORDER BY p.id LIMIT $3",
     )
     .bind(org)
     .bind(project)
     .bind(NEIGHBOUR_PROJECTS)
+    .bind(run_id)
     .fetch_all(&state.pool)
     .await?;
     let mut neighbour_graphs: Vec<(Uuid, String, Arc<knowledge_files::graph::Graph>)> =
@@ -974,7 +978,7 @@ pub(super) async fn context(
     Ok((run_ctx, graph))
 }
 
-/// Other projects of the organization a run looks at for `same_as_in`.
+/// Other projects of the organization, readable by its member, a run looks at for `same_as_in`.
 const NEIGHBOUR_PROJECTS: i64 = 10;
 /// Terms of other projects one run sees.
 const NEIGHBOUR_TERMS: usize = 50;

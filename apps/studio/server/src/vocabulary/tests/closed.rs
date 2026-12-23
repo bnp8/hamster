@@ -228,3 +228,47 @@ async fn postgres_s3_vocabulary_new_name_from_a_closed_thread_waits_for_shared_u
     })
     .await
 }
+
+/// A run is offered the terms of another project only while its member may read that project.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_run_sees_only_neighbour_terms_its_member_may_read()
+-> anyhow::Result<()> {
+    isolated("vocabulary_neighbours", |w| async move {
+        let other = Uuid::new_v4();
+        sqlx::query("INSERT INTO projects(id,org_id,name,slug) VALUES($1,$2,'Other','other')")
+            .bind(other)
+            .bind(w.org)
+            .execute(&w.state.pool)
+            .await?;
+        sqlx::query("INSERT INTO resources(id,org_id,project_id,parent_id,kind,creator_id) VALUES($1,$2,$1,$2,'project',$3)")
+            .bind(other).bind(w.org).bind(w.alice).execute(&w.state.pool).await?;
+        let mut tx = w.state.pool.begin().await?;
+        settings::ensure(&mut tx, w.org, other).await?;
+        tx.commit().await?;
+        let draft = terms::Draft {
+            preferred: "Beacon".into(),
+            definition: "The light people steer by.".into(),
+            ..terms::Draft::default()
+        };
+        terms::correct(&w.state, w.org, other, w.alice, None, &draft, "studio:test", "beacon")
+            .await?;
+
+        let (_, conversation) = w.titled("Open work").await?;
+        w.say(w.alice, conversation, "The Beacon is part of our launch.").await?;
+        let run = w.claim().await?;
+        assert_eq!(run.actor, w.alice);
+        let offered = w.snapshot(run.id).await?["otherProjects"].clone();
+        assert_eq!(offered[0]["project"], json!(other), "{offered}");
+        assert_eq!(offered[0]["names"], json!(["Beacon"]), "{offered}");
+
+        w.refuse(other, w.bob).await?;
+        let offered = w.snapshot(run.id).await?["otherProjects"].clone();
+        assert_eq!(offered[0]["project"], json!(other), "another member's access does not matter");
+        w.refuse(other, w.alice).await?;
+        let offered = w.snapshot(run.id).await?["otherProjects"].clone();
+        assert_eq!(offered, json!([]));
+        Ok(())
+    })
+    .await
+}
