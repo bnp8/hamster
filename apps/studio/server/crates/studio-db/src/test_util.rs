@@ -143,6 +143,10 @@ pub async fn released_together<A, B>(
         .await?;
     let release = async move {
         for _ in 0..400 {
+            // A transaction keeps the first list of sessions it read, so ask for a new one.
+            sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(&mut *gate)
+                .await?;
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))",
             )
