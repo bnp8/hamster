@@ -1925,8 +1925,13 @@ async fn refresh_card_with_install(
 }
 
 /// Takes a posted card's text out of a channel where somebody may no longer read the proposal,
-/// and closes the card, so its next revision asks people directly. The record forgets the text
-/// too: a question to Chief in the card's thread quotes it.
+/// and closes the card. The record forgets the text too: a question to Chief in the card's thread
+/// quotes it.
+///
+/// Withdrawing sends no direct message. Deciders named by id get theirs for a revision recorded
+/// after the card closed; one recorded while the card was still posted was skipped for them and
+/// is not sent later. A proposal that names nobody, or the team, sends none: it stays in the open
+/// decisions in Studio and on Slack Home.
 async fn withdraw_card(
     pool: &PgPool,
     install: &Install,
