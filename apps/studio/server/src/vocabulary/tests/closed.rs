@@ -96,8 +96,9 @@ impl World {
     }
 }
 
-const CLOSED: [&str; 9] = [
+const CLOSED: [&str; 11] = [
     "Heronry", "Kestrel", "Osprey", "Bittern", "Plover", "Curlew", "Dunlin", "Avocet", "Godwit",
+    "Redshank", "Whinchat",
 ];
 
 #[tokio::test]
@@ -107,20 +108,24 @@ async fn postgres_s3_vocabulary_learns_nothing_from_what_a_reader_may_not_read()
     isolated("vocabulary_closed", |w| async move {
         let (open, refused, on_thread, on_private) =
             (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let on_unplaced = Uuid::new_v4();
         w.publish("first", &[
             (open, "The Lantern shows open work."),
             (refused, "The Heronry holds the first plan."),
             (on_thread, "The Kestrel holds the second plan."),
             (on_private, "The Osprey holds the third plan."),
+            (on_unplaced, "The Whinchat holds the fourth plan."),
         ]).await?;
         let (thread, conversation) = w.titled("The Bittern title").await?;
         let (private, _) = w.titled("The Plover title").await?;
+        let (unplaced, _) = w.titled("The Redshank title").await?;
         let (shared_thread, shared_conversation) = w.titled("The Beacon title").await?;
         for (document, parent) in [
             (open, w.project),
             (refused, w.project),
             (on_thread, thread),
             (on_private, private),
+            (on_unplaced, unplaced),
         ] {
             w.place(document, parent).await?;
         }
@@ -148,6 +153,9 @@ async fn postgres_s3_vocabulary_learns_nothing_from_what_a_reader_may_not_read()
         w.refuse(thread, w.bob).await?;
         sqlx::query("UPDATE resources SET private=true WHERE id=$1")
             .bind(private).execute(&w.state.pool).await?;
+        // A private thread that names no project, and a document under it.
+        sqlx::query("UPDATE resources SET project_id=NULL,private=(kind='thread') WHERE id=ANY($1)")
+            .bind(vec![unplaced, on_unplaced]).execute(&w.state.pool).await?;
         let snapshot = w.snapshot(run.id).await?.to_string();
         let kept = w.kept().await?;
         for word in CLOSED {
@@ -174,6 +182,7 @@ async fn postgres_s3_vocabulary_learns_nothing_from_what_a_reader_may_not_read()
         w.publish("second", &[
             (refused, "The Whimbrel holds the first plan."),
             (on_private, "The Whimbrel holds the third plan."),
+            (on_unplaced, "The Whimbrel holds the fourth plan."),
             (open, "The Quay shows open work."),
         ]).await?;
         record::sweep(&w.state, w.org, w.project).await?;

@@ -7,12 +7,13 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// The threads and documents of `project` that not every reader of the project may read: private,
-/// refused to somebody, or under one that is.
+/// refused to somebody, or under one that is. A place of the organization that names no project
+/// can hold work of this one too, so those count as well.
 pub(super) async fn closed(pool: &PgPool, project: Uuid) -> AppResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "WITH RECURSIVE closed AS ( \
-             SELECT r.org_id,r.id,r.kind FROM projects p JOIN resources r ON r.org_id=p.org_id AND r.project_id=p.id \
-             WHERE p.id=$1 AND r.id<>p.id AND (r.private OR EXISTS(SELECT 1 FROM authz_grants g \
+             SELECT r.org_id,r.id,r.kind FROM projects p JOIN resources r ON r.org_id=p.org_id AND (r.project_id=p.id OR r.project_id IS NULL) \
+             WHERE p.id=$1 AND r.kind NOT IN ('organization','business_unit','project') AND (r.private OR EXISTS(SELECT 1 FROM authz_grants g \
                  WHERE g.org_id=r.org_id AND g.resource_id=r.id AND g.effect='deny')) \
              UNION \
              SELECT r.org_id,r.id,r.kind FROM closed c JOIN resources r ON r.org_id=c.org_id AND r.parent_id=c.id \
