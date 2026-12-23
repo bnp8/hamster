@@ -272,3 +272,92 @@ async fn postgres_s3_vocabulary_run_sees_only_neighbour_terms_its_member_may_rea
     })
     .await
 }
+
+/// What only one person's private message names reaches no other member, in the status or in a
+/// run over their own text, while it still waits for, and gets, shared use.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_names_no_private_name_to_another_member() -> anyhow::Result<()> {
+    isolated("vocabulary_private_names", |w| async move {
+        let (thread, open) = w.titled("Open work").await?;
+        let alices = w.conversation(w.alice, false).await?;
+        let bobs = w.conversation(w.bob, false).await?;
+
+        // A name only Alice's private message uses is held.
+        w.say(w.alice, alices, "Lighthouse is behind schedule.").await?;
+        let run = w.claim().await?;
+        let cited = World::evidence_id(&w.snapshot(run.id).await?, "Lighthouse");
+        let answer = w.propose(json!({"runId":run.id,"operations":[
+            {"op":"createTerm","term":{"preferred":"Lighthouse","definition":"Lighthouse is a project."},"evidence":[cited]}]})).await?;
+        assert_eq!(answer["held"][0]["name"], "Lighthouse", "{answer}");
+
+        // Another one is refused, in a run that also holds shared text.
+        w.say(w.alice, open, "A pitch is the agreed thing we build.").await?;
+        w.say(w.alice, alices, "Nightjar is late.").await?;
+        let nightjar = |run: Uuid, cited: Value| {
+            json!({"runId":run,"operations":[
+                {"op":"createTerm","term":{"preferred":"Nightjar","definition":"The agreed thing we build."},"evidence":[cited]}]})
+        };
+        let run = w.claim().await?;
+        let cited = World::evidence_id(&w.snapshot(run.id).await?, "pitch");
+        let answer = w.propose(nightjar(run.id, cited)).await?;
+        assert_eq!(answer["outcome"], "rejected", "{answer}");
+
+        // Bob reads the status in both ways: how many and why, never which.
+        let user = CurrentUser {
+            user_id: w.bob,
+            session_id: Uuid::new_v4(),
+        };
+        let Json(web) = super::super::status(State(w.state.clone()), user, Path(w.project)).await?;
+        let mut ctx = browser_context(&w.state, w.bob, w.org, None).await?;
+        ctx.project_id = Some(w.project);
+        let agent = execute(&w.state, &ctx, "vocabulary.status", json!({})).await?;
+        for status in [web, agent] {
+            let text = status.to_string();
+            assert!(!text.contains("Lighthouse") && !text.contains("Nightjar"), "{text}");
+            assert_eq!(status["held"]["byReason"], json!({"private_only":1}), "{text}");
+            assert_eq!(status["held"]["names"], json!([]), "{text}");
+            assert_eq!(
+                status["runs"][0]["summary"]["reasons"],
+                json!([{"at":"operations[0]","code":"name_not_in_evidence"}]),
+                "{text}"
+            );
+        }
+
+        // Alice's next run still learns what was refused, by name; a run for Bob does not.
+        let run = w.claim().await?;
+        assert_eq!(run.actor, w.alice);
+        let snapshot = w.snapshot(run.id).await?;
+        assert_eq!(snapshot["lastRefusal"][0]["name"], "Nightjar", "{snapshot}");
+        let cited = World::evidence_id(&snapshot, "pitch");
+        w.propose(nightjar(run.id, cited)).await?;
+        sqlx::query("UPDATE vocabulary_evidence SET state='held' WHERE excerpt LIKE 'Nightjar%'")
+            .execute(&w.state.pool)
+            .await?;
+        w.say(w.bob, bobs, "My own plan is quiet.").await?;
+        let run = w.claim().await?;
+        assert_eq!(run.actor, w.bob);
+        let snapshot = w.snapshot(run.id).await?;
+        assert_eq!(
+            snapshot["lastRefusal"],
+            json!([{"at":"operations[0]","code":"name_not_in_evidence"}])
+        );
+        assert!(!snapshot.to_string().contains("Nightjar"), "{snapshot}");
+        w.propose(json!({"runId":run.id,"noChange":{"reason":"nothing new"}})).await?;
+
+        // Alice's held name was kept with its message, and shared use brings it back.
+        w.comment(Some(thread), None, "The Lighthouse ships next week.").await?;
+        record::sweep(&w.state, w.org, w.project).await?;
+        let run = w.claim().await?;
+        let snapshot = w.snapshot(run.id).await?;
+        let private = World::evidence_id(&snapshot, "behind schedule");
+        let shared = World::evidence_id(&snapshot, "ships next week");
+        assert!(private.is_string() && shared.is_string(), "{snapshot}");
+        let answer = w.propose(json!({"runId":run.id,"operations":[
+            {"op":"createTerm","term":{"preferred":"Lighthouse","definition":"Lighthouse ships next week."},"evidence":[private, shared]}]})).await?;
+        assert_eq!(answer["outcome"], "applied", "{answer}");
+        assert!(w.term("Lighthouse").await?.is_some());
+        Ok(())
+    })
+    .await
+}

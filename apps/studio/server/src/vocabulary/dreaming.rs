@@ -1028,8 +1028,21 @@ pub async fn snapshot(
     // (suppressions keep only digests, so the wording itself is not otherwise visible). A run
     // over other evidence never sees it: it would read as "do not try".
     let leased: Vec<Uuid> = context.evidence.iter().map(|e| e.id).collect();
-    let refused: Option<Value> = sqlx::query_scalar("SELECT COALESCE(outcome->'reasons',outcome->'dropped') FROM vocabulary_runs WHERE project_id=$1 AND id<>$2 AND evidence_ids && $3 AND (state='rejected' OR outcome ? 'dropped') AND created_at>now()-interval '1 day' ORDER BY created_at DESC LIMIT 1")
-        .bind(run.project).bind(input.run_id).bind(&leased).fetch_optional(&state.pool).await?.flatten();
+    // When that run held another person's private text, its refusals come without what they name.
+    let refused: Option<(Option<Value>, bool)> = sqlx::query_as("SELECT COALESCE(r.outcome->'reasons',r.outcome->'dropped'), \
+         EXISTS(SELECT 1 FROM vocabulary_evidence e WHERE e.id=ANY(r.evidence_ids) AND e.private \
+             AND e.author_id IS DISTINCT FROM (SELECT actor_id FROM vocabulary_runs WHERE id=$2)) \
+         FROM vocabulary_runs r WHERE r.project_id=$1 AND r.id<>$2 AND r.evidence_ids && $3 AND (r.state='rejected' OR r.outcome ? 'dropped') AND r.created_at>now()-interval '1 day' ORDER BY r.created_at DESC LIMIT 1")
+        .bind(run.project).bind(input.run_id).bind(&leased).fetch_optional(&state.pool).await?;
+    let refused = refused.and_then(|(reasons, others)| {
+        reasons.map(|r| {
+            if others {
+                super::status::unnamed(&r)
+            } else {
+                r
+            }
+        })
+    });
     let run_id = input.run_id;
     let revision = run.revision;
     let payload = tokio::task::spawn_blocking(move || {
@@ -1418,10 +1431,12 @@ pub async fn status(state: &AppState, project: Uuid) -> AppResult<Value> {
     .bind(project)
     .fetch_one(&state.pool)
     .await?;
-    let runs: Vec<Value> = sqlx::query("SELECT id,mode,state,created_at,error,outcome->'summary' AS summary FROM vocabulary_runs WHERE project_id=$1 ORDER BY created_at DESC LIMIT 10")
+    let runs: Vec<Value> = sqlx::query("SELECT r.id,r.mode,r.state,r.created_at,r.error,r.outcome->'summary' AS summary, \
+         EXISTS(SELECT 1 FROM vocabulary_evidence e WHERE e.id=ANY(r.evidence_ids) AND e.private) AS private \
+         FROM vocabulary_runs r WHERE r.project_id=$1 ORDER BY r.created_at DESC LIMIT 10")
         .bind(project).fetch_all(&state.pool).await?
         .iter().map(|r| json!({"runId":r.get::<Uuid,_>("id"),"mode":r.get::<String,_>("mode"),"state":r.get::<String,_>("state"),
-            "createdAt":r.get::<chrono::DateTime<chrono::Utc>,_>("created_at"),"error":r.get::<Option<String>,_>("error"),"summary":r.get::<Option<Value>,_>("summary")})).collect();
+            "createdAt":r.get::<chrono::DateTime<chrono::Utc>,_>("created_at"),"error":r.get::<Option<String>,_>("error"),"summary":r.get::<Option<Value>,_>("summary").map(|summary| super::status::run_summary(summary, r.get("private")))})).collect();
     let held: Vec<Value> = sqlx::query_scalar::<_, Value>("SELECT h FROM vocabulary_runs, jsonb_array_elements(outcome->'held') AS h WHERE project_id=$1 AND outcome ? 'held' ORDER BY created_at DESC LIMIT 20")
         .bind(project).fetch_all(&state.pool).await?;
     let health = sqlx::query("SELECT count(*) FILTER (WHERE operation='correct' AND created_at>now()-interval '30 days') AS corrections, count(*) FILTER (WHERE undone_at IS NOT NULL AND created_at>now()-interval '30 days') AS undone, count(*) FILTER (WHERE created_at>now()-interval '30 days') AS changes FROM vocabulary_changes WHERE project_id=$1")
@@ -1439,7 +1454,7 @@ pub async fn status(state: &AppState, project: Uuid) -> AppResult<Value> {
         "evidence": counts.into_iter().collect::<BTreeMap<_,_>>(),
         "setAside": set_aside,
         "runs": runs,
-        "held": held,
+        "held": super::status::held(&held),
         "inventories": inventory::receipts(state, project).await?,
         "bootstrap": super::seed::progress(state, project).await?,
         "health": {"changes30d":health.get::<i64,_>("changes"),"undone30d":health.get::<i64,_>("undone"),"corrections30d":health.get::<i64,_>("corrections")},
