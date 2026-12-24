@@ -982,6 +982,7 @@ function WorkspaceApp() {
                 key={conversation.id}
                 inbox={<IntelligenceInbox conversationId={actualConversationId} inputs={workIntelligence.inputs} onReplied={workIntelligence.refresh}/>}
                 needsYou={pendingInbox(workIntelligence).inputs.length>0}
+                agent={workIntelligence.agent}
                 selectedRecordId={
                   recordTarget && (conversation.recordIds.includes(recordTarget.id)
                     || (recordTarget.section === "Artifacts" && recordTarget.threadId === thread.id && conversation.id === thread.id))

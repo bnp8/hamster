@@ -215,6 +215,11 @@ impl Conversation {
         }
     }
 
+    /// Whether a thread's page shows it, and not Chief's own page.
+    fn on_thread(&self) -> bool {
+        self.thread.is_some_and(|thread| thread != self.org)
+    }
+
     fn projection(&self) -> Value {
         let scope = match self.thread {
             None => Some("personal"),
@@ -250,6 +255,73 @@ pub(crate) async fn load_without_activity(
     conversation.minion = route(state, id, false, false).await?;
     transcripts::recover_workspace_session(state, &mut conversation, actor).await?;
     Ok(conversation)
+}
+/// [`load`] for the read that an open page repeats, with what the page may follow now
+/// ([`thread_agent`]; `None` on Chief's own page). A thread names its conversation also while
+/// the agent sleeps, so on a thread this read neither wakes a workspace nor counts as its use:
+/// an open tab would keep it on. Without an agent to follow the conversation has no route, and
+/// the caller answers from Studio's records. Chief's own page asks for Chief, as [`load`] does.
+pub(crate) async fn load_for_page(
+    state: &AppState,
+    actor: Uuid,
+    id: Uuid,
+) -> AppResult<(Conversation, Option<PageAgent>)> {
+    let mut conversation = authorized(state, actor, id, "read").await?;
+    let agent = if conversation.on_thread() {
+        let (agent, route) = thread_agent(state, id).await?;
+        conversation.minion = route;
+        if !agent.live {
+            return Ok((conversation, Some(agent)));
+        }
+        Some(agent)
+    } else {
+        conversation.minion = route(state, id, false, true).await?;
+        None
+    };
+    transcripts::recover_workspace_session(state, &mut conversation, actor).await?;
+    Ok((conversation, agent))
+}
+
+/// Whether an open thread page can follow the conversation's agent now. While it cannot, only
+/// Studio's copy can change, and `stored_through` says how far that goes: a page that has read
+/// so far has nothing to ask for.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PageAgent {
+    /// The page may show several conversations; this one is meant.
+    id: Uuid,
+    pub(crate) live: bool,
+    stored_through: Option<String>,
+}
+
+/// Finds the agent of a thread's conversation without waking it. The caller has authorized
+/// the reader.
+async fn thread_agent(
+    state: &AppState,
+    id: Uuid,
+) -> AppResult<(PageAgent, Option<crate::team_work::minion::Route>)> {
+    let found = match route(state, id, false, false).await {
+        Ok(route) => Some(route),
+        // Asleep, starting, lost, unable to start, or in an archived project.
+        Err(AppError::Unavailable(_) | AppError::WorkspaceStartFailed(_) | AppError::Forbidden) => {
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let live = found.is_some();
+    let stored_through = if live {
+        None
+    } else {
+        transcripts::stored_through(&state.pool, id).await?
+    };
+    Ok((
+        PageAgent {
+            id,
+            live,
+            stored_through,
+        },
+        found.flatten(),
+    ))
 }
 /// The sandbox route of a minion-placed conversation: its thread minion, else its
 /// project's team workspace. The binding and key are those of the current generation.
@@ -1933,16 +2005,26 @@ async fn history(
     Path(id): Path<Uuid>,
     Query(query): Query<HistoryQuery>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(
-        history_with(
-            &state,
-            user.user_id,
-            id,
-            Freshness::BestEffort,
-            query.before.as_deref(),
-        )
-        .await?,
-    ))
+    let before = query.before.as_deref();
+    let conversation = authorized(&state, user.user_id, id, "read").await?;
+    // Before the events, so that words stored meanwhile only cost the page one more read.
+    let agent = if before.is_none() && conversation.on_thread() {
+        Some(thread_agent(&state, id).await?.0)
+    } else {
+        None
+    };
+    let mut page = history_from(
+        &state,
+        user.user_id,
+        &conversation,
+        Freshness::BestEffort,
+        before,
+    )
+    .await?;
+    if let Some(agent) = agent {
+        page["agent"] = json!(agent);
+    }
+    Ok(Json(page))
 }
 
 /// How current a history read must be.

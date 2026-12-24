@@ -8,6 +8,13 @@ import { singleFlight } from "./single-flight.mjs";
  * tab is hidden (`isHidden()`). Returning to a visible tab immediately polls
  * when not streaming, and a stream disconnect clears `streaming` so polling
  * resumes as fallback.
+ *
+ * On a thread, Studio says whether an agent can be followed now (`agent`): the first read
+ * carries it, and `setAgent` passes on what the page's own repeated read says. While none can
+ * (the workspace sleeps, starts or is lost), only Studio's copy can change, so the page reads
+ * until it holds that copy (`storedThrough`) and then neither polls nor tries the stream. When
+ * the workspace wakes, or more words are stored, it reads at once. A page that is told nothing
+ * polls as above.
  */
 export function startAgentConversation({
   id,
@@ -49,10 +56,26 @@ export function startAgentConversation({
   let currentSession = "";
   let streamCursor = null;
   let read = false;
+  /** What the page's repeated read last said; undefined while it says nothing. */
+  let agent;
+  /** How far Studio's copy went at the last read. */
+  let readThrough;
   const controller = new AbortController();
 
+  const resting = () => agent?.live === false;
+  /** Nothing can answer a read with something new. */
+  const settled = () => read && resting() && !storedAfter(agent.storedThrough, readThrough);
+
+  const setAgent = (next) => {
+    if (disposed) return;
+    const slept = resting();
+    agent = next;
+    if (streaming || !read || settled()) return;
+    if (slept ? next : resting()) void load();
+  };
+
   const onVisibilityChange = () => {
-    if (disposed || isHidden() || streaming) return;
+    if (disposed || isHidden() || streaming || settled()) return;
     void load();
   };
 
@@ -129,6 +152,7 @@ export function startAgentConversation({
     try {
       const conversation = await request(`/api/v1/conversations/${id}`, { signal: controller.signal });
       if (disposed) return;
+      readThrough = conversation.agent?.storedThrough;
       const incoming = conversation.events || [];
       const snapshotCursor = conversation.streamCursor;
       if (snapshotCursor && (streamCursor?.sessionId !== snapshotCursor.sessionId || snapshotCursor.nextIndex > streamCursor.nextIndex)) {
@@ -144,7 +168,9 @@ export function startAgentConversation({
         onLoaded(true);
         publish(true);
       }
-      if (conversation.agentSessionId && !streaming) {
+      // The repeated read is newer than this answer, once it has said something.
+      const live = (agent ?? conversation.agent)?.live !== false;
+      if (conversation.agentSessionId && live && !streaming) {
         streaming = true;
         const sessionId = conversation.agentSessionId;
         let nextIndex = agentStreamStart(streamCursor, sessionId);
@@ -176,9 +202,21 @@ export function startAgentConversation({
   addVisibilityListener(onVisibilityChange);
   void load();
   const timer = setIntervalFn(() => {
-    if (disposed || streaming || isHidden()) return;
+    if (disposed || streaming || isHidden() || settled()) return;
     void load();
   }, intervalMs);
 
-  return { stop, loadOlder };
+  return { stop, loadOlder, setAgent };
+}
+
+/** Whether the stored position `next` (`<generation>.<index>`, null for none) lies after `last`. A
+ * read that named no position may lack anything stored since.
+ * @param {string | null | undefined} next
+ * @param {string | null | undefined} last */
+function storedAfter(next, last) {
+  if (!next) return false;
+  if (!last) return true;
+  const [generation, index] = next.split(".").map(Number);
+  const [lastGeneration, lastIndex] = last.split(".").map(Number);
+  return generation > lastGeneration || (generation === lastGeneration && index > lastIndex);
 }

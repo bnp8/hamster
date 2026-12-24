@@ -27,6 +27,7 @@ import { walkthroughs } from "./walkthrough-line.mjs";
 import { MediaCard } from "./MediaCard";
 import { mediaCards, messageMediaCard, referencedMedia, screenshotsOutsideMedia, walkthroughCard } from "./media-card.mjs";
 import { useAgentConversation } from "./useAgentConversation";
+import type { PageAgent } from "./agent-intelligence";
 import { apiSession, type ThreadCommand, type Session } from "./api";
 import { pendingBubbles, reservationName } from "./message-outbox.mjs";
 import { threadMessages } from "./thread-message-send";
@@ -149,6 +150,7 @@ export function Detail({
   navigationNodes,
   inbox,
   needsYou = false,
+  agent,
 }: {
   firstRun?: FirstRunStatus;
   browserOnly?: boolean;
@@ -156,6 +158,8 @@ export function Detail({
   inbox?: ReactNode;
   /** The inbox has items waiting on the reader. */
   needsYou?: boolean;
+  /** What the page's repeated read says about the open conversation's agent. */
+  agent?: PageAgent;
   navigationNodes: { id: string; title: string; parentId: string | null }[];
   navigationKey: number;
   selectedRecordId?: string;
@@ -181,7 +185,7 @@ export function Detail({
   togglePin: () => void;
 }) {
   const agentId=(conversation.id===thread.id || (conversation.object && conversation.object.kind!=="artifact"))?thread.conversationId:thread.records.artifacts.find((record)=>record.id===conversation.object?.recordId)?.conversationId||thread.discussions.find((discussion)=>discussion.id===conversation.id)?.conversationId;
-  const {messages:agentMessages,failedTurn,failedReason,refusal:agentRefusal}=useAgentConversation(agentId ?? undefined);
+  const {messages:agentMessages,failedTurn,failedReason,refusal:agentRefusal}=useAgentConversation(agentId ?? undefined,agent);
   const messageArtifacts =
     conversation.id === thread.id
       ? artifactTimeline(conversation.messages, thread.records?.artifacts || [])
