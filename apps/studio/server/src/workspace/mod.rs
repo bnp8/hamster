@@ -38,6 +38,8 @@ mod titles;
 #[cfg(test)]
 mod undelivered_message_smoke;
 mod visibility;
+#[cfg(test)]
+mod wake_smoke;
 
 use crate::{
     AppState,
