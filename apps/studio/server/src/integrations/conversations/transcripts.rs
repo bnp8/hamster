@@ -13,6 +13,7 @@ use crate::{
 };
 use serde_json::Value;
 use sqlx::{PgPool, Row};
+use system_service_lifecycle::wait::proxy_unreached;
 use uuid::Uuid;
 
 /// Largest stream read copied in one sync; the next sync continues where this one stopped.
@@ -47,7 +48,8 @@ pub(crate) struct Generation {
 }
 
 impl Generation {
-    /// Whether the sandbox that held this session has since been replaced.
+    /// Whether another binding serves the conversation now than the one that served this
+    /// session. Its machine may still hold the session ([`successor`]).
     pub(crate) fn replaced(&self, current: Option<Uuid>) -> bool {
         matches!((self.route_binding, current), (Some(bound), Some(now)) if bound != now)
     }
@@ -83,6 +85,8 @@ pub(crate) async fn recover_workspace_session(
     conversation: &mut Conversation,
     actor: Uuid,
 ) -> AppResult<()> {
+    // A thread's session is asked for where it is used ([`successor`]), so opening a thread
+    // asks the agent nothing.
     if conversation.thread.is_some() || conversation.application_id != "system-agent" {
         return Ok(());
     }
@@ -362,6 +366,178 @@ pub(crate) async fn touch(pool: &PgPool, conversation: Uuid) -> AppResult<()> {
     Ok(())
 }
 
+/// How long the machine a conversation moved to may take to say whether it holds the session.
+const SUCCESSOR_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a machine may serve and answer without giving the session before the session counts
+/// as lost, so that the conversation goes on in a new one.
+const SUCCESSOR_SETTLES: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What the machine that serves a conversation now says of a session that an earlier binding
+/// served.
+enum Successor {
+    /// It holds the session, which is bound to it now. The events after the last stored one.
+    Holds(reqwest::Response),
+    /// It does not, so the session is over. The caller ends it.
+    Lost,
+    /// It serves another generation than the request was signed for.
+    Unverified,
+    /// It did not say. The session stays as it is.
+    Silent,
+}
+
+/// A workspace keeps its disk, and with it the agent's sessions, while it sleeps and when it
+/// moves, so a new binding alone does not say that `generation`'s session is lost: its machine
+/// is asked, with the read that copies the session's next events. It takes no lock and does not
+/// wait for one. A delivery's replacement continues in a session of its own, and an agent takes
+/// no session of another execution revision ([`recover_workspace_session`]).
+async fn successor(
+    state: &AppState,
+    conversation: &Conversation,
+    actor: Uuid,
+    generation: &Generation,
+) -> AppResult<Successor> {
+    let Some(route) = conversation.minion.as_ref().map(|route| route.binding) else {
+        return Ok(Successor::Lost);
+    };
+    if !keeps_sessions(&state.pool, conversation).await? {
+        return Ok(Successor::Lost);
+    }
+    let start = generation.synced + 1;
+    let request =
+        stream_request(state, conversation, actor, &generation.session, start, true).await?;
+    let Ok(Ok(response)) = tokio::time::timeout(SUCCESSOR_ANSWER, request.send()).await else {
+        return Ok(Successor::Silent);
+    };
+    let status = response.status();
+    if status.is_success() {
+        // Only from the binding it had: another read may have moved it on meanwhile.
+        let bound = sqlx::query("UPDATE conversation_sessions SET route_binding=$4 WHERE conversation_id=$1 AND generation=$2 AND harness_session_id=$3 AND state='active' AND (route_binding=$4 OR route_binding=$5)")
+            .bind(conversation.id)
+            .bind(generation.number)
+            .bind(&generation.session)
+            .bind(route)
+            .bind(generation.route_binding)
+            .execute(&state.pool)
+            .await?;
+        return Ok(if bound.rows_affected() == 1 {
+            Successor::Holds(response)
+        } else {
+            Successor::Silent
+        });
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(Successor::Unverified);
+    }
+    // Only the binding that serves the workspace may say that a session is lost: this caller
+    // may have been routed before the workspace slept once more.
+    let settled: Option<bool> = sqlx::query_scalar("SELECT created_at<now()-make_interval(secs=>$2) FROM team_workspace_bindings WHERE id=$1 AND state='active'")
+        .bind(route)
+        .bind(SUCCESSOR_SETTLES.as_secs_f64())
+        .fetch_optional(&state.pool)
+        .await?;
+    let refused = session_gone(status) || status == reqwest::StatusCode::FORBIDDEN;
+    // A relay without an agent behind it says nothing about the session, however long it takes.
+    let answered = !proxy_unreached(status.as_u16());
+    tracing::warn!(
+        conversation = %conversation.id,
+        binding = %route,
+        %status,
+        "The machine a session moved to did not give it"
+    );
+    Ok(match settled {
+        Some(settled) if refused || (settled && answered) => Successor::Lost,
+        _ => Successor::Silent,
+    })
+}
+
+/// Whether the agent's sessions of `conversation` live on its project's workspace, under the
+/// execution revision Studio still signs for.
+async fn keeps_sessions(pool: &PgPool, conversation: &Conversation) -> AppResult<bool> {
+    let current = super::super::clients::organization_execution(conversation.org);
+    if conversation.application_id != "system-agent"
+        || !current.is_ok_and(|current| {
+            conversation.application_revision.as_deref() == Some(current.revision.as_str())
+        })
+    {
+        return Ok(false);
+    }
+    let delivery: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM team_work WHERE conversation_id=$1)")
+            .bind(conversation.id)
+            .fetch_one(pool)
+            .await?;
+    Ok(!delivery)
+}
+
+/// Where a message goes whose conversation has a session.
+pub(crate) enum CarryOver {
+    /// To the session it has.
+    Same,
+    /// To a new session: this one ends as [`SANDBOX_REPLACED`].
+    Lost,
+    /// Its route moved on; see `reroute`.
+    Unverified,
+    /// Nowhere yet: the agent did not say whether it has the session.
+    Unreached,
+}
+
+/// Whether the conversation's session takes `actor`'s message `operation`, after the machine
+/// that served it slept or moved. The caller holds the conversation's send lock.
+pub(crate) async fn carry_over(
+    state: &AppState,
+    conversation: &Conversation,
+    actor: Uuid,
+    operation: &str,
+) -> AppResult<CarryOver> {
+    let route = conversation.minion.as_ref().map(|route| route.binding);
+    let (Some(generation), Some(binding)) = (active(&state.pool, conversation.id).await?, route)
+    else {
+        return Ok(CarryOver::Same);
+    };
+    if first_to_write(state, conversation, actor, operation, &generation, binding).await? {
+        return Ok(CarryOver::Lost);
+    }
+    if !generation.replaced(route) {
+        return Ok(CarryOver::Same);
+    }
+    Ok(
+        match successor(state, conversation, actor, &generation).await? {
+            Successor::Holds(_) => CarryOver::Same,
+            Successor::Lost => CarryOver::Lost,
+            Successor::Unverified => CarryOver::Unverified,
+            Successor::Silent => CarryOver::Unreached,
+        },
+    )
+}
+
+/// Whether `actor` is the first to write in a thread since its workspace woke, and another
+/// member opened the session. The agent takes messages only from the member who opened a
+/// session, so theirs needs a new one. Once the session took a message or an answer after the
+/// wake it is in use, and another member's message does not end it.
+async fn first_to_write(
+    state: &AppState,
+    conversation: &Conversation,
+    actor: Uuid,
+    operation: &str,
+    generation: &Generation,
+    binding: Uuid,
+) -> AppResult<bool> {
+    if conversation.thread.is_none()
+        || opener(&state.pool, conversation, actor, &generation.session).await? == actor
+    {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation_sessions s JOIN team_workspace_bindings b ON b.id=$3 WHERE s.conversation_id=$1 AND s.generation=$2 AND s.created_at<b.created_at AND NOT EXISTS(SELECT 1 FROM backend_operations o WHERE o.org_id=$4 AND o.resource_id=$1 AND o.action IN ('agent_message','agent_input') AND o.state IN ('dispatching','unknown','complete') AND o.updated_at>=b.created_at AND NOT(o.actor_id=$5 AND o.operation_id=$6)))")
+        .bind(conversation.id)
+        .bind(generation.number)
+        .bind(binding)
+        .bind(conversation.org)
+        .bind(actor)
+        .bind(operation)
+        .fetch_one(&state.pool)
+        .await?)
+}
+
 /// Copies the events the active session emitted since the last sync.
 pub(crate) async fn sync(
     state: &AppState,
@@ -375,32 +551,38 @@ pub(crate) async fn sync(
     let Some(generation) = active(&state.pool, conversation.id).await? else {
         return Ok(Sync::NoSession);
     };
-    if generation.replaced(route) {
-        end(
-            &state.pool,
-            conversation.id,
-            &generation.session,
-            SANDBOX_REPLACED,
-        )
-        .await?;
-        return Ok(Sync::Lost);
-    }
     let session = generation.session.as_str();
     let start = generation.synced + 1;
-    let mut response = stream_request(state, conversation, actor, session, start, true)
-        .await?
-        .send()
-        .await
-        .map_err(|_| AppError::Unavailable("Agent history is unavailable.".into()))?;
-    if session_gone(response.status()) {
-        end(&state.pool, conversation.id, session, SESSION_MISSING).await?;
-        return Ok(Sync::Lost);
-    }
-    if !response.status().is_success() {
-        return Err(AppError::Unavailable(
-            "Agent history could not be read.".into(),
-        ));
-    }
+    let mut response = if generation.replaced(route) {
+        match successor(state, conversation, actor, &generation).await? {
+            Successor::Holds(response) => response,
+            Successor::Lost => {
+                end(&state.pool, conversation.id, session, SANDBOX_REPLACED).await?;
+                return Ok(Sync::Lost);
+            }
+            Successor::Unverified | Successor::Silent => {
+                return Err(AppError::Unavailable(
+                    "Agent history could not be read.".into(),
+                ));
+            }
+        }
+    } else {
+        let response = stream_request(state, conversation, actor, session, start, true)
+            .await?
+            .send()
+            .await
+            .map_err(|_| AppError::Unavailable("Agent history is unavailable.".into()))?;
+        if session_gone(response.status()) {
+            end(&state.pool, conversation.id, session, SESSION_MISSING).await?;
+            return Ok(Sync::Lost);
+        }
+        if !response.status().is_success() {
+            return Err(AppError::Unavailable(
+                "Agent history could not be read.".into(),
+            ));
+        }
+        response
+    };
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -721,18 +903,15 @@ impl Live {
         if let Some(session) = conversation.session.as_deref() {
             bind(&state.pool, conversation.id, session, route).await?;
         }
-        let Some(generation) = active(&state.pool, conversation.id).await? else {
+        let Some(mut generation) = active(&state.pool, conversation.id).await? else {
             return Ok(None);
         };
-        let lost = generation.replaced(route);
-        if lost {
-            end(
-                &state.pool,
-                conversation.id,
-                &generation.session,
-                SANDBOX_REPLACED,
-            )
-            .await?;
+        let mut lost = false;
+        if generation.replaced(route) {
+            lost = !matches!(sync(state, conversation, actor).await?, Sync::Copied(_));
+            if !lost && let Some(kept) = active(&state.pool, conversation.id).await? {
+                generation = kept;
+            }
         }
         Ok(Some(Self {
             state: state.clone(),

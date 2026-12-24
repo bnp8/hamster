@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use std::time::Duration;
 use system_service_lifecycle::wait::{Backoff, Wait, proxy_unreached};
+use transcripts::CarryOver;
 use uuid::Uuid;
 
 pub(super) mod admission;
@@ -1585,17 +1586,19 @@ async fn send_upstream_once(
     let session = match existing {
         Some(session) => {
             transcripts::bind(&state.pool, conversation.id, &session, route).await?;
-            // The sandbox holding this session was replaced: start the next generation.
-            if transcripts::active(&state.pool, conversation.id)
-                .await?
-                .is_some_and(|generation| generation.replaced(route))
-            {
-                return Ok(Upstream::SessionUnavailable {
-                    session,
-                    reason: transcripts::SANDBOX_REPLACED,
-                });
+            // A machine that slept or moved is asked for the session. One that lost it gets
+            // the next generation.
+            match transcripts::carry_over(state, conversation, actor, operation).await? {
+                CarryOver::Same => Some(session),
+                CarryOver::Lost => {
+                    return Ok(Upstream::SessionUnavailable {
+                        session,
+                        reason: transcripts::SANDBOX_REPLACED,
+                    });
+                }
+                CarryOver::Unverified => return Ok(Upstream::Unverified),
+                CarryOver::Unreached => return Ok(Upstream::Unreached),
             }
-            Some(session)
         }
         None if legacy_reservation => None,
         None => {
