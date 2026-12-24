@@ -47,9 +47,10 @@ test("a model call that did not start says Studio failed, that sending again wil
   assert.doesNotMatch(agentFailureReason(failure), /broker|selected model/);
 });
 
-// Studio did not admit an outside agent's message: the turn fails with the sentence as its message.
-test("an outside agent that was not admitted reads why and whether to try again", () => {
-  for (const [code, retryable] of [["outside_agent_not_allowed", false], ["outside_agent_check_failed", true]]) {
+// Studio did not admit an outside agent's message, or has no model for the thread: the turn fails
+// with the sentence as its message.
+test("a refusal before the model choice reads why and whether to try again", () => {
+  for (const [code, retryable] of [["outside_agent_not_allowed", false], ["outside_agent_check_failed", true], ["thread_has_no_model", false]]) {
     const message = refusals.sentences[code];
     const failure = { type: "turn.failed", data: { code: "MODEL_SELECTION_FAILED", message,
       failure: { success: false, code: "model_choice_failed", reason: "The model could not be chosen.", effect: "none", retryable: true, next: "Send a message to continue." } } };

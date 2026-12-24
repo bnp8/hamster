@@ -518,6 +518,14 @@ agent: Studio did not admit its connection, or gave the Agent no answer about it
 fails before any model call or tool, the conversation stays open, and the next message asks
 Studio again. The Agent sends both as their sentence in the failed turn's `message`.
 
+`thread_has_no_model` is Studio's answer to `model.selection`, not to a model call, on an
+installation without the hosted transport and without an installation model. There a thread's
+sandbox holds one key per provider, and the starter's own key takes the place of the team's. The
+team's chosen model stays when both keys are for the same provider; the person's key pays. When no
+chosen model fits a key the sandbox holds, and the Agent's packaged model has none either, the
+thread is refused before its first model call. The Agent sends this one as its sentence too. An
+older Agent shows its general line for a model it could not choose.
+
 When a hosted call is still rate limited after the Agent's wait (`apps/agent/src/model_rate_limit.rs`:
 up to 120 seconds, following the provider's `Retry-After` or `X-RateLimit-Reset`, which the
 model broker passes on as `retryAfterMs`), the failed turn carries

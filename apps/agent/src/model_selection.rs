@@ -297,6 +297,30 @@ pub(crate) fn definition(
     definition
 }
 
+/// Studio has no model this thread can use. The text is Studio's sentence and nothing else: the
+/// failed turn carries it as its message, and a thread shows only a sentence it knows exactly.
+#[derive(Debug)]
+struct NoModel(String);
+
+impl std::fmt::Display for NoModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoModel {}
+
+/// Studio's refusal of this thread's model choice as [`NoModel`]; any other error as it is.
+fn no_model(error: anyhow::Error) -> anyhow::Error {
+    match error
+        .downcast_ref::<crate::client::CapabilityError>()
+        .and_then(crate::client::CapabilityError::no_model_sentence)
+    {
+        Some(sentence) => NoModel(sentence.to_owned()).into(),
+        None => error,
+    }
+}
+
 async fn resolve(
     ctx: DynamicResolveContext,
     fallback: ModelSelection,
@@ -319,8 +343,11 @@ async fn resolve(
         }
     };
     let role = role(crate::minion::thread_minion());
-    let response: Response =
-        serde_json::from_value(fetch_model_selection(&client, role, &packaged, true).await?)?;
+    let response: Response = serde_json::from_value(
+        fetch_model_selection(&client, role, &packaged, true)
+            .await
+            .map_err(no_model)?,
+    )?;
     let Some(selection) = response.selection else {
         let mut chosen = with_packaged_selection(fallback, &packaged, &response);
         crate::model_broker::select_web_search(
@@ -896,6 +923,46 @@ mod advertised_window_tests {
             !on_compatible_endpoint("chosen"),
             "no session is no endpoint"
         );
+    }
+
+    /// The harness puts the error's text in the failed turn's message, and a thread shows it only
+    /// when it is exactly Studio's sentence.
+    #[test]
+    fn a_thread_without_a_model_fails_with_exactly_studios_sentence() {
+        use crate::client::{CapabilityError, THREAD_HAS_NO_MODEL};
+        let web: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../studio/web/src/model-refusals.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let sentence = web["sentences"][THREAD_HAS_NO_MODEL].as_str().unwrap();
+        let refused = |capability: &str, code: Option<&str>| {
+            no_model(
+                CapabilityError {
+                    capability: capability.into(),
+                    status: reqwest::StatusCode::CONFLICT,
+                    message: sentence.into(),
+                    code: code.map(Into::into),
+                    retryable: None,
+                }
+                .into(),
+            )
+        };
+        let error = refused("model.selection", Some(THREAD_HAS_NO_MODEL));
+        assert_eq!(error.to_string(), sentence);
+        let harness = adam_harness::HarnessError::from_box(error.into());
+        assert_eq!(harness.error_message(), sentence);
+        // Any other refusal keeps the agent's own words, which name the call.
+        for other in [
+            refused("model.selection", None),
+            refused("team.get", Some(THREAD_HAS_NO_MODEL)),
+        ] {
+            assert!(other.downcast_ref::<CapabilityError>().is_some());
+            assert_ne!(other.to_string(), sentence);
+        }
     }
 
     #[test]
