@@ -43,13 +43,20 @@ async fn save_own(roles: &Roles, connection: Uuid, model: &str) -> anyhow::Resul
 }
 
 /// What the delivery's agent is told, when it was packaged with a model of `packaged`.
+/// `missing` is its word on whether its sandbox has no key for that model; an older agent
+/// gives none.
+async fn told_with(roles: &Roles, packaged: &str, missing: Option<bool>) -> AppResult<Value> {
+    let mut ask =
+        json!({"role":"delivery","model":{"provider":packaged,"modelId":"packaged-model"}});
+    if let Some(missing) = missing {
+        ask["packagedKeyMissing"] = json!(missing);
+    }
+    selection::native(&roles.state, &roles.delivery, &ask).await
+}
+
+/// The same for an agent whose sandbox has no key for its packaged model.
 async fn told(roles: &Roles, packaged: &str) -> AppResult<Value> {
-    selection::native(
-        &roles.state,
-        &roles.delivery,
-        &json!({"role":"delivery","model":{"provider":packaged,"modelId":"packaged-model"}}),
-    )
-    .await
+    told_with(roles, packaged, Some(true)).await
 }
 
 /// Asserts that the thread got the model `model` of `connection`.
@@ -152,7 +159,8 @@ async fn postgres_a_model_the_persons_key_cannot_use_is_refused() -> anyhow::Res
         for packaged in ["chatgpt", "openrouter", "anthropic", "vertex"] {
             assert_no_model(roles, packaged).await;
         }
-        // An agent packaged with an OpenAI model has a key for it: the person's.
+        // An agent packaged with an OpenAI model has a key for it: the person's. It may not have
+        // reached the sandbox yet.
         assert_packaged(roles, "openai").await?;
 
         // The other way round: the team's OpenAI model, and the person's own server.
@@ -165,6 +173,58 @@ async fn postgres_a_model_the_persons_key_cannot_use_is_refused() -> anyhow::Res
         for packaged in ["chatgpt", "openai"] {
             assert_no_model(roles, packaged).await;
         }
+        // The key this agent sees for OpenAI is the one of the person's server.
+        let answer = told_with(roles, "openai", Some(false)).await;
+        assert!(
+            matches!(
+                answer,
+                Err(AppError::ModelRefusal(ModelRefusal::ThreadHasNoModel))
+            ),
+            "{answer:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// An installation without a broker can give its sandboxes a key of its own (the sandbox
+/// owner's `--model-provider`). Studio has no record of it, so only the agent's word that no
+/// key is there refuses a thread.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn postgres_an_installations_own_key_serves_a_thread_without_a_default_model()
+-> anyhow::Result<()> {
+    with_roles("own_key_installation", async |roles| {
+        index().await;
+        let packages = [
+            "openrouter",
+            "tuara",
+            "openai",
+            "anthropic",
+            "vertex",
+            "bedrock",
+            "chatgpt",
+        ];
+        for packaged in packages {
+            // An agent that has a key, and one from before it could say so.
+            for word in [Some(false), None] {
+                let answer = told_with(roles, packaged, word).await?;
+                assert!(
+                    answer["selection"].is_null(),
+                    "{packaged} {word:?}: {answer}"
+                );
+            }
+            assert_no_model(roles, packaged).await;
+        }
+        // The person's key for another provider leaves the installation's key where it is.
+        connect(roles, Some(roles.actor), "anthropic").await?;
+        let answer = told_with(roles, "openrouter", Some(false)).await?;
+        assert!(answer["selection"].is_null(), "{answer}");
+        // The team's chosen model still comes before the packaged one.
+        let team = connect(roles, None, "openrouter").await?;
+        roles.save_on("system", team, CHOSEN).await?;
+        let answer = told_with(roles, "openrouter", Some(false)).await?;
+        assert_eq!(answer["selection"]["modelId"], CHOSEN, "{answer}");
         Ok(())
     })
     .await
@@ -180,13 +240,10 @@ async fn postgres_a_thread_without_a_default_model_says_so() -> anyhow::Result<(
         for packaged in ["chatgpt", "openrouter"] {
             assert_no_model(roles, packaged).await;
         }
-        // An agent that does not name its model is not known to have a key.
+        // An old agent does not name its model either. It is not refused.
         let unnamed = json!({"role":"delivery"});
-        assert!(
-            selection::native(&roles.state, &roles.delivery, &unnamed)
-                .await
-                .is_err()
-        );
+        let answer = selection::native(&roles.state, &roles.delivery, &unnamed).await?;
+        assert!(answer["selection"].is_null(), "{answer}");
         // A Default whose provider is disconnected is no model either.
         roles
             .save_on("system", roles.revoked().await?, CHOSEN)

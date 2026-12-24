@@ -121,6 +121,45 @@ fn is_model_selection_eviction_error(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Settings that let a model answer without a key in this environment: a workload identity, or
+/// the development host's sign-ins and stand-in models.
+const KEYLESS: [&str; 3] = [
+    "SYSTEM_AGENT_MODEL_FEDERATION_JSON",
+    "EVE_DEV",
+    "EVE_MOCK_AUTHORED_MODELS",
+];
+
+/// Whether it is certain that this agent has no credential for the model it was packaged with.
+/// Only the agent can tell: an installation can give a sandbox a key that Studio does not know.
+/// Studio refuses a thread on this word, so any doubt answers no.
+fn packaged_key_missing(provider: &str, brokered: bool, held: impl Fn(&str) -> bool) -> bool {
+    let credentials: &[&str] = match ModelProvider::named(provider) {
+        Some(ModelProvider::OpenRouter) => &[crate::execution::OPENROUTER_KEY_ENV],
+        Some(ModelProvider::Tuara) => &[crate::execution::TUARA_KEY_ENV],
+        Some(ModelProvider::OpenAi) => &["OPENAI_API_KEY"],
+        Some(ModelProvider::Anthropic) => {
+            &["ANTHROPIC_API_KEY", "SYSTEM_ANTHROPIC_TRANSPORT_TOKEN"]
+        }
+        // The packaged ChatGPT model never uses the sign-in a sandbox holds for a chosen one.
+        Some(ModelProvider::ChatGpt) => &["SYSTEM_AGENT_CHATGPT_ACCESS_FILE"],
+        // Vertex can take its access from the host, and Bedrock takes it from the broker.
+        Some(ModelProvider::Vertex | ModelProvider::Bedrock) | None => return false,
+    };
+    !brokered && !KEYLESS.iter().chain(credentials).any(|name| held(name))
+}
+
+/// Whether the environment has a value for `name`, as this agent started with it or as the last
+/// provider refresh left it. An environment that cannot be read may have one.
+fn may_hold(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+        || !matches!(
+            crate::provider_environment::var(name)
+                .as_ref()
+                .map(Option::as_deref),
+            Ok(None | Some(""))
+        )
+}
+
 async fn fetch_model_selection(
     client: &crate::client::StudioClient,
     role: &str,
@@ -152,6 +191,11 @@ async fn fetch_model_selection_with_ttl(
             "packagedReasoningCapable": true,
             "contextWindowStateCapable": true,
             "endpointCapable": true,
+            "packagedKeyMissing": packaged_key_missing(
+                packaged["provider"].as_str().unwrap_or_default(),
+                crate::model_broker::enabled(),
+                may_hold,
+            ),
         })
     } else {
         json!({
@@ -962,6 +1006,40 @@ mod advertised_window_tests {
         ] {
             assert!(other.downcast_ref::<CapabilityError>().is_some());
             assert_ne!(other.to_string(), sentence);
+        }
+    }
+
+    /// Studio refuses a thread on this word, so the agent says it only when it is certain.
+    #[test]
+    fn a_missing_key_for_the_packaged_model_is_named_only_when_certain() {
+        let keys = [
+            ("openrouter", "OPENROUTER_API_KEY"),
+            ("tuara", "TUARA_API_KEY"),
+            ("openai", "OPENAI_API_KEY"),
+            ("anthropic", "ANTHROPIC_API_KEY"),
+            ("anthropic", "SYSTEM_ANTHROPIC_TRANSPORT_TOKEN"),
+            ("chatgpt", "SYSTEM_AGENT_CHATGPT_ACCESS_FILE"),
+        ];
+        for (provider, key) in keys {
+            assert!(
+                packaged_key_missing(provider, false, |_| false),
+                "{provider}"
+            );
+            assert!(!packaged_key_missing(provider, false, |name| name == key));
+            // A key for another provider does not serve this one.
+            assert!(packaged_key_missing(provider, false, |name| {
+                name == "SYSTEM_CODEX_ACCESS_TOKEN"
+            }));
+            // The broker, a workload identity and a development host need no key here.
+            assert!(!packaged_key_missing(provider, true, |_| false));
+            for keyless in KEYLESS {
+                assert!(!packaged_key_missing(provider, false, |name| {
+                    name == keyless
+                }));
+            }
+        }
+        for unsure in ["vertex", "bedrock", "another", ""] {
+            assert!(!packaged_key_missing(unsure, false, |_| false), "{unsure}");
         }
     }
 

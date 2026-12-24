@@ -522,9 +522,12 @@ Studio again. The Agent sends both as their sentence in the failed turn's `messa
 installation without the hosted transport and without an installation model. There a thread's
 sandbox holds one key per provider, and the starter's own key takes the place of the team's. The
 team's chosen model stays when both keys are for the same provider; the person's key pays. When no
-chosen model fits a key the sandbox holds, and the Agent's packaged model has none either, the
-thread is refused before its first model call. The Agent sends this one as its sentence too. An
-older Agent shows its general line for a model it could not choose.
+chosen model fits a key the sandbox holds, the thread runs on the Agent's packaged model. Studio
+refuses it only when that model certainly has no key. An installation can give its sandboxes a key
+of its own (the owner's `--model-provider`), which Studio does not know, so the Agent says in
+`packagedKeyMissing` whether it has none. A connection from Settings in the same place replaces
+that key, and then the connection decides. Without the field, from an older Agent, nothing is
+refused. The Agent sends this refusal as its sentence too.
 
 When a hosted call is still rate limited after the Agent's wait (`apps/agent/src/model_rate_limit.rs`:
 up to 120 seconds, following the provider's `Retry-After` or `X-RateLimit-Reset`, which the

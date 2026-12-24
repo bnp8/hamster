@@ -432,14 +432,19 @@ async fn holds(
         .bind(tenant()?).bind(name).bind(library).fetch_one(&mut *conn).await?)
 }
 
-/// Whether a delivery with no chosen model can run the model its agent was packaged with.
+/// Whether a delivery with no chosen model may run the model its agent was packaged with.
 /// With the hosted transport or an installation model, that model has its access. Without them
-/// the thread's sandbox must hold a key for the packaged provider, or the first call fails.
+/// the installation can give the sandbox a key of its own, which only the agent sees, so the
+/// agent says whether it has none (`packagedKeyMissing`). An older agent says nothing and is
+/// never refused.
 async fn packaged_serves(
     state: &AppState,
     context: &ExecutionContext,
-    packaged: &Value,
+    args: &Value,
 ) -> AppResult<bool> {
+    let Some(missing) = args["packagedKeyMissing"].as_bool() else {
+        return Ok(true);
+    };
     if hosted_transport()? || installation_default()?.is_some() {
         return Ok(true);
     }
@@ -449,15 +454,20 @@ async fn packaged_serves(
     }
     // The slot and the library of these connections have the same name. A packaged ChatGPT
     // model signs in with a file of the host, never with a sign-in the sandbox holds.
-    let library = match packaged["provider"].as_str() {
+    let library = match args["model"]["provider"].as_str() {
         Some(name @ ("openrouter" | "tuara" | "openai" | "anthropic" | "bedrock")) => name,
         Some("vertex") => "gcp",
-        _ => return Ok(false),
+        _ => return Ok(!missing),
     };
     let held =
         crate::providers::selected_on(&mut conn, context.organization_id, Some(context.actor_id))
             .await?;
-    holds(&mut conn, &held, library, library).await
+    // A connection in the slot takes the place of the installation's own key there
+    // (`installation_model_provider` of the sandbox owner), so it alone decides.
+    if held.contains_key(library) {
+        return holds(&mut conn, &held, library, library).await;
+    }
+    Ok(!missing)
 }
 
 /// The model a saved choice names, from its row joined with its connection.
@@ -626,10 +636,7 @@ pub(crate) async fn native(
     // An agent names its packaged model so the window (and reasoning when opt-in) follows
     // what that model advertises when no Settings choice applies.
     let packaged = &args["model"];
-    if selection.is_none()
-        && work == "delivery"
-        && !packaged_serves(state, context, packaged).await?
-    {
+    if selection.is_none() && work == "delivery" && !packaged_serves(state, context, args).await? {
         return Err(ModelRefusal::ThreadHasNoModel.into());
     }
     if selection.is_none()
