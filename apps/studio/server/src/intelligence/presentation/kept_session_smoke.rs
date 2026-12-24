@@ -3,8 +3,9 @@
 //! asked. Only a machine that says it does not have the session ends it. Real PostgreSQL and
 //! owning commands; the harness is a mock.
 use super::*;
-use crate::integrations::conversations::transcripts::{self, SANDBOX_REPLACED};
+use crate::integrations::conversations::transcripts::{self, Live, Read, SANDBOX_REPLACED};
 use axum::http::StatusCode;
+use tokio::time::Instant;
 
 /// Long enough for every step that waits for nothing.
 const AT_ONCE: Duration = Duration::from_secs(5);
@@ -85,6 +86,59 @@ impl Asked {
 
     fn reads(&self) -> usize {
         self.harness.bounded_reads.load(Ordering::SeqCst)
+    }
+
+    /// What the agent answers to every read of the session from now on.
+    fn reads_get(&self, status: Option<StatusCode>) {
+        *self.harness.stream_status.lock().unwrap() = status;
+    }
+
+    /// The agent has answered `read` with `status`, and its answer is on its way. The member who
+    /// asked writes meanwhile, and the machine confirms the session and takes the message.
+    async fn writes_during<T>(
+        &self,
+        status: StatusCode,
+        operation: &str,
+        read: impl Future<Output = T>,
+    ) -> anyhow::Result<T> {
+        self.reads_get(Some(status));
+        self.harness.hold_next_read.store(true, Ordering::SeqCst);
+        let message = async {
+            self.harness.read_held.notified().await;
+            self.reads_get(None);
+            let state = &self.fixture.state;
+            let sent = conversations::send(
+                state,
+                self.actor,
+                self.conversation,
+                operation,
+                "On Friday.",
+            )
+            .await;
+            self.harness.release_read.notify_one();
+            sent
+        };
+        let (read, sent) =
+            tokio::time::timeout(4 * AT_ONCE, async { tokio::join!(read, message) }).await?;
+        sent?;
+        Ok(read)
+    }
+
+    /// The session goes on under `binding`, and has taken `messages`.
+    async fn goes_on(&self, binding: Uuid, messages: usize) -> anyhow::Result<()> {
+        assert_eq!(self.session().await?, active(binding));
+        assert_eq!(self.sent().len(), messages);
+        assert_eq!(self.sessions(), 1, "no second session");
+        Ok(())
+    }
+
+    /// A live view of the conversation, as a page or a chat channel that follows it opens one.
+    async fn view(&self) -> anyhow::Result<Live> {
+        let (state, actor) = (&self.fixture.state, self.actor);
+        let conversation = conversations::load(state, actor, self.conversation, "read").await?;
+        let opening = Live::open(state, &conversation, actor);
+        let view = tokio::time::timeout(AT_ONCE, opening).await??;
+        Ok(view.expect("the conversation has a session"))
     }
 
     /// `member` answers "date" as a click in a chat channel does.
@@ -210,8 +264,14 @@ async fn postgres_a_machine_that_refuses_the_session_ends_it() -> anyhow::Result
     studio_db::test_util::isolated("kept_session_refused", |pool| async move {
         let _identity = crate::identity_fixture::Fixture::start().await?;
         let asked = Asked::in_workspace(pool).await?;
-        asked.wakes().await?;
+        let (state, id) = (&asked.fixture.state, asked.conversation);
+        let first = asked.session().await?;
+        let woken = asked.wakes().await?;
         *asked.harness.required_revision.lock().unwrap() = Some("another".into());
+        // An agent that still starts refuses everyone: it cannot read its key or its grant yet.
+        conversations::history_as(state, asked.actor, id).await?;
+        assert_eq!(asked.session().await?, first);
+        asked.serves_for_a_while(woken).await?;
         asked.copied().await?;
         let (state, reason, _) = asked.session().await?;
         assert_eq!(state, "ended");
@@ -270,28 +330,163 @@ async fn postgres_a_machine_that_cannot_say_ends_the_session_after_a_while() -> 
         let asked = Asked::in_workspace(pool).await?;
         let (state, actor, id) = (&asked.fixture.state, asked.actor, asked.conversation);
         let woken = asked.wakes().await?;
-        let answers = |status| *asked.harness.stream_status.lock().unwrap() = status;
+        // People read the stored conversation meanwhile, with the question open.
         for status in [
             StatusCode::INTERNAL_SERVER_ERROR,
             StatusCode::SERVICE_UNAVAILABLE,
         ] {
-            answers(Some(status));
-            let read = conversations::history_as(state, actor, id).await;
-            assert!(matches!(read, Err(AppError::Unavailable(_))), "{status}");
+            asked.reads_get(Some(status));
+            let read = conversations::history_as(state, actor, id).await?;
+            assert!(!read["events"].as_array().unwrap().is_empty(), "{status}");
+            assert_eq!(asked.open().await?, 1, "{status}");
             assert_eq!(asked.session().await?.0, "active", "{status}");
         }
         // No agent there yet: waiting costs the question nothing.
         asked.serves_for_a_while(woken).await?;
-        let read = conversations::history_as(state, actor, id).await;
-        assert!(matches!(read, Err(AppError::Unavailable(_))));
+        assert_eq!(asked.open().await?, 1);
         assert_eq!(asked.session().await?.0, "active");
         // An agent that is there and still cannot give the session.
-        answers(Some(StatusCode::INTERNAL_SERVER_ERROR));
+        asked.reads_get(Some(StatusCode::INTERNAL_SERVER_ERROR));
         conversations::history_as(state, actor, id).await?;
         assert_eq!(asked.session().await?.0, "ended");
-        answers(None);
+        asked.reads_get(None);
         conversations::send(state, actor, id, "on", "On Friday.").await?;
         assert_eq!(asked.sessions(), 2);
+        asked.server.abort();
+        Ok(())
+    })
+    .await
+}
+
+/// A reader takes no lock, so its answer can be older than a message that the session took.
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real owning commands/Pg, mocked harness; no model calls"]
+async fn postgres_a_late_answer_to_a_read_does_not_end_a_session_a_message_confirmed()
+-> anyhow::Result<()> {
+    studio_db::test_util::isolated("kept_session_race", |pool| async move {
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let asked = Asked::in_workspace(pool).await?;
+        let (state, actor, id) = (&asked.fixture.state, asked.actor, asked.conversation);
+
+        // The machine did not have the session yet, or could not give it.
+        let woken = asked.wakes().await?;
+        let read = conversations::history_as(state, actor, id);
+        let missing = StatusCode::NOT_FOUND;
+        asked.writes_during(missing, "first", read).await??;
+        asked.goes_on(woken, 1).await?;
+
+        let woken = asked.wakes().await?;
+        asked.serves_for_a_while(woken).await?;
+        let read = conversations::history_as(state, actor, id);
+        let broken = StatusCode::INTERNAL_SERVER_ERROR;
+        asked.writes_during(broken, "second", read).await??;
+        asked.goes_on(woken, 2).await?;
+
+        // A read from before the sleep, answered after it.
+        let before = conversations::load(state, actor, id, "read").await?;
+        let woken = asked.wakes().await?;
+        let read = transcripts::sync(state, &before, actor);
+        asked.writes_during(missing, "third", read).await??;
+        asked.goes_on(woken, 3).await?;
+
+        // A live view of the session: it ends, the session does not.
+        let woken = asked.wakes().await?;
+        let mut view = asked.view().await?;
+        let read = view.next(Instant::now() + 2 * AT_ONCE);
+        let read = asked.writes_during(missing, "fourth", read).await??;
+        assert!(matches!(read, Read::Lost), "{read:?}");
+        asked.goes_on(woken, 4).await?;
+        asked.server.abort();
+        Ok(())
+    })
+    .await
+}
+
+/// A page opens at once with what Studio stored, also when the agent does not answer at all.
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real owning commands/Pg, mocked harness; no model calls"]
+async fn postgres_a_machine_that_does_not_answer_holds_up_no_page() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("kept_session_silent", |pool| async move {
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let asked = Asked::in_workspace(pool).await?;
+        let before = asked.session().await?;
+        asked.wakes().await?;
+        asked.harness.hold_next_read.store(true, Ordering::SeqCst);
+        assert_eq!(tokio::time::timeout(AT_ONCE, asked.open()).await??, 1);
+        assert_eq!(asked.session().await?, before);
+        // An answer goes on while the machine cannot say yet whether it has the session.
+        asked.reads_get(Some(StatusCode::INTERNAL_SERVER_ERROR));
+        asked.answer(0, "date").await?;
+        asked.answered_once();
+        asked.server.abort();
+        Ok(())
+    })
+    .await
+}
+
+/// A page or a chat channel that follows the conversation during the wake opens at once, sees
+/// no error, and goes on when the agent answers.
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real owning commands/Pg, mocked harness; no model calls"]
+async fn postgres_a_live_view_during_the_wake_waits_without_an_error() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("kept_session_live", |pool| async move {
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let asked = Asked::in_workspace(pool).await?;
+        let before = asked.session().await?;
+        let soon = || Instant::now() + Duration::from_millis(300);
+        asked.wakes().await?;
+
+        // The agent takes the read and does not answer.
+        asked.harness.hold_next_read.store(true, Ordering::SeqCst);
+        let mut view = asked.view().await?;
+        assert!(
+            asked.harness.hold_next_read.load(Ordering::SeqCst),
+            "opening asks the agent nothing"
+        );
+        let read = tokio::time::timeout(AT_ONCE, view.next(soon())).await??;
+        assert!(matches!(read, Read::Quiet), "{read:?}");
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::FORBIDDEN,
+        ] {
+            asked.reads_get(Some(status));
+            let read = view.next(soon()).await?;
+            assert!(matches!(read, Read::Quiet), "{status}: {read:?}");
+            assert_eq!(asked.session().await?, before, "{status}");
+        }
+
+        // The workspace woke once more meanwhile: this view is over, the session is not.
+        let woken = asked.wakes().await?;
+        assert!(matches!(view.next(soon()).await?, Read::Quiet | Read::Lost));
+        assert!(matches!(view.next(soon()).await?, Read::Lost));
+        assert_eq!(asked.session().await?, before);
+
+        // The agent answers: the view shows what the session does next.
+        asked.reads_get(None);
+        let mut view = asked.view().await?;
+        let step = json!({"type":"step.started","meta":{"id":"after-the-wake"}});
+        asked.harness.emit("session-1", step);
+        let deadline = Instant::now() + AT_ONCE;
+        let events = loop {
+            match view.next(deadline).await? {
+                Read::Events(events) => break events,
+                Read::Quiet => anyhow::ensure!(Instant::now() < deadline, "nothing arrived"),
+                Read::Lost => anyhow::bail!("the session was reported lost"),
+            }
+        };
+        assert_eq!(events[0]["meta"]["id"], "after-the-wake");
+        assert_eq!(asked.session().await?, active(woken));
+
+        // A machine that has no such session ends it here too.
+        asked.wakes().await?;
+        let mut view = asked.view().await?;
+        asked.harness.replace_sandbox();
+        let read = view.next(Instant::now() + AT_ONCE).await?;
+        assert!(matches!(read, Read::Lost), "{read:?}");
+        let (state, reason, _) = asked.session().await?;
+        assert_eq!(state, "ended");
+        assert_eq!(reason.as_deref(), Some(SANDBOX_REPLACED));
         asked.server.abort();
         Ok(())
     })
@@ -400,6 +595,48 @@ async fn postgres_a_teammates_message_does_not_end_a_session_in_use_after_a_slee
         assert!(matches!(refused, Err(AppError::Forbidden)), "{refused:?}");
         assert_eq!(asked.session().await?, active(woken));
         asked.answered_once();
+        asked.server.abort();
+        Ok(())
+    })
+    .await
+}
+
+/// What counts is when a message was written, which does not change. A repair that settles an
+/// old one after the wake says nothing about the session.
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real owning commands/Pg, mocked harness; no model calls"]
+async fn postgres_only_a_message_from_after_the_sleep_puts_the_session_in_use() -> anyhow::Result<()>
+{
+    studio_db::test_util::isolated("kept_session_settled", |pool| async move {
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let asked = Asked::in_workspace(pool.clone()).await?;
+        let (state, id) = (&asked.fixture.state, asked.conversation);
+        let teammate = asked.fixture.members[1];
+
+        // The member who asked wrote while the workspace slept, and their message woke it.
+        let slept = asked.session().await?.2;
+        let woken = asked.wakes().await?;
+        conversations::send(state, asked.actor, id, "wake", "On Friday.").await?;
+        sqlx::query("UPDATE team_workspace_bindings SET revoked_at=now()-interval '2 minutes' WHERE id=$1")
+            .bind(slept)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE backend_operations SET created_at=(SELECT created_at-interval '1 minute' FROM team_workspace_bindings WHERE id=$1) WHERE operation_id='wake'")
+            .bind(woken)
+            .execute(&pool)
+            .await?;
+        let refused = conversations::send(state, teammate, id, "during", "And the text?").await;
+        assert!(matches!(refused, Err(AppError::Forbidden)), "{refused:?}");
+        asked.goes_on(woken, 1).await?;
+
+        // After the next sleep that message is an old one, also when it is settled only now.
+        asked.wakes().await?;
+        sqlx::query("UPDATE backend_operations SET updated_at=now() WHERE operation_id='wake'")
+            .execute(&pool)
+            .await?;
+        conversations::send(state, teammate, id, "after", "And the text?").await?;
+        assert_eq!(asked.sessions(), 2);
+        assert_eq!(asked.last_signed()["actor_id"], json!(teammate));
         asked.server.abort();
         Ok(())
     })
