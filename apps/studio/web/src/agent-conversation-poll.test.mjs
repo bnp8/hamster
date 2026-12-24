@@ -12,8 +12,11 @@ function createHarness({ hidden = false, conversationResponse = { events: [] } }
   const visibilityListeners = new Set();
   const requests = [];
   const streams = [];
-  let streamResolve = null;
-  let streamEventHandler = null;
+  // Every stream the page opened, as a server sees them: a stream ends when the server ends it or
+  // the page lets it go, and only an agent that runs sends the blank heartbeat of a quiet stream.
+  const opened = [];
+  let agentRuns = true;
+  let clock = 0;
   const published = [];
 
   const nextResponse = typeof conversationResponse === "function"
@@ -26,13 +29,21 @@ function createHarness({ hidden = false, conversationResponse = { events: [] } }
       requests.push(url);
       return nextResponse(requests.length);
     },
-    consumeNdjson: (url, onEvent) => {
+    consumeNdjson: (url, onEvent, signal, onContact) => {
       streams.push(url);
-      streamEventHandler = onEvent;
-      return new Promise((resolve) => {
-        streamResolve = resolve;
+      return new Promise((resolve, reject) => {
+        const stream = { open: true, onEvent, onContact };
+        const close = (settle, value) => {
+          stream.open = false;
+          settle(value);
+        };
+        stream.end = () => close(resolve);
+        signal.addEventListener("abort", () => close(reject, signal.reason));
+        opened.push(stream);
+        onContact?.();
       });
     },
+    now: () => clock,
     mergeAgentHistory,
     agentMessages,
     eventKey,
@@ -67,9 +78,15 @@ function createHarness({ hidden = false, conversationResponse = { events: [] } }
     published,
     flush,
     tick: () => intervalCallback?.(),
-    /** `seconds` of an open, visible page: the timer fires every 3 s. */
+    /** `seconds` of an open, visible page: the timer fires every 3 s, and a quiet stream of an
+     * agent that runs brings a heartbeat every 10 s. */
     wait: async (seconds) => {
       for (let passed = 3; passed <= seconds; passed += 3) {
+        const beat = Math.floor(clock / 10_000);
+        clock += 3_000;
+        if (agentRuns && Math.floor(clock / 10_000) > beat) {
+          for (const stream of opened) if (stream.open) stream.onContact?.();
+        }
         intervalCallback?.();
         await flush();
       }
@@ -80,12 +97,13 @@ function createHarness({ hidden = false, conversationResponse = { events: [] } }
       isHidden = next;
       for (const fn of visibilityListeners) fn();
     },
-    emitStreamEvent: (event) => streamEventHandler?.(event),
-    endStream: () => {
-      const resolve = streamResolve;
-      streamResolve = null;
-      resolve?.();
-    },
+    /** An event on the newest stream, or on the one opened as number `at`. */
+    emitStreamEvent: (event, at = opened.length - 1) => opened[at]?.onEvent(event),
+    endStream: (at = opened.length - 1) => opened[at]?.end(),
+    /** The workspace stops: its streams bring nothing more, and nothing ends them. */
+    stopAgent: () => { agentRuns = false; },
+    startAgent: () => { agentRuns = true; },
+    get openStreams() { return opened.filter((stream) => stream.open).length; },
     get intervalCleared() { return intervalCleared; },
     get visibilityListenerCount() { return visibilityListeners.size; },
   };
@@ -257,6 +275,106 @@ test("an open page reads once more when the workspace stored words before it sle
   await harness.flush();
   await harness.wait(30);
   assert.equal(harness.requests.length, 3, "words stored later are read once too");
+  harness.controller.stop();
+});
+
+test("a page opened while the workspace was awake shows the answer that comes after it slept and woke", async () => {
+  // Opened while awake: the page follows the agent.
+  let agent = awake;
+  const harness = createHarness({
+    conversationResponse: () => ({ agentSessionId: "sess-1", events: [answer], agent }),
+  });
+  await harness.flush();
+  harness.setAgent(agent);
+  await harness.wait(57);
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.streams.length, 1);
+
+  // It falls asleep. Nothing ends the stream; only the repeated read says so.
+  harness.stopAgent();
+  agent = asleep("1.0");
+  harness.setAgent(agent);
+  await harness.flush();
+  assert.equal(harness.openStreams, 0, "the page lets the silent stream go");
+  await harness.wait(120);
+  assert.equal(harness.requests.length, 2, "one read for the last words, then it rests");
+  assert.equal(harness.streams.length, 1, "no stream is tried while the workspace sleeps");
+
+  // Something from elsewhere wakes it.
+  harness.startAgent();
+  agent = awake;
+  harness.setAgent(agent);
+  await harness.flush();
+  assert.equal(harness.requests.length, 3, "it reads at once, without a reload");
+  assert.equal(harness.openStreams, 1, "and follows the agent again");
+
+  // Chief answers.
+  harness.emitStreamEvent(late);
+  assert.deepEqual(texts(harness), ["The old names stay.", "One more thing."]);
+  await harness.wait(30);
+  assert.equal(harness.requests.length, 3, "the new stream replaces the repeated read");
+  harness.controller.stop();
+  assert.equal(harness.openStreams, 0, "closing the page closes its stream");
+});
+
+test("a page that is told nothing lets a stream go that has been silent for longer than its heartbeat", async () => {
+  let events = [answer];
+  const harness = createHarness({ conversationResponse: () => ({ agentSessionId: "sess-1", events }) });
+  await harness.flush();
+  await harness.wait(120);
+  assert.equal(harness.requests.length, 1, "a quiet stream with its heartbeat is never repeated");
+  assert.equal(harness.streams.length, 1);
+
+  // Behind a proxy the workspace may stop, wake and answer without a word on the old stream.
+  harness.stopAgent();
+  await harness.wait(9);
+  assert.equal(harness.requests.length, 1, "one missed heartbeat may be only late");
+  events = [answer, late];
+  await harness.wait(21);
+  assert.equal(harness.requests.length, 2, "the page reads again");
+  assert.deepEqual(texts(harness), ["The old names stay.", "One more thing."]);
+  assert.equal(harness.streams.length, 2, "and opens a new stream");
+  assert.equal(harness.openStreams, 1, "in place of the silent one");
+  harness.controller.stop();
+});
+
+test("a page that was hidden does not wait for a stream that went silent meanwhile", async () => {
+  const harness = createHarness({ conversationResponse: { agentSessionId: "sess-1", events: [answer] } });
+  await harness.flush();
+  harness.setHidden(true);
+  harness.stopAgent();
+  await harness.wait(60);
+  assert.equal(harness.requests.length, 1, "a hidden page asks nothing");
+  harness.setHidden(false);
+  await harness.flush();
+  assert.equal(harness.requests.length, 2, "coming back reads at once");
+  assert.equal(harness.streams.length, 2);
+  harness.controller.stop();
+});
+
+test("a stream the page let go changes nothing on the one that replaced it", async () => {
+  let agent = awake;
+  const harness = createHarness({
+    conversationResponse: () => ({ agentSessionId: "sess-1", events: [answer], agent }),
+  });
+  await harness.flush();
+  harness.setAgent(agent);
+  agent = asleep("1.0");
+  harness.setAgent(agent);
+  agent = awake;
+  harness.setAgent(agent);
+  await harness.flush();
+  await harness.wait(3);
+  assert.equal(harness.openStreams, 1);
+
+  const asked = harness.requests.length;
+  harness.emitStreamEvent(late, 0);
+  harness.endStream(0);
+  await harness.flush();
+  assert.deepEqual(texts(harness), ["The old names stay."], "its late words are not taken");
+  await harness.wait(30);
+  assert.equal(harness.requests.length, asked, "its end does not end the new one");
+  assert.equal(harness.openStreams, 1);
   harness.controller.stop();
 });
 

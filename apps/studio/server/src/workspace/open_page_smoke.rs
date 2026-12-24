@@ -7,8 +7,10 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
+use futures::StreamExt;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -25,7 +27,8 @@ const NOT_SERVING: [(&str, Option<&str>); 8] = [
 ];
 
 impl Asked {
-    async fn get(&self, path: &str, cookie: &str) -> anyhow::Result<(StatusCode, String)> {
+    /// An answer whose body may still be arriving, as an open stream's is.
+    async fn open(&self, path: &str, cookie: &str) -> anyhow::Result<(StatusCode, Body)> {
         let response = crate::intelligence::router()
             .merge(conversations::router())
             .with_state(self.state.clone())
@@ -35,9 +38,48 @@ impl Asked {
                     .body(Body::empty())?,
             )
             .await?;
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+        Ok((response.status(), response.into_body()))
+    }
+
+    async fn get(&self, path: &str, cookie: &str) -> anyhow::Result<(StatusCode, String)> {
+        let (status, body) = self.open(path, cookie).await?;
+        let body = axum::body::to_bytes(body, 1 << 20).await?;
         Ok((status, String::from_utf8(body.to_vec())?))
+    }
+
+    /// Where an open page follows Chief, after the one stored event.
+    fn stream_path(&self) -> String {
+        format!(
+            "/api/v1/conversations/{}/stream?startIndex=1&sessionId=chief-session",
+            self.conversation
+        )
+    }
+
+    /// A stand-in agent in the project's workspace, which holds the session Studio stored.
+    async fn serve_agent(&self) -> anyhow::Result<(Harness, tokio::task::JoinHandle<()>)> {
+        let agent = Harness::default();
+        let stored: Value =
+            sqlx::query_scalar("SELECT event FROM conversation_events WHERE conversation_id=$1")
+                .bind(self.conversation)
+                .fetch_one(&self.state.pool)
+                .await?;
+        agent
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("chief-session".into(), vec![stored]);
+        let (url, server) = agent.serve().await?;
+        sqlx::query("UPDATE team_workspaces SET generation=1 WHERE project_id=$1")
+            .bind(self.project)
+            .execute(&self.state.pool)
+            .await?;
+        sqlx::query("INSERT INTO team_workspace_bindings(id,project_id,generation,sandbox_id,sandbox_name,route_url) VALUES($1,$2,1,'sandbox','sandbox',$3)")
+            .bind(Uuid::new_v4())
+            .bind(self.project)
+            .bind(format!("{url}/sandboxes/test/"))
+            .execute(&self.state.pool)
+            .await?;
+        Ok((agent, server))
     }
 
     /// The read an open thread page repeats, with the conversation the thread names.
@@ -134,27 +176,7 @@ async fn postgres_an_open_page_lets_the_workspace_sleep_and_follows_it_again() -
         // Reading from an agent that runs is signed as Studio's own service.
         let _identity = crate::identity_fixture::Fixture::start().await?;
         let asked = asked(pool.clone()).await?;
-        let agent = Harness::default();
-        let stored: Value = sqlx::query_scalar("SELECT event FROM conversation_events WHERE conversation_id=$1")
-            .bind(asked.conversation)
-            .fetch_one(&pool)
-            .await?;
-        agent
-            .sessions
-            .lock()
-            .unwrap()
-            .insert("chief-session".into(), vec![stored]);
-        let (url, server) = agent.serve().await?;
-        sqlx::query("UPDATE team_workspaces SET generation=1 WHERE project_id=$1")
-            .bind(asked.project)
-            .execute(&pool)
-            .await?;
-        sqlx::query("INSERT INTO team_workspace_bindings(id,project_id,generation,sandbox_id,sandbox_name,route_url) VALUES($1,$2,1,'sandbox','sandbox',$3)")
-            .bind(Uuid::new_v4())
-            .bind(asked.project)
-            .bind(format!("{url}/sandboxes/test/"))
-            .execute(&pool)
-            .await?;
+        let (agent, server) = asked.serve_agent().await?;
 
         asked.workspace("active", None).await?;
         let (status, view) = asked.present(&asked.owner_cookie).await?;
@@ -200,6 +222,66 @@ async fn postgres_an_open_page_lets_the_workspace_sleep_and_follows_it_again() -
         asked.workspace("active", None).await?;
         let (_, view) = asked.present(&asked.owner_cookie).await?;
         assert_eq!(view["agent"], asked.awake(), "it woke");
+        server.abort();
+        Ok(())
+    })
+    .await
+}
+
+/// The page was opened while the workspace was awake, so it holds a stream. A workspace that
+/// stops ends no stream: Studio does, without waking it, and the page finds the next answer.
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real Pg and a local stand-in agent; no model calls"]
+async fn postgres_a_stream_opened_while_awake_ends_when_the_workspace_sleeps() -> anyhow::Result<()>
+{
+    studio_db::test_util::isolated("open_page_stream", |pool| async move {
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let asked = asked(pool).await?;
+        let (agent, server) = asked.serve_agent().await?;
+
+        // Opened while awake. A quiet stream stays open for as long as the workspace is up.
+        asked.workspace("active", None).await?;
+        agent.silent.store(true, Ordering::SeqCst);
+        let (status, body) = asked
+            .open(&asked.stream_path(), &asked.owner_cookie)
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let mut stream = body.into_data_stream();
+        let first = stream.next().await.expect("the stream opens")?;
+        assert_eq!(first, "\n");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(7), stream.next())
+                .await
+                .is_err(),
+            "a quiet stream of a workspace that is up stays open"
+        );
+
+        // It falls asleep.
+        let slept = asked.workspace("suspended", None).await?;
+        let last = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the stream ends when the workspace sleeps");
+        assert!(last.is_none(), "it ends plainly: {last:?}");
+        let (status, body) = asked.get(&asked.stream_path(), &asked.owner_cookie).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(
+            asked.workspace_row().await?,
+            slept,
+            "neither the open stream nor a new try wakes the workspace"
+        );
+
+        // Something from elsewhere wakes it, and Chief answers.
+        agent.silent.store(false, Ordering::SeqCst);
+        asked.workspace("active", None).await?;
+        agent.emit(
+            "chief-session",
+            json!({"type":"message.completed","meta":{"id":"late"},"data":{"turnId":"turn-2","stepIndex":0,"message":"One more thing."}}),
+        );
+        let (_, view) = asked.present(&asked.owner_cookie).await?;
+        assert_eq!(view["agent"], asked.awake(), "the page learns that it woke");
+        let (status, body) = asked.get(&asked.stream_path(), &asked.owner_cookie).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("One more thing."), "{body}");
         server.abort();
         Ok(())
     })

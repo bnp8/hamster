@@ -64,6 +64,9 @@ pub(crate) struct Harness {
     pub stream_status: Arc<Mutex<Option<StatusCode>>>,
     /// Live (unbounded) reads opened, to observe reconnects across lease ends.
     pub live_reads: Arc<AtomicUsize>,
+    /// Live reads bring nothing more after their first line, not even a heartbeat or an end, as
+    /// those of a workspace that stopped.
+    pub silent: Arc<AtomicBool>,
     /// Bounded (catch-up) reads served.
     pub bounded_reads: Arc<AtomicUsize>,
     /// Hold the next message request open, like an agent still starting, until `release`.
@@ -390,6 +393,10 @@ fn live_body(harness: Harness, session: String, start: usize) -> Body {
                     return None;
                 }
                 loop {
+                    if harness.silent.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
                     let next = harness
                         .sessions
                         .lock()

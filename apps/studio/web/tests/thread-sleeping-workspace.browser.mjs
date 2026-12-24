@@ -5,8 +5,9 @@ import { createActivityFixture, elapse, evidence, threadId, threadSnapshot, unti
 /**
  * A thread that Chief answered, open and visible while Chief's workspace sleeps: the stored
  * answer stays, the page asks no more often than for a thread without an answer (plus the one
- * read of the answer), and it follows the workspace again when that wakes. It counts on the built
- * page (`npm run build` first): the development one starts every effect twice.
+ * read of the answer), and it follows the workspace again when that wakes. The same holds for a
+ * page opened while the workspace was awake, whose stream goes silent when it stops. It counts on
+ * the built page (`npm run build` first): the development one starts every effect twice.
  */
 const conversation = 'stored-conversation';
 const answered = 'The export keeps the old file names.';
@@ -17,7 +18,10 @@ const conversationPath = `/api/v1/conversations/${conversation}`;
 
 const fixture = await createActivityFixture({ built: true });
 let browser;
-let agent = { id: conversation, live: false, storedThrough: '1.0' };
+const asleep = { id: conversation, live: false, storedThrough: '1.0' };
+const awake = { id: conversation, live: true, storedThrough: null };
+let agent = asleep;
+let silent = false;
 const asked = [];
 const count = path => asked.filter(item => item === path).length;
 /** How often each path was asked for in the two minutes. */
@@ -46,9 +50,12 @@ try {
   await page.route(`**${conversationPath}`, route => route.fulfill({
     json: { id: conversation, agentSessionId: 'session', events: [event('first', answered)], agent },
   }));
-  await page.route(`**${conversationPath}/stream?**`, route => agent.live
-    ? route.fulfill({ contentType: 'application/x-ndjson', body: `${JSON.stringify(event('second', later))}\n` })
-    : route.fulfill({ status: 503, json: { error: 'Chief’s workspace is asleep.' } }));
+  await page.route(`**${conversationPath}/stream?**`, route => {
+    if (!agent.live) return route.fulfill({ status: 503, json: { error: 'Chief’s workspace is asleep.' } });
+    // A stream that brings nothing and never ends.
+    if (silent) return;
+    return route.fulfill({ contentType: 'application/x-ndjson', body: `${JSON.stringify(event('second', later))}\n` });
+  });
   await page.clock.install();
   const open = async conversationId => {
     fixture.set({ ...threadSnapshot({ delegated: false }), conversationId });
@@ -79,13 +86,42 @@ try {
   await evidence(page, 'thread-sleeping-workspace.png', { fullPage: false });
 
   await page.evaluate(() => { window.__sameVisit = true; });
-  agent = { id: conversation, live: true, storedThrough: null };
+  agent = awake;
   await elapse(page, 3_000, threadPath);
   await page.getByText(later, { exact: true }).waitFor();
   await until(() => count(`${conversationPath}/stream`) >= 1, 'the page follows the workspace again');
   assert.equal(await page.evaluate(() => window.__sameVisit), true, 'without a reload');
+
+  // The page is open while the workspace is awake, and follows it.
+  silent = true;
+  await open(conversation);
+  await page.getByText(answered, { exact: true }).waitFor();
+  await page.evaluate(() => { window.__sameVisit = true; });
+  await until(() => count(`${conversationPath}/stream`) === 1, 'the page follows the workspace that is awake');
+  await elapse(page, 18_000, threadPath);
+  assert.equal(count(`${conversationPath}/stream`), 1, 'a quiet stream is not opened twice');
+  // The workspace falls asleep, and nothing ends the stream.
+  agent = asleep;
+  await elapse(page, 6_000, threadPath);
+  asked.length = 0;
+  await elapse(page, 120_000, threadPath);
+  await page.getByText(answered, { exact: true }).waitFor();
+  assert.equal(await page.getByText(later, { exact: true }).count(), 0);
+  assert.equal(count(`${conversationPath}/stream`), 0, 'the stream is not tried while the workspace sleeps');
+  assert.equal(count(conversationPath), 0, 'the last words are read already');
+  const slept = asked.length;
+  assert.ok(slept <= without + 3, `${slept} requests in two minutes, ${without} for a thread without an answer`);
+  // Something from elsewhere wakes it, and Chief answers.
+  silent = false;
+  agent = awake;
+  await elapse(page, 3_000, threadPath);
+  await page.getByText(later, { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__sameVisit), true, 'without a reload');
+  await evidence(page, 'thread-woken-workspace.png', { fullPage: false });
+
   assert.deepEqual(errors, []);
   console.log(`Sleeping workspace: ${during} requests in two minutes, ${without} without an answer, the answer read once, followed again after the wake.`);
+  console.log(`Opened while awake: ${slept} requests in two minutes asleep, and the next answer shown within 3 seconds of the wake, without a reload.`);
 } finally {
   await browser?.close();
   await fixture.close();
