@@ -11,9 +11,9 @@ source = "extension"
 dist = "extension"
 
 [dependencies]
-adam = { git = "https://github.com/gethamster/adam.git", rev = "6b59ebc8f44239609f71b79da0010eac5329645e", default-features = false }
+adam = { git = "https://github.com/gethamster/adam.git", rev = "f1f99385cfc9c2a6c553922466e24c4afc07171f", default-features = false }
 regex = "1"
 
 [build-dependencies]
-adam-build = { git = "https://github.com/gethamster/adam.git", rev = "6b59ebc8f44239609f71b79da0010eac5329645e" }
-adam-extension = { git = "https://github.com/gethamster/adam.git", rev = "6b59ebc8f44239609f71b79da0010eac5329645e" }
+adam-build = { git = "https://github.com/gethamster/adam.git", rev = "f1f99385cfc9c2a6c553922466e24c4afc07171f" }
+adam-extension = { git = "https://github.com/gethamster/adam.git", rev = "f1f99385cfc9c2a6c553922466e24c4afc07171f" }
