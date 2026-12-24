@@ -1316,13 +1316,9 @@ async fn end_refused_session(
     };
     let destination = resolve_destination(state, conversation).await?;
     transcripts::sync(state, &destination, conversation.session_actor(actor)).await?;
-    transcripts::end(
-        &state.pool,
-        conversation.id,
-        session,
-        transcripts::SESSION_ENDED,
-    )
-    .await
+    let ended = transcripts::SESSION_ENDED;
+    transcripts::end_refused(&state.pool, &destination, session, ended).await?;
+    Ok(())
 }
 
 /// The first try of an answer that goes at once: it is recorded only when its checks pass.
