@@ -29,6 +29,8 @@ mod projection;
 #[cfg(test)]
 mod projection_perf_smoke;
 mod reviews;
+#[cfg(test)]
+mod stored_reply_smoke;
 pub use titles::end_cut_titles_at_a_word;
 mod titles;
 #[cfg(test)]
