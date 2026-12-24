@@ -84,7 +84,7 @@ try {
     fixture.set(next);
     fixture.setList([next]);
     await page.goto('about:blank');
-    await page.goto(fixture.base);
+    await page.goto(`${fixture.base}#threads`);
     await consumed(next);
     await expectActivity(options.kind ? false : true, options.label ?? activeLabel);
     return next;
@@ -128,7 +128,7 @@ try {
     await page.getByRole('button', { name: 'Post comment' }).click();
     await until(() => fixture.commands.length > beforeCommand, 'The real App command records a terminal execution');
     await page.locator('.detail-pane').getByText(ended.messages.at(-1).text, { exact: true }).waitFor();
-    await page.evaluate(() => { window.location.hash = ''; });
+    await page.evaluate(() => { window.location.hash = '#threads'; });
     await expectActivity(false, terminal.stage, ended.title);
     const released = { ...oldList, version: ++version, brief: `Released old list response ${version}` };
     fixture.setList([released]);
@@ -153,7 +153,7 @@ try {
   await until(() => fixture.commands.length > beforeRetry, 'A comment uses the actual command path');
   assert.equal(fixture.commands.at(-1).action, 'comment');
   await page.locator('.detail-pane').getByText(retry.messages.at(-1).text, { exact: true }).waitFor();
-  await page.evaluate(() => { window.location.hash = ''; });
+  await page.evaluate(() => { window.location.hash = '#threads'; });
   await expectActivity(false, 'Execution failed', retry.title);
   const oldFailed = { ...failed, version: ++version, brief: `Released failed list response ${version}` };
   fixture.setList([oldFailed]);
@@ -344,7 +344,7 @@ try {
       fixture.setList([unknown]);
       await cached(unknown);
       await detailActivity('Detail execution · Detail-only headline');
-      await page.evaluate(() => { window.location.hash = ''; });
+      await page.evaluate(() => { window.location.hash = '#threads'; });
       await consumed(unknown);
     } else {
       await row().click();
@@ -355,7 +355,7 @@ try {
       await until(() => fixture.reads.list > beforeFailure, 'The offscreen list issues the failing refresh');
       await (await response).finished();
       await detailActivity('Detail execution · Detail-only headline');
-      await page.evaluate(() => { window.location.hash = ''; });
+      await page.evaluate(() => { window.location.hash = '#threads'; });
     }
     // A fresh read that cannot confirm the execution says what it read (the row's own status),
     // never that it is out of date; only the failed refresh is, keeping the last confirmed label.
@@ -374,7 +374,8 @@ try {
     ...snapshot(), id: `wake-paged-${index}`, title: `Wake paged thread ${index}`,
   }));
   fixture.setList(wakeRows, { paginate: true });
-  await page.goto(fixture.base);
+  await page.goto('about:blank');
+  await page.goto(`${fixture.base}#threads`);
   await expectActivity(true, activeLabel, 'Wake paged thread 0');
   fixture.holdList();
   await page.getByRole('button', { name: 'Load more threads', exact: true }).evaluate(button => button.click());
@@ -407,7 +408,8 @@ try {
     ...snapshot(), id: `paged-${index}`, title: index === 500 ? tailTitle : `Paged thread ${index}`,
   }));
   fixture.setList(rows, { paginate: true });
-  await page.goto(fixture.base);
+  await page.goto('about:blank');
+  await page.goto(`${fixture.base}#threads`);
   while (!(await row(tailTitle).count())) {
     const loadMore = page.getByRole('button', { name: 'Load more threads', exact: true });
     await loadMore.waitFor();

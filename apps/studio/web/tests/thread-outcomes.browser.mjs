@@ -34,7 +34,7 @@ try {
     fixture.setList(null);
     fixture.failList(500);
     const before = fixture.reads.list;
-    await page.goto(fixture.base);
+    await page.goto(`${fixture.base}#threads`);
     await until(() => fixture.reads.list > before, 'The real App issues its first list read');
     const reason = page.locator('.thread-list').getByRole('alert').filter({ hasText: 'List refresh failed (500)' });
     await reason.waitFor();
@@ -145,7 +145,7 @@ try {
     await detailPane(page).getByRole('button', { name: 'Release', exact: true }).click();
     await liveToastWith(page, 'This object is not available.');
     const shownAt = Date.now();
-    await page.evaluate(() => { window.location.hash = ''; });
+    await page.evaluate(() => { window.location.hash = '#threads'; });
     await page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) }).click();
     await dismissedByAction(page, 'This object is not available.', { since: shownAt, message: 'Missing record' });
     console.log('PASS A1c: a missing record toasts threads:open; the next open dismisses it.');
@@ -158,7 +158,7 @@ try {
     fixture.setList(null);
     await page.route(url => url.pathname === '/api/v1/intelligence/presentation', route =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ inputs: [], records: [{ id: 'goal-kept', kind: 'goal', title: 'Kept goal', version: 1, data: { state: 'active' } }] }) }));
-    await page.goto(fixture.base);
+    await page.goto(`${fixture.base}#threads`);
     await page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) }).waitFor();
     await settle(page);
     assert.equal(await page.getByText('Kept goal').count(), 0, 'A goal record is not a thread row');
@@ -170,7 +170,7 @@ try {
   {
     const page = await newPage();
     fixture.setList(null);
-    await page.goto(fixture.base);
+    await page.goto(`${fixture.base}#threads`);
     const row = page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) });
     await row.waitFor();
     fixture.failList(403);
@@ -195,7 +195,7 @@ try {
     fixture.set(snapshot());
     await page.goto(`${fixture.base}#thread=${threadId}`);
     await loaded(page).waitFor();
-    await page.evaluate(() => { window.location.hash = ''; });
+    await page.evaluate(() => { window.location.hash = '#threads'; });
     const row = page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) });
     await row.waitFor();
     fixture.fail(500);
@@ -303,7 +303,7 @@ try {
     fixture.command(snapshot({ pinned: true }), { status: 504, error: { error: late } });
     await pinButton.click();
     await line.waitFor();
-    await page.evaluate(() => { window.location.hash = ''; });
+    await page.evaluate(() => { window.location.hash = '#threads'; });
     await page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) }).click();
     await loaded(page).waitFor();
     assert.equal(await line.count(), 0, 'Leaving the thread drops its line');
