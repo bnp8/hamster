@@ -83,7 +83,28 @@ async fn postgres_a_person_who_may_not_write_to_chief_cannot_wake_the_workspace(
         let [in_thread, to_chief] = asked.fields();
         let before = asked.workspace("suspended", None).await?;
 
-        // The teammate reads the thread and may not write in it.
+        // The teammate's role now has only "read": the thread is open to them, and they may not
+        // write in it. ("Read only" may comment, and so may write to Chief.)
+        let role = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO authz_roles(id,org_id,name,actions) VALUES($1,$2,'Reads',ARRAY['read'])",
+        )
+        .bind(role)
+        .bind(asked.org)
+        .execute(&asked.state.pool)
+        .await?;
+        let changed =
+            sqlx::query("UPDATE authz_grants SET role_id=$3 WHERE org_id=$1 AND subject_id=$2")
+                .bind(asked.org)
+                .bind(teammate)
+                .bind(role)
+                .execute(&asked.state.pool)
+                .await?;
+        assert_eq!(changed.rows_affected(), 1);
+        let authz = &asked.state.authz;
+        authz
+            .check(teammate, asked.org, asked.thread, "read")
+            .await?;
         let answer = asked.begins_to_write(teammate, cookie, &in_thread).await?;
         assert_eq!(answer, StatusCode::FORBIDDEN);
         assert_eq!(asked.workspace_row().await?, before);

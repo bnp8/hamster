@@ -16,7 +16,7 @@ pub(super) struct Asked {
     pub(super) app: axum::Router,
     pub(super) owner: Uuid,
     pub(super) owner_cookie: String,
-    /// Another member, who may read everything in the organization and change nothing.
+    /// Another member, "Read only": they may read everything in the organization and comment.
     pub(super) teammate: Uuid,
     pub(super) teammate_cookie: String,
     pub(super) org: Uuid,
