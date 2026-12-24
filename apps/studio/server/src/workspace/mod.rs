@@ -38,6 +38,7 @@ mod titles;
 #[cfg(test)]
 mod undelivered_message_smoke;
 mod visibility;
+mod wake;
 #[cfg(test)]
 mod wake_smoke;
 
@@ -76,6 +77,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/threads/{id}/events", get(events))
         .route("/api/v1/artifacts/{id}", get(artifact))
         .merge(attachments::routes())
+        .merge(wake::routes())
 }
 
 /// Read-only view of a linked OKF artifact at its bound exact revision.

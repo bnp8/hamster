@@ -28,9 +28,10 @@ import { MediaCard } from "./MediaCard";
 import { mediaCards, messageMediaCard, referencedMedia, screenshotsOutsideMedia, walkthroughCard } from "./media-card.mjs";
 import { useAgentConversation } from "./useAgentConversation";
 import type { PageAgent } from "./agent-intelligence";
-import { apiSession, type ThreadCommand, type Session } from "./api";
+import { ApiError, apiSession, type ThreadCommand, type Session } from "./api";
 import { pendingBubbles, reservationName } from "./message-outbox.mjs";
 import { threadMessages } from "./thread-message-send";
+import { wakeForThread } from "./chief-wake";
 import { runAction } from "./run-action";
 import { useMountEffect } from "./hooks/useMountEffect";
 import { UncertainLines, useThreadAction } from "./thread-action";
@@ -679,11 +680,13 @@ export function Detail({
       setComposerError(null);
     });
     follow.jumpToLatest("instant");
-    sent.catch(error => failed(error, text.trim()));
+    sent.catch(error => failed(error, unsent(error, text.trim())));
   }
+  /** What goes back to the field for after sign-in: nothing once the message is in the thread. */
+  const unsent = (error: unknown, text: string) => error instanceof ApiError && error.stored ? "" : text;
   function resend() {
     const sentText = outbox.reserved?.value.payload.text ?? "";
-    onResend()?.catch(error => failed(error, sentText));
+    onResend()?.catch(error => failed(error, unsent(error, sentText)));
   }
   // A pending message reads as its stored copy will: "You", mentions marked. `ownName` groups it with stored messages.
   const ownName = thread.members.find(member => member.id === currentUserId)?.name ?? apiSession()?.user.name ?? "You";
@@ -1208,8 +1211,9 @@ export function Detail({
                     />
                     </> : undefined}
                   </MessageBubble>
-                  {m.undelivered && (
-                    <RetryRow sentence="Chief has not received this message." uncertain={retryUncertain?.operationId === m.undelivered.operationId ? retryUncertain.message : undefined} disabled={pending} onRetry={() => void retry(m.undelivered!)} />
+                  {m.undelivered && (outbox.sending && outbox.reserved?.operationId === m.undelivered.operationId
+                    ? <p className={WAITING_FOR_CHIEF} role="status">Chief’s workspace is starting. Your message goes out by itself.</p>
+                    : <RetryRow sentence="Chief has not received this message." uncertain={retryUncertain?.operationId === m.undelivered.operationId ? retryUncertain.message : undefined} disabled={pending} onRetry={() => void retry(m.undelivered!)} />
                   )}
                   </>
                   );
@@ -1349,6 +1353,7 @@ export function Detail({
               hint={steering ? "Comments guide the running build. Mention a teammate to speak to them only." : !commenting && toChief ? (hasQuestionForViewer ? "Chief cannot answer the open question. Use its Answer box." : THREAD_WORDS.askHelp) : undefined}
               textareaRef={composer}
               onSubmit={send}
+              onWriting={commenting || agentTakes ? undefined : () => wakeForThread(thread.id)}
               disabled={pending}
               textareaProps={{
                 role: "combobox",
@@ -1482,6 +1487,9 @@ function signalsOpeningSummary({ operationId, text }: { operationId?: string; te
 
 /** A message's delivery notice, under its bubble at the bubble's side. */
 const UNDELIVERED = "message-undelivered mb-3 flex flex-wrap items-center justify-end gap-2 text-xs text-destructive";
+
+/** Under a message that the page sends again by itself while Chief's workspace starts. */
+const WAITING_FOR_CHIEF = "mb-3 text-right text-xs text-muted-foreground";
 
 /** Under a message whose delivery is not settled: why, what the last Retry may have done, and Retry. */
 function RetryRow({ sentence, uncertain, disabled, onRetry }: { sentence: string; uncertain?: string; disabled: boolean; onRetry: () => void }) {
