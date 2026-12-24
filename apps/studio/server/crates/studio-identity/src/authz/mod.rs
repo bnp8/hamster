@@ -801,14 +801,27 @@ impl Authorization {
         source: Uuid,
         destination: Uuid,
     ) -> AppResult<()> {
-        let unsafe_audience:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memberships m WHERE m.org_id=$1 AND m.active AND authz_permission_valid($1,m.user_id,$3,'read',false,ARRAY[]::uuid[]) AND NOT authz_permission_valid($1,m.user_id,$2,'read',false,ARRAY[]::uuid[]))").bind(org).bind(source).bind(destination).fetch_one(&mut *conn).await?;
-        if unsafe_audience {
+        if self
+            .audience_is_subset_in_tx(conn, org, source, destination)
+            .await?
+        {
+            Ok(())
+        } else {
             Err(AppError::Conflict(
                 "The destination includes people without access to this source.".into(),
             ))
-        } else {
-            Ok(())
         }
+    }
+    /// Whether every member who may read `destination` may also read `source`.
+    pub async fn audience_is_subset_in_tx(
+        &self,
+        conn: &mut PgConnection,
+        org: Uuid,
+        source: Uuid,
+        destination: Uuid,
+    ) -> AppResult<bool> {
+        let unsafe_audience:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memberships m WHERE m.org_id=$1 AND m.active AND authz_permission_valid($1,m.user_id,$3,'read',false,ARRAY[]::uuid[]) AND NOT authz_permission_valid($1,m.user_id,$2,'read',false,ARRAY[]::uuid[]))").bind(org).bind(source).bind(destination).fetch_one(&mut *conn).await?;
+        Ok(!unsafe_audience)
     }
     pub async fn accessible_resource_ids(
         &self,
