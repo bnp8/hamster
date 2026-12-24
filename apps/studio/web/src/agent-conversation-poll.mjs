@@ -1,13 +1,21 @@
 import { singleFlight } from "./single-flight.mjs";
 
+/** How long an open stream may bring nothing, not even the blank line the agent sends every 10 s
+ * while it is quiet, before the page lets it go. Two of those lines may be missing. */
+const SILENT_STREAM_MS = 25_000;
+
 /**
  * Coordinates snapshot reads, NDJSON streaming, incremental event append, and
  * visibility/streaming-aware 3 s fallback polling for an agent conversation.
  *
- * The 3 s interval pauses while an NDJSON stream is active (`streaming`) or the
+ * The 3 s interval pauses while an NDJSON stream is active (`stream`) or the
  * tab is hidden (`isHidden()`). Returning to a visible tab immediately polls
- * when not streaming, and a stream disconnect clears `streaming` so polling
- * resumes as fallback.
+ * when not streaming, and a stream disconnect clears `stream` so polling
+ * resumes as fallback. A stream can also stay open and bring nothing more: a
+ * workspace that stopped does not end it, and a proxy may hide that it ended.
+ * The page lets it go when Studio says that no agent can be followed, or when
+ * it was silent for longer than `SILENT_STREAM_MS`, and then reads as after a
+ * disconnect.
  *
  * On a thread, Studio says whether an agent can be followed now (`agent`): the first read
  * carries it, and `setAgent` passes on what the page's own repeated read says. While none can
@@ -46,9 +54,11 @@ export function startAgentConversation({
   },
   setIntervalFn = (fn, ms) => window.setInterval(fn, ms),
   clearIntervalFn = (handle) => window.clearInterval(handle),
+  now = () => Date.now(),
 }) {
   let disposed = false;
-  let streaming = false;
+  /** The stream the page follows: how to close it, and when it last brought anything. */
+  let stream = null;
   let events = [];
   let eventKeys = new Set();
   let older = [];
@@ -66,16 +76,29 @@ export function startAgentConversation({
   /** Nothing can answer a read with something new. */
   const settled = () => read && resting() && !storedAfter(agent.storedThrough, readThrough);
 
+  const dropStream = () => {
+    const dropped = stream;
+    stream = null;
+    dropped?.controller.abort();
+  };
+
+  /** Whether the page still hears from its stream. One that went silent is let go. */
+  const following = () => {
+    if (stream && now() - stream.heardAt > SILENT_STREAM_MS) dropStream();
+    return stream !== null;
+  };
+
   const setAgent = (next) => {
     if (disposed) return;
     const slept = resting();
     agent = next;
-    if (streaming || !read || settled()) return;
+    if (resting()) dropStream();
+    if (stream || !read || settled()) return;
     if (slept ? next : resting()) void load();
   };
 
   const onVisibilityChange = () => {
-    if (disposed || isHidden() || streaming || settled()) return;
+    if (disposed || isHidden() || following() || settled()) return;
     void load();
   };
 
@@ -83,6 +106,7 @@ export function startAgentConversation({
     if (disposed) return;
     disposed = true;
     controller.abort();
+    dropStream();
     clearIntervalFn(timer);
     removeVisibilityListener(onVisibilityChange);
   };
@@ -147,6 +171,34 @@ export function startAgentConversation({
     publish(false);
   };
 
+  const follow = (sessionId) => {
+    const opened = { controller: new AbortController(), heardAt: now() };
+    stream = opened;
+    let nextIndex = agentStreamStart(streamCursor, sessionId);
+    const query = new URLSearchParams({ startIndex: String(nextIndex), sessionId });
+    void consumeNdjson(`/api/v1/conversations/${id}/stream?${query}`, (event) => {
+      // Words of a stream that was let go come again on the one that replaced it.
+      if (stream !== opened || event.$eve) return;
+      nextIndex++;
+      if (!streamCursor || streamCursor.sessionId !== sessionId || nextIndex > streamCursor.nextIndex) {
+        streamCursor = { sessionId, nextIndex };
+      }
+      const key = eventKey(event);
+      if (!eventKeys.has(key)) {
+        eventKeys.add(key);
+        events.push(event);
+        publishStreamEvent(event);
+      }
+      if (["turn.failed", "session.failed"].includes(event.type) && typeof latestTurnFailure !== "function") {
+        onFailedTurn(agentFailureReason(event) ?? stoppedTurn, "");
+      } else if (event.type === "turn.started" && typeof latestTurnFailure !== "function") {
+        onFailedTurn("", "");
+      }
+    }, opened.controller.signal, () => { opened.heardAt = now(); })
+      .catch((cause) => { if (stream === opened) failed(cause); })
+      .finally(() => { if (stream === opened) stream = null; });
+  };
+
   const load = singleFlight(async () => {
     if (disposed) return;
     try {
@@ -170,30 +222,7 @@ export function startAgentConversation({
       }
       // The repeated read is newer than this answer, once it has said something.
       const live = (agent ?? conversation.agent)?.live !== false;
-      if (conversation.agentSessionId && live && !streaming) {
-        streaming = true;
-        const sessionId = conversation.agentSessionId;
-        let nextIndex = agentStreamStart(streamCursor, sessionId);
-        const query = new URLSearchParams({ startIndex: String(nextIndex), sessionId });
-        void consumeNdjson(`/api/v1/conversations/${id}/stream?${query}`, (event) => {
-          if (disposed || event.$eve) return;
-          nextIndex++;
-          if (!streamCursor || streamCursor.sessionId !== sessionId || nextIndex > streamCursor.nextIndex) {
-            streamCursor = { sessionId, nextIndex };
-          }
-          const key = eventKey(event);
-          if (!eventKeys.has(key)) {
-            eventKeys.add(key);
-            events.push(event);
-            publishStreamEvent(event);
-          }
-          if (["turn.failed", "session.failed"].includes(event.type) && typeof latestTurnFailure !== "function") {
-            onFailedTurn(agentFailureReason(event) ?? stoppedTurn, "");
-          } else if (event.type === "turn.started" && typeof latestTurnFailure !== "function") {
-            onFailedTurn("", "");
-          }
-        }, controller.signal).catch(failed).finally(() => { streaming = false; });
-      }
+      if (conversation.agentSessionId && live && !stream) follow(conversation.agentSessionId);
     } catch (cause) {
       failed(cause);
     }
@@ -202,7 +231,7 @@ export function startAgentConversation({
   addVisibilityListener(onVisibilityChange);
   void load();
   const timer = setIntervalFn(() => {
-    if (disposed || streaming || isHidden() || settled()) return;
+    if (disposed || isHidden() || following() || settled()) return;
     void load();
   }, intervalMs);
 

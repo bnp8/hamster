@@ -2176,6 +2176,34 @@ async fn active_stream_route(state: &AppState, binding: Option<Uuid>) -> AppResu
 /// bursts do not multiply into per-chunk DB and authz round-trips.
 const STREAM_REAUTHZ_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Ends `chunks` once nothing arrived for `interval` and `reachable` says that nothing more
+/// can. A workspace that stops ends none of its streams, and the checks of
+/// [`throttle_stream_reauthz`] wait for a chunk.
+fn end_when_unreachable<S, F, Fut>(
+    chunks: S,
+    interval: Duration,
+    reachable: F,
+) -> impl futures::Stream<Item = S::Item>
+where
+    S: futures::Stream + Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = bool> + Send,
+{
+    futures::stream::unfold(
+        (Box::pin(chunks), reachable),
+        move |(mut chunks, reachable)| async move {
+            loop {
+                if let Ok(chunk) = tokio::time::timeout(interval, chunks.next()).await {
+                    return Some((chunk?, (chunks, reachable)));
+                }
+                if !reachable().await {
+                    return None;
+                }
+            }
+        },
+    )
+}
+
 fn throttle_stream_reauthz<S, E, F, Fut>(
     chunks: S,
     interval: Duration,
@@ -2274,10 +2302,25 @@ async fn stream(
         ));
     }
     let route_binding = conversation.minion.as_ref().map(|route| route.binding);
+    // An open thread page asks for nothing else while it has a stream, so it must learn that the
+    // workspace stopped. Chief's own page wakes Chief when its stream ends: there it stays open.
+    let on_thread = conversation.on_thread();
+    let quiet = state.clone();
+    let reachable = move || {
+        let state = quiet.clone();
+        async move {
+            // A check that could not be made ends nothing; the next one may.
+            !on_thread
+                || active_stream_route(&state, route_binding)
+                    .await
+                    .unwrap_or(true)
+        }
+    };
+    let chunks = response.bytes_stream().ready_chunks(16);
     // Reauthorize open streams at most once per STREAM_REAUTHZ_INTERVAL without
     // resolving or touching the workspace route again.
     let stream = throttle_stream_reauthz(
-        response.bytes_stream().ready_chunks(16),
+        end_when_unreachable(chunks, STREAM_REAUTHZ_INTERVAL, reachable),
         STREAM_REAUTHZ_INTERVAL,
         verified_at,
         move || {
@@ -2591,7 +2634,7 @@ mod dream_run_tests {
 
 #[cfg(test)]
 mod stream_reauthz_tests {
-    use super::{STREAM_REAUTHZ_INTERVAL, throttle_stream_reauthz};
+    use super::{STREAM_REAUTHZ_INTERVAL, end_when_unreachable, throttle_stream_reauthz};
     use axum::body::Bytes;
     use futures::StreamExt;
     use std::sync::{
@@ -2693,6 +2736,44 @@ mod stream_reauthz_tests {
 
         // Once revoked, the stream terminates and never yields subsequent chunks.
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_stream_ends_when_its_workspace_has_stopped() {
+        // The sender stays: a workspace that stops does not end its stream.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        let incoming = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let serving = Arc::new(AtomicBool::new(true));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let (serving_clone, checks_clone) = (serving.clone(), checks.clone());
+        let mut stream = Box::pin(end_when_unreachable(
+            incoming,
+            STREAM_REAUTHZ_INTERVAL,
+            move || {
+                checks_clone.fetch_add(1, Ordering::SeqCst);
+                let serving = serving_clone.load(Ordering::SeqCst);
+                async move { serving }
+            },
+        ));
+
+        tx.send("first").unwrap();
+        assert_eq!(stream.next().await, Some("first"));
+        assert_eq!(checks.load(Ordering::SeqCst), 0, "a chunk needs no check");
+
+        // Quiet, with a workspace that is up: it stays open, checked once per interval.
+        let quiet = STREAM_REAUTHZ_INTERVAL * 3 + Duration::from_secs(1);
+        assert!(tokio::time::timeout(quiet, stream.next()).await.is_err());
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+        tx.send("second").unwrap();
+        assert_eq!(stream.next().await, Some("second"), "and loses nothing");
+
+        serving.store(false, Ordering::SeqCst);
+        let slept = tokio::time::Instant::now();
+        assert_eq!(stream.next().await, None);
+        assert!(slept.elapsed() < STREAM_REAUTHZ_INTERVAL * 2);
+        drop(tx);
     }
 }
 
