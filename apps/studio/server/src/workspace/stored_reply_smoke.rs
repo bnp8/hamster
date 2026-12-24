@@ -9,26 +9,26 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const ANSWER: &str = "The export keeps the old file names.";
+pub(super) const ANSWER: &str = "The export keeps the old file names.";
 
-struct Asked {
-    state: AppState,
-    app: axum::Router,
-    owner: Uuid,
-    owner_cookie: String,
+pub(super) struct Asked {
+    pub(super) state: AppState,
+    pub(super) app: axum::Router,
+    pub(super) owner: Uuid,
+    pub(super) owner_cookie: String,
     /// Another member, who may read everything in the organization and change nothing.
-    teammate: Uuid,
-    teammate_cookie: String,
-    org: Uuid,
-    project: Uuid,
-    thread: Uuid,
-    conversation: Uuid,
+    pub(super) teammate: Uuid,
+    pub(super) teammate_cookie: String,
+    pub(super) org: Uuid,
+    pub(super) project: Uuid,
+    pub(super) thread: Uuid,
+    pub(super) conversation: Uuid,
     _environment: Environment,
 }
 
 /// A thread without delivery work, on which Chief has answered. Nothing listens on the
 /// runtime URL: a read that looks for the agent fails instead of finding it.
-async fn asked(pool: sqlx::PgPool) -> anyhow::Result<Asked> {
+pub(super) async fn asked(pool: sqlx::PgPool) -> anyhow::Result<Asked> {
     let environment = Environment::capture();
     let (state, auth_app, owner_cookie, session) =
         crate::model_access::smoke::seed(pool.clone()).await?;
@@ -111,7 +111,11 @@ async fn asked(pool: sqlx::PgPool) -> anyhow::Result<Asked> {
 }
 
 impl Asked {
-    async fn workspace(&self, phase: &str, failure: Option<&str>) -> anyhow::Result<Value> {
+    pub(super) async fn workspace(
+        &self,
+        phase: &str,
+        failure: Option<&str>,
+    ) -> anyhow::Result<Value> {
         sqlx::query("UPDATE team_workspaces SET phase=$2,start_failure_class=$3,wake_requested_at=NULL WHERE project_id=$1")
             .bind(self.project)
             .bind(phase)
@@ -121,7 +125,7 @@ impl Asked {
         self.workspace_row().await
     }
 
-    async fn workspace_row(&self) -> anyhow::Result<Value> {
+    pub(super) async fn workspace_row(&self) -> anyhow::Result<Value> {
         Ok(
             sqlx::query_scalar("SELECT to_jsonb(w) FROM team_workspaces w WHERE project_id=$1")
                 .bind(self.project)

@@ -11,6 +11,7 @@
     "test:conversation-recovery": "node tests/conversation-recovery.browser.mjs",
     "test:chief-inline-card": "node tests/chief-inline-card-stays.browser.mjs",
     "test:github-popup-return": "node tests/github-popup-return.browser.mjs",
+    "test:thread-sleeping-workspace": "node tests/thread-sleeping-workspace.browser.mjs",
     "test:toasts": "node tests/toasts.browser.mjs",
     "test:composer-focus": "node tests/composer-focus.browser.mjs",
     "test:system-updates": "node tests/system-updates.browser.mjs",

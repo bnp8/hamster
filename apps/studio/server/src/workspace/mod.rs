@@ -25,6 +25,8 @@ mod list;
 mod list_smoke;
 #[cfg(test)]
 mod message_stored_smoke;
+#[cfg(test)]
+mod open_page_smoke;
 mod projection;
 #[cfg(test)]
 mod projection_perf_smoke;

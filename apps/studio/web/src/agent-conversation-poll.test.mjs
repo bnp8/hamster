@@ -11,6 +11,7 @@ function createHarness({ hidden = false, conversationResponse = { events: [] } }
   let intervalCleared = false;
   const visibilityListeners = new Set();
   const requests = [];
+  const streams = [];
   let streamResolve = null;
   let streamEventHandler = null;
   const published = [];
@@ -25,7 +26,8 @@ function createHarness({ hidden = false, conversationResponse = { events: [] } }
       requests.push(url);
       return nextResponse(requests.length);
     },
-    consumeNdjson: (_url, onEvent) => {
+    consumeNdjson: (url, onEvent) => {
+      streams.push(url);
       streamEventHandler = onEvent;
       return new Promise((resolve) => {
         streamResolve = resolve;
@@ -61,9 +63,19 @@ function createHarness({ hidden = false, conversationResponse = { events: [] } }
   return {
     controller,
     requests,
+    streams,
     published,
     flush,
     tick: () => intervalCallback?.(),
+    /** `seconds` of an open, visible page: the timer fires every 3 s. */
+    wait: async (seconds) => {
+      for (let passed = 3; passed <= seconds; passed += 3) {
+        intervalCallback?.();
+        await flush();
+      }
+    },
+    /** What the page's repeated read says about the agent, as the hook passes it on. */
+    setAgent: (agent) => controller.setAgent?.(agent),
     setHidden: (next) => {
       isHidden = next;
       for (const fn of visibilityListeners) fn();
@@ -170,5 +182,111 @@ test("useAgentConversation appends streamed deltas incrementally and deduplicate
   assert.equal(latest[0], afterFirstDelta[0], "unchanged earlier message preserves reference across streamed deltas");
   assert.equal(latest[1].text, "Hello world");
 
+  harness.controller.stop();
+});
+
+const answer = { type: "message.completed", data: { turnId: "t1", stepIndex: 0, message: "The old names stay." }, meta: { id: "e1" } };
+const late = { type: "message.completed", data: { turnId: "t2", stepIndex: 0, message: "One more thing." }, meta: { id: "e2" } };
+const asleep = (storedThrough) => ({ id: "conv-1", live: false, storedThrough });
+const awake = { id: "conv-1", live: true, storedThrough: null };
+const texts = (harness) => harness.published.at(-1).map((message) => message.text);
+
+test("an open page with a sleeping workspace reads the stored answer once and asks no more", async () => {
+  const harness = createHarness({
+    conversationResponse: { agentSessionId: "sess-1", events: [answer], agent: asleep("1.0") },
+  });
+  await harness.flush();
+  harness.setAgent(asleep("1.0"));
+  await harness.wait(120);
+  assert.deepEqual(harness.requests, ["/api/v1/conversations/conv-1"], "one read in two minutes");
+  assert.deepEqual(harness.streams, [], "no stream is tried while nothing can answer it");
+  assert.deepEqual(texts(harness), ["The old names stay."], "the answer stays on the page");
+
+  harness.setHidden(true);
+  harness.setHidden(false);
+  await harness.flush();
+  assert.equal(harness.requests.length, 1, "coming back to the tab does not repeat it either");
+  harness.controller.stop();
+});
+
+test("an open page follows the workspace again when it wakes", async () => {
+  let agent = asleep("1.0");
+  const harness = createHarness({
+    conversationResponse: () => ({ agentSessionId: "sess-1", events: [answer], agent }),
+  });
+  await harness.flush();
+  harness.setAgent(agent);
+  await harness.wait(30);
+  assert.equal(harness.streams.length, 0);
+
+  agent = awake;
+  harness.setAgent(agent);
+  await harness.flush();
+  assert.equal(harness.requests.length, 2, "it reads at once, without a reload");
+  assert.equal(harness.streams.length, 1, "and follows the agent");
+  harness.emitStreamEvent(late);
+  assert.deepEqual(texts(harness), ["The old names stay.", "One more thing."]);
+  await harness.wait(30);
+  assert.equal(harness.requests.length, 2, "the stream replaces the repeated read, as before");
+  harness.controller.stop();
+});
+
+test("an open page reads once more when the workspace stored words before it slept", async () => {
+  let agent = awake;
+  let events = [answer];
+  const harness = createHarness({
+    conversationResponse: () => ({ agentSessionId: "sess-1", events, agent }),
+  });
+  await harness.flush();
+  harness.setAgent(agent);
+  assert.equal(harness.requests.length, 1);
+
+  agent = asleep("1.1");
+  events = [answer, late];
+  harness.endStream();
+  await harness.flush();
+  harness.setAgent(agent);
+  await harness.flush();
+  await harness.wait(120);
+  assert.equal(harness.requests.length, 2, "one read brings the last words");
+  assert.equal(harness.streams.length, 1, "the ended stream is not tried again");
+  assert.deepEqual(texts(harness), ["The old names stay.", "One more thing."]);
+
+  agent = asleep("1.10");
+  harness.setAgent(agent);
+  await harness.flush();
+  await harness.wait(30);
+  assert.equal(harness.requests.length, 3, "words stored later are read once too");
+  harness.controller.stop();
+});
+
+test("a page whose first read failed asks again although the workspace sleeps", async () => {
+  const harness = createHarness({
+    conversationResponse: (call) => {
+      if (call === 1) throw new Error("The network is away.");
+      return { agentSessionId: "sess-1", events: [answer], agent: asleep("1.0") };
+    },
+  });
+  await harness.flush();
+  harness.setAgent(asleep("1.0"));
+  await harness.wait(30);
+  assert.equal(harness.requests.length, 2);
+  assert.deepEqual(texts(harness), ["The old names stay."]);
+  harness.controller.stop();
+});
+
+test("a page that hears nothing about the agent keeps reading as before", async () => {
+  const harness = createHarness({ conversationResponse: { events: [answer] } });
+  await harness.flush();
+  harness.setAgent(undefined);
+  await harness.wait(9);
+  assert.equal(harness.requests.length, 4, "an older Studio does not say it");
+
+  harness.setAgent(asleep("1.0"));
+  await harness.wait(3);
+  harness.setAgent(undefined);
+  const heard = harness.requests.length;
+  await harness.wait(9);
+  assert.equal(harness.requests.length, heard + 3, "nor does a refused read");
   harness.controller.stop();
 });
