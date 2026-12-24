@@ -260,7 +260,7 @@ test("an open page reads once more when the workspace stored words before it sle
   harness.controller.stop();
 });
 
-test("a page whose first read failed asks again although the workspace sleeps", async () => {
+test("a page whose first read failed asks again while the workspace sleeps, and then rests", async () => {
   const harness = createHarness({
     conversationResponse: (call) => {
       if (call === 1) throw new Error("The network is away.");
@@ -269,8 +269,9 @@ test("a page whose first read failed asks again although the workspace sleeps", 
   });
   await harness.flush();
   harness.setAgent(asleep("1.0"));
-  await harness.wait(30);
-  assert.equal(harness.requests.length, 2);
+  await harness.wait(120);
+  assert.equal(harness.requests.length, 2, "the failed read is repeated until one answers, and no longer");
+  assert.deepEqual(harness.streams, [], "the read that answered does not open a stream either");
   assert.deepEqual(texts(harness), ["The old names stay."]);
   harness.controller.stop();
 });

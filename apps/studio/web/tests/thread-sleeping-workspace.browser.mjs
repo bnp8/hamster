@@ -5,7 +5,8 @@ import { createActivityFixture, elapse, evidence, threadId, threadSnapshot, unti
 /**
  * A thread that Chief answered, open and visible while Chief's workspace sleeps: the stored
  * answer stays, the page asks no more often than for a thread without an answer (plus the one
- * read of the answer), and it follows the workspace again when that wakes.
+ * read of the answer), and it follows the workspace again when that wakes. It counts on the built
+ * page (`npm run build` first): the development one starts every effect twice.
  */
 const conversation = 'stored-conversation';
 const answered = 'The export keeps the old file names.';
@@ -14,11 +15,13 @@ const event = (id, text) => ({ type: 'message.completed', meta: { id, at: '2026-
 const threadPath = `/api/v1/threads/${threadId}`;
 const conversationPath = `/api/v1/conversations/${conversation}`;
 
-const fixture = await createActivityFixture();
+const fixture = await createActivityFixture({ built: true });
 let browser;
 let agent = { id: conversation, live: false, storedThrough: '1.0' };
 const asked = [];
 const count = path => asked.filter(item => item === path).length;
+/** How often each path was asked for in the two minutes. */
+const tally = () => new Map([...new Set(asked)].map(path => [path, count(path)]));
 const errors = [];
 
 try {
@@ -49,8 +52,8 @@ try {
   await page.clock.install();
   const open = async conversationId => {
     fixture.set({ ...threadSnapshot({ delegated: false }), conversationId });
-    asked.length = 0;
     await page.goto('about:blank');
+    asked.length = 0;
     await page.goto(`${fixture.base}#thread=${threadId}`);
     await page.getByText('Thread detail loaded', { exact: true }).first().waitFor();
   };
@@ -58,6 +61,7 @@ try {
   await open(null);
   await elapse(page, 120_000, threadPath);
   const without = asked.length;
+  const usual = tally();
 
   await open(conversation);
   await page.getByText(answered, { exact: true }).waitFor();
@@ -65,8 +69,13 @@ try {
   await page.getByText(answered, { exact: true }).waitFor();
   assert.equal(count(`${conversationPath}/stream`), 0, 'the stream is not tried while the workspace sleeps');
   assert.equal(count(conversationPath), 1, 'the stored answer is read once in two minutes');
-  // Two runs of the same clock can differ by one tick of the thread and presentation reads.
-  assert.ok(asked.length <= without + 1 + 2, `${asked.length} requests in two minutes, ${without} for a thread without an answer`);
+  // Measured on the built page: 88 requests, and 86 for a thread without an answer. Each read that
+  // repeats may fall one more time into one of the two spans, so nothing is asked twice more often.
+  for (const [path, times] of tally()) {
+    assert.ok(times <= (usual.get(path) ?? 0) + 1, `${path}: asked ${times} times, ${usual.get(path) ?? 0} for a thread without an answer`);
+  }
+  const during = asked.length;
+  assert.ok(during <= without + 3, `${during} requests in two minutes, ${without} for a thread without an answer`);
   await evidence(page, 'thread-sleeping-workspace.png', { fullPage: false });
 
   await page.evaluate(() => { window.__sameVisit = true; });
@@ -76,7 +85,7 @@ try {
   await until(() => count(`${conversationPath}/stream`) >= 1, 'the page follows the workspace again');
   assert.equal(await page.evaluate(() => window.__sameVisit), true, 'without a reload');
   assert.deepEqual(errors, []);
-  console.log(`Sleeping workspace: ${without} requests without an answer, the answer read once, followed again after the wake.`);
+  console.log(`Sleeping workspace: ${during} requests in two minutes, ${without} without an answer, the answer read once, followed again after the wake.`);
 } finally {
   await browser?.close();
   await fixture.close();
