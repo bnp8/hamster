@@ -8,6 +8,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -130,6 +131,8 @@ async fn postgres_an_open_page_never_wakes_a_workspace_that_is_not_serving() -> 
 async fn postgres_an_open_page_lets_the_workspace_sleep_and_follows_it_again() -> anyhow::Result<()>
 {
     studio_db::test_util::isolated("open_page_awake", |pool| async move {
+        // Reading from an agent that runs is signed as Studio's own service.
+        let _identity = crate::identity_fixture::Fixture::start().await?;
         let asked = asked(pool.clone()).await?;
         let agent = Harness::default();
         let stored: Value = sqlx::query_scalar("SELECT event FROM conversation_events WHERE conversation_id=$1")
@@ -156,6 +159,10 @@ async fn postgres_an_open_page_lets_the_workspace_sleep_and_follows_it_again() -
         asked.workspace("active", None).await?;
         let (status, view) = asked.present(&asked.owner_cookie).await?;
         assert_eq!(status, StatusCode::OK, "{view}");
+        assert!(
+            agent.bounded_reads.load(Ordering::SeqCst) > 0,
+            "the page read from the agent that runs"
+        );
         sqlx::query("UPDATE team_workspaces SET last_activity_at=now()-interval '10 minutes' WHERE project_id=$1")
             .bind(asked.project)
             .execute(&pool)
