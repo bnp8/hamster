@@ -1675,6 +1675,7 @@ fn refusal(route: &Route, status: u16, message: &str) -> Value {
         ("conflict", _) if route.entity() == "settings" => "Nothing changed. Read the setting again for its current value or row revision before retrying.".into(),
         ("conflict", _) if ["variables", "secrets"].contains(&route.entity()) => "Nothing changed. Read variables for the current id, kind and revision, then call again with that revision. A secret is removed with secrets/<secretId>/removal. A create with a new name needs a new key.".into(),
         ("conflict", _) => "Read the current state (read threads/<threadId>, read discovery/<invocationId> or read knowledge/<documentId>) and retry with up-to-date input, or a new key if this one named a different change.".into(),
+        ("invalid_input", _) if ["settings", "members", "grants"].contains(&route.entity()) => "Nothing changed. If the message leaves this change to the person, tell them and don't call again. Otherwise correct the input as the message describes and call again.".into(),
         ("gone", _) => "That conversation has ended. Start a new ask: create discovery?key=<new key> with the request in body.".into(),
         _ => "Correct the input as the message describes and call again.".into(),
     };

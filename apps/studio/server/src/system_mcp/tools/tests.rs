@@ -3420,6 +3420,40 @@ fn refusal_recovery(call: &Call, error: AppError) -> String {
         .to_owned()
 }
 
+/// A change the person has to make is not one to correct and send again.
+#[test]
+fn a_change_left_to_the_person_is_not_sent_again() {
+    for (verb, path, body) in [
+        (
+            Verb::Update,
+            "settings/organization/projects/archive".to_owned(),
+            Some("{}"),
+        ),
+        (Verb::Create, format!("members/{T}/groups?group={Q}"), None),
+        (
+            Verb::Create,
+            format!("grants?role={Q}&member={T}&resource={D}"),
+            None,
+        ),
+    ] {
+        let recovery = refusal_recovery(
+            &call(verb, &path, body),
+            AppError::Invalid(crate::settings::OWN_ACCESS.into()),
+        );
+        assert!(
+            recovery.contains("tell them and don't call again")
+                && recovery.contains("Otherwise correct the input"),
+            "{path}: {recovery}"
+        );
+    }
+    // Elsewhere no change is left to the person this way.
+    let search = call(Verb::Search, "knowledge?q=billing", None);
+    assert_eq!(
+        refusal_recovery(&search, AppError::Invalid("limit is too large.".into())),
+        "Correct the input as the message describes and call again."
+    );
+}
+
 /// A refused knowledge publication names who can edit, since asking Chief cannot help (Chief
 /// publishes as the person); forbidden calls elsewhere keep their own recoveries. An archived
 /// project refuses edit to everyone with the same `Forbidden`, so the recovery limits who can
