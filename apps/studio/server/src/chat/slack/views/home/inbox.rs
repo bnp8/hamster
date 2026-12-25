@@ -208,7 +208,7 @@ pub(super) fn review_outcome(
     })
 }
 
-fn review_args(change: &str, head: &str, base: Option<String>, event_id: &str) -> Value {
+fn review_args(change: &str, head: &str, base: Option<&str>, event_id: &str) -> Value {
     let mut args = json!({"changeId": change, "headSha": head,
         "operationId": format!("slack-home-review-{event_id}")});
     if let Some(base) = base {
@@ -217,12 +217,20 @@ fn review_args(change: &str, head: &str, base: Option<String>, event_id: &str) -
     args
 }
 
-/// A refused approval names the checks when only they stop the change the member saw: a missing
-/// base refuses a GitHub approval before its checks are read. It never lets an approval through.
-fn named_refusal(refused: AppResult<Value>, head: &str, detail: &Value) -> AppResult<Value> {
+/// A refused approval names the checks when only they stop the change the member saw. A GitHub
+/// change whose base moved, or a form without one, keeps the refusal: waiting for checks can't
+/// make that form valid. It never lets an approval through.
+fn named_refusal(
+    refused: AppResult<Value>,
+    head: &str,
+    base: Option<&str>,
+    detail: &Value,
+) -> AppResult<Value> {
     let wait = &detail["checksWait"];
+    let same_base =
+        detail["provider"] != "github" || base.is_some_and(|base| detail["baseSha"] == base);
     match word(&wait["message"]) {
-        Some(named) if detail["headSha"] == head && wait["canApprove"] == true => {
+        Some(named) if detail["headSha"] == head && same_base && wait["canApprove"] == true => {
             Err(AppError::Conflict(named.into()))
         }
         _ => refused,
@@ -247,13 +255,13 @@ pub(in crate::chat::slack::views) async fn review_submit(
     } else {
         "changes.reject"
     };
-    let args = review_args(change, head, base, event_id);
+    let args = review_args(change, head, base.as_deref(), event_id);
     let result = worker::run(state, grant, capability, args).await;
     let url = links::change(state.config.origin(), grant.project_id, change);
     let result = match result {
         Err(AppError::Conflict(_)) if approve => {
             let detail = crate::source::change_as_member(state, grant, change).await;
-            named_refusal(result, head, &detail.unwrap_or_default())
+            named_refusal(result, head, base.as_deref(), &detail.unwrap_or_default())
         }
         result => result,
     };
@@ -657,14 +665,35 @@ mod tests {
         assert!(!said.contains("]("), "GitHub's words make no link: {said}");
         let stale = || Err(AppError::Conflict("Source changed.".into()));
         let waits = |can: bool| {
-            json!({"headSha":"abc","checksWait":
+            json!({"provider":"github","headSha":"abc","baseSha":"123","checksWait":
                 {"message":"Waiting for build. The change can merge after all checks pass.","canApprove":can}})
         };
-        let reason = |head: &str, detail: Value| match named_refusal(stale(), head, &detail) {
+        let refusal = |head: &str, base: Option<&str>, detail: &Value| match named_refusal(
+            stale(),
+            head,
+            base,
+            detail,
+        ) {
             Err(AppError::Conflict(reason)) => reason,
             other => panic!("still refused: {other:?}"),
         };
+        let reason = |head: &str, detail: Value| refusal(head, Some("123"), &detail);
         assert!(reason("abc", waits(true)).starts_with("Waiting for build."));
+        // The base moved while the form was open, or the form never had one.
+        for base in [Some("456"), None] {
+            assert_eq!(refusal("abc", base, &waits(true)), "Source changed.");
+        }
+        let mut no_base = waits(true);
+        no_base["baseSha"] = Value::Null;
+        for base in [Some("123"), None] {
+            assert_eq!(refusal("abc", base, &no_base), "Source changed.");
+        }
+        // A change in Our Git is approved by its head alone.
+        let mut ours = waits(true);
+        ours["provider"] = json!("our_git");
+        for base in [Some("456"), None] {
+            assert!(refusal("abc", base, &ours).starts_with("Waiting for build."));
+        }
         for (head, detail) in [
             ("def", waits(true)),
             ("abc", waits(false)),
@@ -702,7 +731,7 @@ mod tests {
             else {
                 panic!("not a review form");
             };
-            review_args(&change, &head, base, "ev1")
+            review_args(&change, &head, base.as_deref(), "ev1")
         };
         let without_base = json!({"changeId": "github:1", "headSha": "abc",
             "operationId": "slack-home-review-ev1"});
