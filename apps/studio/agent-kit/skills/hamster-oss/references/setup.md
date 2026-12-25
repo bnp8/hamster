@@ -118,7 +118,7 @@ server and sign in. The hooks only recognize Claude Code and Codex configuration
 
 ## Reconnect
 
-An `unauthorized` or `forbidden` refusal on a call that worked before means the
+An `unauthorized` refusal on a call that worked before means the
 connection expired. Before that, the instance root says when it ends; on an instance
 that does not say, a recorded sign-in older than 30 days means the same.
 

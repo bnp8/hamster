@@ -143,7 +143,7 @@ when the reminder concerns an implementation detail or an already settled choice
 4. The instance root says when this sign-in ends (`connection.expiresAt`; a
    connection lasts 30 days and does not renew). When it warns that the end is near
    (`connection.detail`), tell the developer once and offer to reconnect. A refused
-   call with `unauthorized` or `forbidden` on a path that worked before means the
+   call with `unauthorized` on a path that worked before means the
    sign-in expired. Help them reconnect ([setup](references/setup.md#reconnect)) and
    continue.
 5. When the session-start context asks for it, `read source` and save the repository
