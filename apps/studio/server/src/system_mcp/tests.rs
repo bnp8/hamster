@@ -8751,6 +8751,18 @@ async fn web_search_authority(pool: sqlx::PgPool) -> anyhow::Result<()> {
         "off"
     );
     assert_eq!(admin.read("web-search/provider").await?["value"], "off");
+    // Saving the value it already has succeeds and records nothing, least of all a failure.
+    let recorded = || async {
+        anyhow::Ok(sqlx::query_scalar::<_, bool>("SELECT (data->>'succeeded')::boolean FROM audit_events WHERE action='agent.operation' AND data->>'operation'='settings.update'")
+            .fetch_all(&pool).await?)
+    };
+    assert_eq!(recorded().await?, [true]);
+    let same = json!({"value": "off", "expectedValue": "off"});
+    assert_eq!(
+        admin.update("web-search/provider", &same).await?["value"],
+        "off"
+    );
+    assert_eq!(recorded().await?, [true]);
     let stale = json!({"value": "auto", "expectedValue": "auto"});
     assert_eq!(
         refusal(
