@@ -767,6 +767,51 @@ pub(crate) fn items_for(event: &Value, viewer: Option<&str>) -> Vec<Item> {
                 }),
             }]
         }
+        // A nudge from the Threads list: one card with the thread's title, the note and a link,
+        // for the person nudged only.
+        ("thread.activity", "nudge")
+            if addressed_to(data, viewer) && data["by"]["memberId"].as_str() != viewer =>
+        {
+            let Some(thread) = uuid(&data["threadId"]) else {
+                return Vec::new();
+            };
+            let entry_id = data["entryId"].as_str().unwrap_or_default();
+            if entry_id.is_empty() {
+                return Vec::new();
+            }
+            let by = data["by"]["name"]
+                .as_str()
+                .map(flat)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "A teammate".to_owned());
+            let note = data["body"]
+                .as_str()
+                .map(str::trim)
+                .filter(|n| !n.is_empty());
+            let text = match note {
+                Some(note) => format!("{by} nudged you about a thread:\n{note}"),
+                None => format!("{by} nudged you about a thread."),
+            };
+            vec![Item {
+                kind: "notice",
+                target: thread,
+                request: entry_id.chars().take(512).collect(),
+                detail: json!({
+                    "text": text,
+                    "link": link,
+                    "options": [],
+                    "freeform": false,
+                    "notice": true,
+                    "card": {
+                        "kind": "nudge",
+                        "context": format!("{by} nudged you"),
+                        "at": at(&data["at"]).or_else(|| at(&event["timestamp"])),
+                        "quote": note,
+                        "open": format!("Open in {PRODUCT_NAME}"),
+                    },
+                }),
+            }]
+        }
         _ => Vec::new(),
     }
 }
@@ -1312,16 +1357,19 @@ pub(crate) async fn record(
     {
         items.push(notice);
     }
-    // Enrich comment-mention, loop-in, and discovery_input cards with accessible project/thread
+    // Enrich comment-mention, loop-in, nudge, and discovery_input cards with accessible project/thread
     // metadata when absent from the event payload.
     let event_thread_id = uuid(&event["data"]["threadId"]);
     for item in &mut items {
         let needs_mention_title =
             item.kind == "comment_mention" && item.detail["card"].get("thread").is_none();
-        let needs_loop_in_title = item.kind == "notice"
-            && item.detail["card"]["kind"] == "loop_in"
+        let needs_title = item.kind == "notice"
+            && matches!(
+                item.detail["card"]["kind"].as_str(),
+                Some("loop_in" | "nudge")
+            )
             && item.detail["card"].get("title").is_none();
-        if (needs_mention_title || needs_loop_in_title)
+        if (needs_mention_title || needs_title)
             && let Ok(Some(title)) =
                 sqlx::query_scalar::<_, String>("SELECT title FROM workspace_threads WHERE id=$1")
                     .bind(item.target)
@@ -1338,7 +1386,7 @@ pub(crate) async fn record(
                         json!({"title": title, "url": link})
                     };
                 }
-                if needs_loop_in_title {
+                if needs_title {
                     item.detail["card"]["title"] = json!(title);
                 }
             }

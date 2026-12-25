@@ -4725,6 +4725,138 @@ fn participant_added_loop_in_aims_and_renders_targeted_dm_card_only() {
     assert!(items_for(&plain, Some(&target)).is_empty());
 }
 
+#[test]
+fn a_nudge_gives_only_the_person_nudged_a_card() {
+    let thread = Uuid::new_v4();
+    let url = format!("https://foundry.tryhamster.com/threads/{thread}");
+    let nudge = |to: &str, body: Value| {
+        json!({"name": "thread.activity", "eventId": "evt_nudge", "data": {
+            "change": "nudge", "entryId": Uuid::new_v4(), "threadId": thread, "body": body,
+            "by": {"memberId": "ana", "name": "Ana"}, "to": [{"memberId": to}],
+            "studioUrl": url, "at": "2026-12-03T04:00:00Z"}})
+    };
+    let event = nudge("bob", json!("Could you look?"));
+    let cards = items_for(&event, Some("bob"));
+    assert_eq!(cards.len(), 1);
+    assert_eq!((cards[0].kind, cards[0].target), ("notice", thread));
+    assert_eq!(cards[0].detail["notice"], true);
+    assert_eq!(cards[0].detail["link"], url);
+    assert_eq!(cards[0].detail["card"]["context"], "Ana nudged you");
+    assert_eq!(cards[0].detail["card"]["quote"], "Could you look?");
+    let bare = items_for(&nudge("bob", json!("  ")), Some("bob"));
+    assert_eq!(bare[0].detail["card"]["quote"], Value::Null);
+
+    assert!(items_for(&event, Some("cara")).is_empty(), "a bystander");
+    assert!(items_for(&event, Some("ana")).is_empty(), "the sender");
+    assert!(
+        items_for(&nudge("ana", Value::Null), Some("ana")).is_empty(),
+        "to themselves"
+    );
+    let mut idle = event.clone();
+    idle["data"]["change"] = json!("idle");
+    idle["data"]["by"] = Value::Null;
+    assert!(items_for(&idle, Some("bob")).is_empty(), "a quiet thread");
+}
+
+/// Nudge in Studio says the person "also gets the thread's title and a link to it". A real nudge,
+/// swept and posted: one direct message on Balanced and on All updates, none on Home only.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_nudge_reaches_the_person_in_slack() -> anyhow::Result<()> {
+    use crate::system_mcp::events::{chat as chat_events, sweep};
+    let (slack_url, calls, _server) = mock_slack_server().await;
+    // SAFETY: database smokes run one at a time.
+    unsafe {
+        std::env::set_var("STUDIO_SLACK_API_URL", &slack_url);
+        std::env::set_var("STUDIO_HARNESS_SERVICE_SECRET", "m".repeat(48));
+        std::env::set_var(
+            "STUDIO_SECRETS_KEYS",
+            "test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        );
+    }
+    studio_db::test_util::isolated("chat_prompt_nudge", |pool| async move {
+        crate::variables::sealed::register(&pool);
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let bob = roleplay_eval::teammate(&state, &ana, "Bob").await?;
+        let quiet = roleplay_eval::teammate(&state, &ana, "Home Only").await?;
+        let every = roleplay_eval::teammate(&state, &ana, "All Updates").await?;
+        let install_id = app(&pool, &ana).await?;
+        let token =
+            crate::variables::secret_store::store(install_id, Uuid::new_v4(), "fixture").await?;
+        sqlx::query("UPDATE chat_installs SET app_version=$1,token_reference=$2")
+            .bind(super::super::slack::MANIFEST_VERSION_ACTIONS)
+            .bind(&token)
+            .execute(&pool)
+            .await?;
+        link(&pool, install_id, "UANA", &ana).await?;
+        link(&pool, install_id, "UBOB", &bob).await?;
+        link(&pool, install_id, "UQUIET", &quiet).await?;
+        link(&pool, install_id, "UEVERY", &every).await?;
+        set_slack_profile(&pool, install_id, "UQUIET", "none").await?;
+        set_slack_profile(&pool, install_id, "UEVERY", "all").await?;
+        chat_events::ensure(&state).await?;
+        let made = crate::workspace::create_thread_as(
+            &state,
+            ana.actor_id,
+            crate::workspace::CreateThread {
+                org_id: ana.org_id,
+                project_id: Some(ana.project_id),
+                idea: "Webhook replay queue".into(),
+                operation_id: "start-nudged-thread".into(),
+                attachment_ids: Vec::new(),
+            },
+        )
+        .await?;
+        let thread: Uuid = made["id"].as_str().unwrap().parse()?;
+        let note = "Hi Bob, this thread is waiting on you. Could you take a look?";
+        for person in [&bob, &quiet, &every] {
+            assert!(
+                crate::team_work::actions::send(
+                    &state,
+                    ana.actor_id,
+                    thread,
+                    person.actor_id,
+                    Some(note.into()),
+                )
+                .await?
+            );
+        }
+        sweep(&state, &crate::webhooks::Sender::loopback()).await?;
+        while post_next(&state).await? {}
+
+        let told: Vec<String> = sqlx::query_scalar(
+            "SELECT external_user_id FROM chat_prompts WHERE install_id=$1 AND message_ts IS NOT NULL ORDER BY 1",
+        )
+        .bind(install_id)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(told, ["UBOB", "UEVERY"], "once each, and not on Home only");
+        let calls = calls.lock().await;
+        let posts: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| method == "chat.postMessage")
+            .collect();
+        assert_eq!(posts.len(), 2, "{calls:?}");
+        let sent: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(posts[0].1.as_bytes())
+                .into_owned()
+                .collect();
+        println!("nudge message: {} {}", sent["text"], sent["blocks"]);
+        for shown in [
+            "Ana nudged you",
+            "Webhook replay queue",
+            note,
+            concat!("Open in ", studio_core::product_name!()),
+            &format!("/threads/{thread}"),
+        ] {
+            assert!(sent["blocks"].contains(shown), "{shown}: {sent:?}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
 async fn postgres_thread_comment_mention_sends_slack_dm_only_to_readable_eligible_targets()
