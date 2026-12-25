@@ -3262,7 +3262,24 @@ fn studio_refusals_become_tool_errors_in_path_terms() {
         "Call message threads/<threadId> again with the same key and body: it applies at most once."
     ));
     assert!(recovery(&reply, unavailable()).contains("repeating it has no further effect"));
-    assert!(recovery(&ask, AppError::Forbidden).contains("reconnect"));
+    // Not allowed is not an ended sign-in: only that one is fixed by connecting again.
+    let forbidden = recovery(&ask, AppError::Forbidden);
+    assert!(
+        forbidden.contains("signing in again doesn't change this")
+            && !forbidden.contains("reconnect"),
+        "{forbidden}"
+    );
+    // An item in another project is refused alike, and so is a refusal with its own next step.
+    for error in [
+        AppError::Forbidden,
+        AppError::ForbiddenBecause("Add a help entry on the thread instead.".into()),
+    ] {
+        let next = recovery(&list, error);
+        assert!(
+            next.contains("in another project") && next.contains("Do what the message says"),
+            "{next}"
+        );
+    }
     // A call refused on the thread owner's side is the thread's state: a conflict that names
     // the lapse, or unavailable to retry, never the caller's sign-in and its reconnect step.
     let retry = call(
