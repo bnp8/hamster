@@ -386,12 +386,11 @@ pub(super) async fn messages(
                 first.to_owned()
             };
             let read = json!({"messageId": id, "thread": {"threadId": thread}});
-            let open = Some(summary_open(origin, &[read])).filter(|url| !url.is_empty());
             let mut row = Row::new(
                 format!("i:{id}"),
                 Kind::Message,
                 &title,
-                open.unwrap_or_else(|| origin.to_owned()),
+                summary_open(origin, &[read]),
             );
             row.person = Some(Person {
                 id: Some(found.get("sender")),

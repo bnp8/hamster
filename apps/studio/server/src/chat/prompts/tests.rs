@@ -2455,17 +2455,9 @@ fn the_digest_opens_the_message_rather_than_the_home_page() {
     );
     assert!(!text.ends_with("](https://hamster.example)"), "{text}");
     let loose = vec![json!({"messageId": "m2"})];
-    // No page shows a message that names no thread, so its summary has no link to press.
-    let open = summary_open("https://hamster.example/", &loose);
-    assert_eq!(open, "");
-    for actions in [true, false] {
-        let shown = summary_link("1 waits".into(), &open, 1, actions);
-        assert_eq!(shown, ("1 waits".to_owned(), false));
-    }
-    // Questions and reviews can wait with no message at all: those open Hamster itself.
     assert_eq!(
-        summary_open("https://hamster.example/", &[]),
-        "https://hamster.example"
+        summary_open("https://hamster.example/", &loose),
+        "https://hamster.example/#message=m2"
     );
 }
 
