@@ -1854,7 +1854,7 @@ pub fn thread_next_step(status: &Value) -> String {
         }
         Some("pending") if change["access"]["approve"] == true => attention(),
         Some("pending") if change["provider"] == "github" => with_links(format!(
-            "The change is awaiting approval by an admin of this instance in {PRODUCT_NAME}: {review}"
+            "The change is awaiting approval in {PRODUCT_NAME} by someone with merge access here and write access to the repository on GitHub, or an admin of this instance: {review}"
         )),
         Some("pending") => with_links(format!(
             "The change is awaiting approval by someone with merge access: {review}"

@@ -4135,7 +4135,7 @@ fn a_thread_reads_as_its_next_step_in_words() {
                 json!({"provider":"github","state":"pending","canReview":false,"canApprove":false,"studioUrl":review}),
             ),
             format!(
-                "The change is awaiting approval by an admin of this instance in {PRODUCT_NAME}: {review}{links}"
+                "The change is awaiting approval in {PRODUCT_NAME} by someone with merge access here and write access to the repository on GitHub, or an admin of this instance: {review}{links}"
             ),
         ),
         (
