@@ -198,8 +198,20 @@ pub(crate) async fn accepted(
 /// validates the full contract and hashes any referenced files in the checkout. The refusal
 /// says what is wrong and carries the block to send, started for the work named `title`.
 pub(crate) fn contract_project(document: &str, title: &str) -> AppResult<String> {
-    match contract_summary(document) {
-        Ok((name, _)) => Ok(name),
+    named_contract(document, title, false)
+}
+
+/// A scope `accepted` before `owner/repo` was refused still starts: with one checkout the name
+/// is never matched, so it delivers as it did.
+fn named_contract(document: &str, title: &str, accepted: bool) -> AppResult<String> {
+    match contract_summary(document).and_then(|(name, _)| {
+        if accepted {
+            Ok(name)
+        } else {
+            bare_repository(name)
+        }
+    }) {
+        Ok(name) => Ok(name),
         Err(problem) => Err(AppError::InvalidCode {
             code: "verdict_contract_incomplete",
             message: format!(
@@ -207,6 +219,24 @@ pub(crate) fn contract_project(document: &str, title: &str) -> AppResult<String>
                 contract_template(title)
             ),
         }),
+    }
+}
+
+/// Delivery matches the name with a checkout's folder, which never holds the owner. A project's
+/// own name may hold a slash, so only what reads as `owner/repo` is refused.
+fn bare_repository(name: String) -> Result<String, String> {
+    match name.split_once('/') {
+        Some((owner, bare))
+            if !owner.is_empty()
+                && !bare.is_empty()
+                && !bare.contains('/')
+                && !name.contains(char::is_whitespace) =>
+        {
+            Err(format!(
+                "project needs the repository name alone: \"{bare}\", not \"{name}\""
+            ))
+        }
+        _ => Ok(name),
     }
 }
 
@@ -324,15 +354,19 @@ pub(crate) async fn accept_authored(
     let storage = Storage::configured()?;
     let snapshot = load_unchecked(state, grant.project_id, None, &storage).await?;
     let file = snapshot.files.iter().find(|f| f.0 == scope);
-    if require_contract {
-        let content = &file.ok_or(AppError::NotFound)?.2;
-        let title = okf::parse(content).map(|concept| concept.title);
-        contract_project(content, title.as_deref().unwrap_or_default())?;
-    }
     let status = file
         .and_then(|f| okf::parse(&f.2).ok())
         .filter(|concept| okf::is_scope(&concept.kind))
         .and_then(|concept| concept.status);
+    if require_contract {
+        let content = &file.ok_or(AppError::NotFound)?.2;
+        let title = okf::parse(content).map(|concept| concept.title);
+        named_contract(
+            content,
+            title.as_deref().unwrap_or_default(),
+            status == Some(Status::Accepted),
+        )?;
+    }
     if status != Some(Status::Proposed) {
         return Ok(());
     }
@@ -416,6 +450,28 @@ check = "total"
         ] {
             assert!(contract_project(&invalid, "Totals").is_err(), "{invalid}");
         }
+        let named = |name: &str| {
+            let block = block.replace("\"shop\"", &format!("\"{name}\""));
+            contract_project(&block, "Totals")
+        };
+        let Err(AppError::InvalidCode { message, .. }) = named("acme/shop") else {
+            panic!("a repository with its owner is refused");
+        };
+        assert!(
+            message.contains("name alone: \"shop\", not \"acme/shop\""),
+            "{message}"
+        );
+        // A project's own name may hold a slash, and other names pass as they did.
+        for name in ["shop", "Web / Mobile", "apps/shop/web"] {
+            assert_eq!(named(name).unwrap(), name);
+        }
+        // A scope accepted with the owner in it still starts; an incomplete one doesn't.
+        let accepted = block.replace("\"shop\"", "\"acme/shop\"");
+        assert_eq!(
+            named_contract(&accepted, "Totals", true).unwrap(),
+            "acme/shop"
+        );
+        assert!(named_contract("no block", "Totals", true).is_err());
     }
 
     /// One turn was refused 38 times with a sentence that named the block and not its shape.
