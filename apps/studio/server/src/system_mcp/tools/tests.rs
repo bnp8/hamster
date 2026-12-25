@@ -4368,6 +4368,27 @@ fn changes_take_a_state_filter_and_a_limit() {
     }
 }
 
+/// Chief changes knowledge as the person, so a refused revision sends only an editor there.
+#[test]
+fn a_forbidden_revision_does_not_send_a_reader_to_chief() {
+    for (verb, path) in [
+        (Verb::Update, format!("knowledge/{D}?key=k-1&revision={Q}")),
+        (
+            Verb::Create,
+            format!("knowledge/{D}/revisions?key=k-1&revision={Q}"),
+        ),
+    ] {
+        let revise = call(verb, &path, Some("---\ntype: decision\n---\nNew text."));
+        assert_eq!(revise.operation(), "knowledge.revise", "{path}");
+        let recovery = refusal_recovery(&revise, AppError::Forbidden);
+        assert!(
+            recovery.contains("asking Chief does not help")
+                && recovery.contains("only if the person can edit here, ask Chief"),
+            "{path}: {recovery}"
+        );
+    }
+}
+
 #[test]
 fn approval_refusals_offer_a_permission_message_without_reconnecting() {
     for (path, body, action) in [
