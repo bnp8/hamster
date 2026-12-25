@@ -362,8 +362,10 @@ async fn postgres_form_receipts_are_quiet_on_home_only() -> anyhow::Result<()> {
             }
             let envelope = form(view).await?;
             let event_id = format!("view:{view}");
+            refresh::remember(install.id, "U1", "T1", "{}", None);
             assert!(submit(&state, &install, &event_id, &envelope).await?);
             assert_eq!(sent(), expected, "{view}");
+            assert!(refresh::redraw_pending(install.id, "U1"), "{view}: Home redraws");
             let stored: Value =
                 sqlx::query_scalar("SELECT envelope FROM chat_events WHERE event_id=$1")
                     .bind(&event_id)
@@ -387,7 +389,9 @@ async fn postgres_form_receipts_are_quiet_on_home_only() -> anyhow::Result<()> {
         save(&pool, &bob, "none").await?;
         let mut envelope = form("GONE").await?;
         envelope["form"]["request"]["ThreadComment"]["thread"] = json!(Uuid::new_v4());
+        refresh::remember(install.id, "U1", "T1", "{}", None);
         submit(&state, &install, "view:GONE", &envelope).await?;
+        assert!(!refresh::redraw_pending(install.id, "U1"), "nothing was posted");
         let told = sent();
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].starts_with("Hamster couldn't post your comment"), "{told:?}");

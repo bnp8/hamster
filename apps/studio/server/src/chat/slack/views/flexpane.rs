@@ -129,6 +129,10 @@ pub(super) async fn submit_comment(
         result.is_ok(),
     )
     .await?;
+    // A comment answers a mention that Home lists.
+    if result.is_ok() {
+        home_changed(state, grant.id).await;
+    }
     Ok(true)
 }
 
