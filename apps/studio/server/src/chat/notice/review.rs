@@ -1043,9 +1043,6 @@ fn refusal(error: &AppError, approve: bool, url: Option<&str>) -> String {
         | AppError::Unauthorized => {
             return "You need a linked account with permission to take this action.".into();
         }
-        AppError::Conflict(_) | AppError::Invalid(_) if approve && url.is_some() => {
-            "I couldn't merge this change. Open the full change to see why"
-        }
         AppError::Conflict(_) | AppError::NotFound => {
             return "This review is no longer available. Check the latest card before continuing."
                 .into();
@@ -1806,12 +1803,6 @@ mod tests {
             (AppError::NotFound, true, false, GONE.to_owned()),
             (conflict(), true, false, GONE.to_owned()),
             (conflict(), false, true, GONE.to_owned()),
-            (
-                conflict(),
-                true,
-                true,
-                linked("I couldn't merge this change. Open the full change to see why"),
-            ),
             (
                 contract(),
                 true,
