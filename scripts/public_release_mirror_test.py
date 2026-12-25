@@ -738,22 +738,39 @@ esac
         self.assertNotIn("has no build for", result.stderr)
         self.assertNotIn("/releases/", self.log.read_text())
 
-    @unittest.skipUnless(sys.platform.startswith("linux"),
-                         "only Linux refuses a write to a running executable (ETXTBSY)")
-    def test_a_second_install_names_the_running_install_that_holds_the_binary(self):
+    def test_a_second_install_replaces_the_program_while_it_runs(self):
         prefix = self.root / "prefix"
         (prefix / "bin").mkdir(parents=True)
-        busy = prefix / "bin/system"
-        shutil.copy("/bin/sleep", busy)
-        holder = subprocess.Popen([str(busy), "30"])
-        self.addCleanup(holder.wait)
-        self.addCleanup(holder.kill)
-        result = self.run_install(SYSTEM_PREFIX=str(prefix))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"install: {prefix}/bin/system is in use by a running system command "
-                      "(an install that has not finished, or an update check); wait for it to finish, "
-                      "then run this installer again.", result.stderr)
-        self.assertNotIn("Text file busy", result.stderr)
+        program = prefix / "bin/system"
+        shutil.copy("/bin/sleep", program)
+        if sys.platform == "darwin":  # macOS kills a copy that keeps Apple's signature.
+            subprocess.run(["codesign", "--force", "--sign", "-", str(program)], check=True, capture_output=True)
+        running = subprocess.Popen([str(program), "30"])
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
+        before = program.stat().st_ino
+        result = self.run_install(SYSTEM_PREFIX=str(prefix), SYSTEM_SKIP_LANDLOCK_CHECK="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # A new file took the name; the running program keeps the one it started from.
+        self.assertNotEqual(program.stat().st_ino, before)
+        self.assertIsNone(running.poll())
+        self.assertTrue(program.read_bytes().startswith(b"#!/bin/sh"))
+        self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(os.listdir(prefix / "bin"), ["system"])
+
+    def test_a_copy_that_still_finds_the_program_busy_names_what_holds_it(self):
+        prefix = self.root / "prefix"
+        for error, told in (
+                ("Text file busy", f"install: {prefix}/bin/system is in use by a running system command "
+                 "(an install that has not finished, or an update check); wait for it to finish, "
+                 "then run this installer again.\n"),
+                ("No space left on device", "mv: No space left on device\n")):
+            with self.subTest(error=error):
+                self.command("mv", f"#!/bin/sh\necho 'mv: {error}' >&2\nexit 1\n")
+                result = self.run_install(SYSTEM_PREFIX=str(prefix), SYSTEM_SKIP_LANDLOCK_CHECK="1")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, told)
+                self.assertEqual(os.listdir(prefix / "bin"), [])
 
     def test_environment_selects_track_and_prefix_and_names_the_product(self):
         prefix = self.root / "prefix"

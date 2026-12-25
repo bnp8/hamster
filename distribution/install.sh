@@ -309,9 +309,11 @@ tar -xzf "$ARCHIVE" -C "$WORK/archive"
 [ -f "$WORK/archive/bin/system" ] && [ ! -L "$WORK/archive/bin/system" ] ||
   { echo "install: bootstrap archive does not contain bin/system" >&2; exit 1; }
 mkdir -p "$PREFIX/bin"
-if ! copy_error=$(cp "$WORK/archive/bin/system" "$PREFIX/bin/system" 2>&1); then
-  # The binary is in use by a running system command (an install that has not
-  # finished, or an update check), so the copy fails with "Text file busy".
+# Moved into place in one step, so a running system command keeps the file it started from.
+NEW=$(mktemp "$PREFIX/bin/.system.XXXXXX")
+trap 'rm -rf "$WORK" "$NEW"' EXIT
+if ! copy_error=$({ cp "$WORK/archive/bin/system" "$NEW" && chmod 755 "$NEW" &&
+  mv -f "$NEW" "$PREFIX/bin/system"; } 2>&1); then
   case "$copy_error" in
     *"Text file busy"*)
       echo "install: $PREFIX/bin/system is in use by a running system command (an install that has not finished, or an update check); wait for it to finish, then run this installer again." >&2 ;;
@@ -319,7 +321,6 @@ if ! copy_error=$(cp "$WORK/archive/bin/system" "$PREFIX/bin/system" 2>&1); then
   esac
   exit 1
 fi
-chmod 755 "$PREFIX/bin/system"
 say "      Installed the system CLI for $PLATFORM at $PREFIX/bin/system"
 
 # Make `system` reachable from new terminals.
