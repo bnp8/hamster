@@ -34,7 +34,7 @@ try {
     fixture.setList(null);
     fixture.failList(500);
     const before = fixture.reads.list;
-    await page.goto(fixture.base);
+    await page.goto(`${fixture.base}#threads`);
     await until(() => fixture.reads.list > before, 'The real App issues its first list read');
     const reason = page.locator('.thread-list').getByRole('alert').filter({ hasText: 'List refresh failed (500)' });
     await reason.waitFor();
@@ -69,7 +69,7 @@ try {
     fixture.fail(403);
     const refusal = detailPane(page).getByRole('alert').filter({ hasText: 'Activity refresh failed (403)' });
     await refusal.waitFor();
-    assert.equal(await page.getByRole('combobox', { name: 'Message the thread' }).count(), 0, 'The refusal replaces the thread');
+    assert.equal(await page.getByRole('combobox', { name: 'Comment on the thread' }).count(), 0, 'The refusal replaces the thread');
     await noToast(page, 'Detail poll refusal');
     await capture(page, 'detail-refused');
     await detailPane(page).getByRole('button', { name: 'Back to threads' }).click();
@@ -114,10 +114,12 @@ try {
     await line.waitFor({ state: 'detached' });
     console.log('PASS A1d uncertain (header): the line shows with no toast; the next good read clears it.');
 
-    // An uncertain unpin from the sidebar shows its line in the Pinned section, no toast; the next good list poll issued after it clears it.
+    // An uncertain unpin from the sidebar shows its line in the Pinned section, no toast. The list is not polled while a
+    // thread is open, so the page reads it once for the line, and that read clears it.
     const pinned = page.getByRole('navigation', { name: 'Pinned' });
     await pinned.getByRole('button', { name: title, exact: true }).hover();
     fixture.holdList();
+    const listReads = fixture.reads.list;
     fixture.command(snapshot({ pinned: true }), { status: 503, error: { error: 'Studio is temporarily unavailable (503). Try again in a few minutes.' } });
     await pinned.getByRole('button', { name: `Unpin ${title}` }).click();
     const pinsLine = pinned.getByRole('alert').filter({ hasText: 'Studio is temporarily unavailable (503).' });
@@ -127,8 +129,14 @@ try {
     await page.mouse.move(800, 600);
     await capture(page, 'pins-uncertain');
     fixture.releaseList();
-    await pinsLine.waitFor({ state: 'detached' });
-    console.log('PASS A1d uncertain (sidebar): the Pinned line shows with no toast; the next good list poll clears it.');
+    // Two more reads of the open thread are several seconds: time enough for a list poll, had one started.
+    const detailReads = fixture.reads.detail;
+    await until(() => fixture.reads.detail >= detailReads + 2, 'The open thread keeps being read', 15000);
+    await settle(page);
+    await capture(page, 'pins-answered');
+    assert.equal(await pinsLine.count(), 0, 'A good list read after the uncertain unpin clears the Pinned line');
+    assert.equal(fixture.reads.list, listReads + 1, 'The line gets one list read; the list is not polled beside an open thread');
+    console.log('PASS A1d uncertain (sidebar): the Pinned line shows with no toast; one list read clears it.');
     await page.context().close();
   }
 
@@ -141,11 +149,11 @@ try {
     fixture.setList([{ ...detail, revision: 0 }]);
     await page.goto(`${fixture.base}#thread=${threadId}`);
     await loaded(page).waitFor();
-    await detailPane(page).getByRole('button', { name: 'Open work panel' }).click();
-    await detailPane(page).getByRole('button', { name: 'Release', exact: true }).click();
+    // The work panel opens with the thread; its Release tab opens the release's own conversation.
+    await page.getByRole('tab', { name: 'Release', exact: true }).click();
     await liveToastWith(page, 'This object is not available.');
     const shownAt = Date.now();
-    await page.evaluate(() => { window.location.hash = ''; });
+    await page.evaluate(() => { window.location.hash = '#threads'; });
     await page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) }).click();
     await dismissedByAction(page, 'This object is not available.', { since: shownAt, message: 'Missing record' });
     console.log('PASS A1c: a missing record toasts threads:open; the next open dismisses it.');
@@ -158,7 +166,7 @@ try {
     fixture.setList(null);
     await page.route(url => url.pathname === '/api/v1/intelligence/presentation', route =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ inputs: [], records: [{ id: 'goal-kept', kind: 'goal', title: 'Kept goal', version: 1, data: { state: 'active' } }] }) }));
-    await page.goto(fixture.base);
+    await page.goto(`${fixture.base}#threads`);
     await page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) }).waitFor();
     await settle(page);
     assert.equal(await page.getByText('Kept goal').count(), 0, 'A goal record is not a thread row');
@@ -170,7 +178,7 @@ try {
   {
     const page = await newPage();
     fixture.setList(null);
-    await page.goto(fixture.base);
+    await page.goto(`${fixture.base}#threads`);
     const row = page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) });
     await row.waitFor();
     fixture.failList(403);
@@ -195,7 +203,7 @@ try {
     fixture.set(snapshot());
     await page.goto(`${fixture.base}#thread=${threadId}`);
     await loaded(page).waitFor();
-    await page.evaluate(() => { window.location.hash = ''; });
+    await page.evaluate(() => { window.location.hash = '#threads'; });
     const row = page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) });
     await row.waitFor();
     fixture.fail(500);
@@ -244,7 +252,9 @@ try {
     await until(() => fixture.reads.detail > later, 'A detail read is sent after the outcome');
     await line.waitFor({ state: 'detached' });
 
-    // The same for the sidebar unpin and a list poll.
+    // The same for the sidebar unpin and a list poll, on the list page: only there is the list polled.
+    await page.evaluate(() => { window.location.hash = '#threads'; });
+    await page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) }).waitFor();
     const pinned = page.getByRole('navigation', { name: 'Pinned' });
     const pinsLine = pinned.locator('p.nav-uncertain').filter({ hasText: unavailable });
     const listCommands = fixture.reads.commands;
@@ -303,7 +313,7 @@ try {
     fixture.command(snapshot({ pinned: true }), { status: 504, error: { error: late } });
     await pinButton.click();
     await line.waitFor();
-    await page.evaluate(() => { window.location.hash = ''; });
+    await page.evaluate(() => { window.location.hash = '#threads'; });
     await page.locator('.thread-list').getByRole('button', { name: new RegExp(`^${title}`) }).click();
     await loaded(page).waitFor();
     assert.equal(await line.count(), 0, 'Leaving the thread drops its line');
