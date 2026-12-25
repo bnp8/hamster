@@ -164,8 +164,9 @@ impl Tab {
         }
     }
 
-    /// How many wait or are listed: "18+" when Home did not read every thread.
-    pub(super) fn count(self, snapshot: &Snapshot) -> String {
+    /// How many wait or are listed: "18+" when Home did not read every thread, and none when it
+    /// then has nothing to list, because the rest may hold some.
+    pub(super) fn count(self, snapshot: &Snapshot) -> Option<String> {
         // Messages folded after 14 days do not count as waiting, as on the pulse.
         let (count, more) = match self {
             Self::Needs => (snapshot.waiting().count(), false),
@@ -173,16 +174,22 @@ impl Tab {
             Self::Shipped => (snapshot.shipped.len(), false),
             Self::Mine => (snapshot.mine.len(), snapshot.more_mine),
         };
-        format!("{count}{}", if more && count > 0 { "+" } else { "" })
+        match (count, more) {
+            (0, true) => None,
+            (_, true) => Some(format!("{count}+")),
+            _ => Some(count.to_string()),
+        }
     }
 
     pub(super) fn empty(self, complete: bool) -> &'static str {
         match self {
             Self::Needs if complete => "You're caught up. Nothing waits for you in this project.",
             Self::Needs => "Some items are unavailable. Check Hamster for the latest.",
-            Self::Building => "Nothing is building in this project right now.",
+            Self::Building if complete => "Nothing is building in this project right now.",
+            Self::Building => "Nothing is building in this project's most recent threads.",
             Self::Shipped => "Nothing merged in the last 14 days.",
-            Self::Mine => "You have no threads in this project yet.",
+            Self::Mine if complete => "You have no threads in this project yet.",
+            Self::Mine => "Nothing to show from your most recent threads in this project.",
         }
     }
 }
@@ -233,9 +240,9 @@ pub(super) fn tabs(snapshot: &Snapshot, current: Tab) -> Vec<Value> {
     Tab::ALL
         .into_iter()
         .map(|tab| {
-            let count = tab.count(snapshot);
+            let count = tab.count(snapshot).map(|n| format!(" · {n}"));
             let mut button = json!({"type":"button","action_id":format!("{TAB}:{}", tab.key()),
-                "text":plain(&format!("{} · {count}", tab.label())),"value":tab.key()});
+                "text":plain(&format!("{}{}", tab.label(), count.unwrap_or_default())),"value":tab.key()});
             if tab == current {
                 button["style"] = json!("primary");
             }
@@ -569,6 +576,19 @@ mod tests {
         }
         let partial = list(&[], false, &art, now, Tab::Needs, false, ROOM);
         assert!(json!(partial).to_string().contains("unavailable"));
+        for (tab, words) in [
+            (
+                Tab::Building,
+                "Nothing is building in this project's most recent threads.",
+            ),
+            (
+                Tab::Mine,
+                "Nothing to show from your most recent threads in this project.",
+            ),
+        ] {
+            let cut = list(&[], false, &art, now, tab, false, ROOM);
+            assert_eq!(cut[0]["elements"][0]["text"], words);
+        }
     }
 
     #[test]

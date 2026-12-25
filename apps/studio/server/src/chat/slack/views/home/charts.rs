@@ -33,7 +33,7 @@ pub(super) struct Pulse {
     pub(super) date: String,
     pub(super) needs: usize,
     pub(super) oldest: Option<String>,
-    /// As the Building tab counts it, such as "18+".
+    /// As the Building tab counts it, such as "18+", or "—" when it can't say.
     pub(super) building: String,
     pub(super) freshest: Option<String>,
     pub(super) merged_today: usize,
@@ -84,7 +84,11 @@ pub(super) fn pulse(p: &Pulse) -> Vec<u8> {
     let column = 104.0;
     for (i, (count, label, detail, color)) in stats.into_iter().enumerate() {
         let x = PAD + i as f32 * column;
-        let tone = if count == "0" { MUTED } else { color };
+        let tone = if matches!(count.as_str(), "0" | "—") {
+            MUTED
+        } else {
+            color
+        };
         c.circle(x + 4.0, 59.0, 4.0, tone);
         c.text((x + 14.0, 70.0), &count, 30.0, Weight::Bold, tone);
         c.text((x, 92.0), label, 13.0, Weight::Bold, MUTED);
@@ -322,6 +326,15 @@ mod tests {
             ..sample(None, None)
         };
         assert_eq!(decodes(&pulse(&quiet)).0, 1120);
+        let unknown = Pulse {
+            building: "—".into(),
+            ..quiet.clone()
+        };
+        assert_ne!(
+            pulse(&unknown),
+            pulse(&quiet),
+            "a dash is drawn, not a zero"
+        );
         assert_eq!(decodes(&avatar("Edwin Chow")), (96, 96));
         // Filled to the corner: Slack rounds the image itself.
         let corner = image::load_from_memory(&pulse(&quiet)).unwrap().to_rgba8();

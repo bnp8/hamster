@@ -229,6 +229,7 @@ pub(super) async fn pulse(
         .format("%a %-d %b")
         .to_string();
     let week_total: usize = week.iter().map(|d| d.1).sum();
+    let building = Tab::Building.count(snapshot).unwrap_or_else(|| "—".into());
     let alt = format!(
         "{} need you{}, {} building now, {} merged today, {} merged in the last 7 days",
         snapshot.waiting().count(),
@@ -236,7 +237,7 @@ pub(super) async fn pulse(
             .as_deref()
             .map(|o| format!(" (oldest {o})"))
             .unwrap_or_default(),
-        Tab::Building.count(snapshot),
+        building,
         merged_today,
         week_total
     );
@@ -246,7 +247,7 @@ pub(super) async fn pulse(
         date,
         needs: snapshot.waiting().count(),
         oldest,
-        building: Tab::Building.count(snapshot),
+        building,
         freshest,
         merged_today,
         week,
