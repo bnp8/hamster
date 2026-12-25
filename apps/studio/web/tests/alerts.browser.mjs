@@ -92,6 +92,22 @@ try {
   assert.equal(requests.at(-1).windowSeconds, 3600);
   await page.getByText('Send to Operations bot', { exact: true }).waitFor();
   await page.getByText('Delivery pending', { exact: true }).waitFor();
+  data = { ...data, items: [{ ...data.items[0], lastDeliveryError: 'The webhook answered with a client error status.' }] };
+  await page.reload();
+  await page.getByText('Delivery pending · The webhook answered with a client error status.', { exact: true }).waitFor();
+  await capture('alert-delivery-failing');
+  const waiting = data.items[0];
+  for (const [state, says] of [
+    [{ deliveryPending: false }, 'The webhook answered with a client error status.'],
+    [{ deliveryPending: false, lastDeliveryError: null }, 'No notifications yet'],
+  ]) {
+    data = { ...data, items: [{ ...waiting, ...state }] };
+    await page.reload();
+    await page.getByText(says, { exact: true }).waitFor();
+    assert.equal(await page.getByText('Delivery pending', { exact: false }).count(), 0, says);
+  }
+  data = { ...data, items: [waiting] };
+  await page.reload();
   await page.getByRole('button', { name: 'Pause', exact: true }).click();
   await page.getByRole('button', { name: 'Enable', exact: true }).waitFor();
   assert.equal(data.items[0].enabled, false);

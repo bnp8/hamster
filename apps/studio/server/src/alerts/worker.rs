@@ -451,12 +451,14 @@ async fn finish_delivery(
         .await?;
     let changed=sqlx::query("UPDATE telemetry_alert_deliveries SET state=$3,lease_id=NULL,lease_until=NULL,next_attempt_at=now()+interval '1 minute' WHERE id=$1 AND lease_id=$2")
         .bind(id).bind(lease).bind(status).execute(&mut *tx).await?;
-    if changed.rows_affected() == 1 && status != "cancelled" {
+    if changed.rows_affected() == 1 && (status != "cancelled" || error.is_some()) {
         sqlx::query(
-            "UPDATE telemetry_alerts SET last_delivery_at=now(),last_delivery_error=$2 WHERE id=$1",
+            "UPDATE telemetry_alerts SET last_delivery_at=CASE WHEN $3 THEN now() ELSE last_delivery_at END,last_delivery_error=$2 WHERE id=$1 AND ($3 OR revision=(SELECT revision FROM telemetry_alert_deliveries WHERE id=$4))",
         )
         .bind(alert_id)
         .bind(error)
+        .bind(status == "delivered")
+        .bind(id)
         .execute(&mut *tx)
         .await?;
     }
