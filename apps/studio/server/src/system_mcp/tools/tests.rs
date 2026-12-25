@@ -3197,8 +3197,15 @@ fn former_tools_name_their_verb_and_path() {
 /// read returns.
 #[test]
 fn the_guide_names_the_settings_changes_and_incident_fields_that_exist() {
+    let retry = "threads/<threadId>/deliveries/<deliveryId>/retries";
+    assert!(INDEX.contains(retry), "the root names {retry}");
     let settings = section("settings");
-    for change in ["groups/add", "access/inheritance", "access/move"] {
+    for change in [
+        "groups/add",
+        "projects/connect",
+        "access/inheritance",
+        "access/move",
+    ] {
         assert!(
             settings.contains(&format!("`{change}`")),
             "settings names {change}"
