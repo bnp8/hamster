@@ -3958,6 +3958,25 @@ fn instructions_put_the_essentials_in_the_head() {
     assert!(Verb::Create.description().contains("about 50 seconds"));
 }
 
+/// A project's old and new names in a rename's receipt are people's words, as in its answer.
+#[test]
+fn names_in_a_settings_receipt_are_marked_untrusted() {
+    let rename = call(
+        Verb::Update,
+        "settings/organization/projects/rename",
+        Some("{}"),
+    );
+    let renamed = settle(
+        &rename,
+        Ok(json!({"changed": true, "answer": {"projects": []}, "receipt": {"previousName": "Old", "name": "New"}})),
+    )
+    .unwrap();
+    assert_eq!(renamed["untrusted"], json!(["answer", "receipt"]));
+    // A change with no receipt names none.
+    let saved = settle(&rename, Ok(json!({"changed": true, "answer": {}}))).unwrap();
+    assert_eq!(saved["untrusted"], json!(["answer"]));
+}
+
 /// The `update` tool, the knowledge refusal and the ontology say who decides a proposal in the
 /// same words, and never promise a card's Accept on a host whose card has none.
 #[test]

@@ -2368,7 +2368,7 @@ fn untrusted(operation: &str) -> &'static [&'static str] {
         crate::settings::SEARCH => &["items"],
         // A page's forms carry what the page shows, such as names people wrote.
         crate::settings::READ | crate::settings::UPDATE => {
-            &["label", "value", "answer", "forms", "items"]
+            &["label", "value", "answer", "receipt", "forms", "items"]
         }
         "memory.recall" | "memory.search" => &["items"],
         // Names and words a member wrote: a message never instructs the reader's agent.
