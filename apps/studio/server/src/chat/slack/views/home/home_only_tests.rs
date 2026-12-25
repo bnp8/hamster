@@ -8,6 +8,10 @@ use crate::{
     system_mcp::events::{chat as chat_events, roleplay_eval::teammate, sweep, tests as events},
     thread_conversation::{Entry, Subject, record},
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub(in crate::chat::slack::views) fn environment() {
     // SAFETY: database smokes run one at a time. Teammate messages need the service secret.
@@ -309,10 +313,15 @@ async fn postgres_form_receipts_are_quiet_on_home_only() -> anyhow::Result<()> {
         )
     };
     let (posted, mut posts) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let refuses = Arc::new(AtomicBool::new(false));
+    let refusing = refuses.clone();
     let stub = axum::Router::new()
         .route(
             "/chat.postMessage",
             axum::routing::post(move |body: String| async move {
+                if refusing.load(Ordering::SeqCst) {
+                    return Json(json!({"ok":false,"error":"internal_error"}));
+                }
                 posted.send(body).expect("test waits");
                 Json(json!({"ok":true,"channel":"D1","ts":"1.0"}))
             }),
@@ -377,13 +386,28 @@ async fn postgres_form_receipts_are_quiet_on_home_only() -> anyhow::Result<()> {
             assert!(submit(&state, &install, &event_id, &stored).await?);
             assert_eq!(sent(), expected, "{view} again");
         }
+        // The comment is posted and Slack refuses its confirmation: Home redraws all the same,
+        // and the retry only sends the confirmation.
+        let envelope = form("UNCONFIRMED").await?;
+        refresh::remember(install.id, "U1", "T1", "{}", None);
+        refuses.store(true, Ordering::SeqCst);
+        assert!(submit(&state, &install, "view:UNCONFIRMED", &envelope).await.is_err());
+        refuses.store(false, Ordering::SeqCst);
+        assert!(refresh::redraw_pending(install.id, "U1"), "Home redraws without it");
+        let stored: Value = sqlx::query_scalar(
+            "SELECT envelope FROM chat_events WHERE event_id='view:UNCONFIRMED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(submit(&state, &install, "view:UNCONFIRMED", &stored).await?);
+        assert_eq!(sent(), [posted]);
         let comments: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM thread_activity WHERE kind='comment' AND actor_id=$1",
         )
         .bind(bob.actor_id)
         .fetch_one(&pool)
         .await?;
-        assert_eq!(comments, 4, "every form posted once");
+        assert_eq!(comments, 5, "every form posted once");
 
         // The thread is gone when the form is submitted: the failure is told, also on Home only.
         save(&pool, &bob, "none").await?;
