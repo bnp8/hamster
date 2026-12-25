@@ -230,6 +230,35 @@ async fn postgres_destination_crud_keeps_owner_secrets_and_retry_identity() -> a
         sqlx::query("INSERT INTO projects(id,org_id,name,slug) VALUES($1,$2,'Test project',$3)").bind(project).bind(org).bind(project.to_string()).execute(&pool).await?;
         sqlx::query("INSERT INTO telemetry_alerts(id,actor_id,org_id,project_id,definition,enabled) VALUES($1,$2,$3,$4,$5,true)")
             .bind(alert).bind(owner).bind(org).bind(project).bind(json!({"destinationId":id})).execute(&pool).await?;
+        // Two neighbours keep their state: an incident already announced, whose recovery is still
+        // to come, and a problem that has not lasted long enough to fire.
+        let (told, building, announced) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for (neighbour, firing, incident) in [(told, true, Some(announced)), (building, false, None)] {
+            sqlx::query("INSERT INTO telemetry_alerts(id,actor_id,org_id,project_id,definition,enabled,firing,incident_id,breached_since,last_evaluated_at) VALUES($1,$2,$3,$4,$5,true,$6,$7,now(),now())")
+                .bind(neighbour).bind(owner).bind(org).bind(project).bind(json!({"destinationId":id})).bind(firing).bind(incident).execute(&pool).await?;
+        }
+        sqlx::query("INSERT INTO telemetry_alert_deliveries(id,alert_id,revision,payload,state) VALUES($1,$2,1,$3,'delivered')")
+            .bind(Uuid::new_v4()).bind(told).bind(json!({"incidentId":announced})).execute(&pool).await?;
+        // Replace cancels the waiting notice, so an incident nobody heard of is announced again.
+        let waiting = Uuid::new_v4();
+        sqlx::query("UPDATE telemetry_alerts SET firing=true,incident_id=$2,last_delivery_error='The webhook did not answer in time.' WHERE id=$1")
+            .bind(alert).bind(Uuid::new_v4()).execute(&pool).await?;
+        sqlx::query("INSERT INTO telemetry_alert_deliveries(id,alert_id,revision,payload) VALUES($1,$2,1,'{}')")
+            .bind(waiting).bind(alert).execute(&pool).await?;
+        let mut working = input();
+        working.id = id;
+        save(&state, owner, working, true).await?;
+        let (firing, incident, error, delivery): (bool, Option<Uuid>, Option<String>, String) = sqlx::query_as(
+            "SELECT a.firing,a.incident_id,a.last_delivery_error,d.state FROM telemetry_alerts a JOIN telemetry_alert_deliveries d ON d.alert_id=a.id WHERE a.id=$1",
+        ).bind(alert).fetch_one(&pool).await?;
+        assert_eq!((firing, incident, error, delivery.as_str()), (false, None, None, "cancelled"));
+        for (neighbour, expected) in [(told, (true, Some(announced), true, true)), (building, (false, None, true, true))] {
+            let kept: (bool, Option<Uuid>, bool, bool) = sqlx::query_as(
+                "SELECT firing,incident_id,breached_since IS NOT NULL,last_evaluated_at IS NOT NULL FROM telemetry_alerts WHERE id=$1",
+            ).bind(neighbour).fetch_one(&pool).await?;
+            assert_eq!(kept, expected);
+            sqlx::query("DELETE FROM telemetry_alerts WHERE id=$1").bind(neighbour).execute(&pool).await?;
+        }
         assert!(matches!(remove(State(state.clone()),CurrentUser {user_id:owner,session_id:Uuid::new_v4()},Path(id)).await,Err(AppError::Conflict(_))));
         sqlx::query("DELETE FROM telemetry_alerts WHERE id=$1").bind(alert).execute(&pool).await?;
         let denied = remove(

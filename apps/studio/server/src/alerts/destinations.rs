@@ -542,7 +542,10 @@ async fn save(state: &AppState, actor: Uuid, input: Input, replace: bool) -> App
     sqlx::query("INSERT INTO alert_destinations(id,actor_id,name,url,headers,body_template,signing_secret,request_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,url=EXCLUDED.url,headers=EXCLUDED.headers,body_template=EXCLUDED.body_template,signing_secret=EXCLUDED.signing_secret,request_hash=EXCLUDED.request_hash,revision=alert_destinations.revision+1,updated_at=now()")
         .bind(input.id).bind(actor).bind(input.name.trim()).bind(input.url).bind(sealed_headers).bind(input.body_template).bind(sealed_secret).bind(hash).execute(&mut *tx).await?;
     if replace {
-        sqlx::query("UPDATE telemetry_alerts SET revision=revision+1,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE actor_id=$1 AND definition->>'destinationId'=$2")
+        // Nobody heard of these incidents, so the next check announces them to the new address.
+        sqlx::query("UPDATE telemetry_alerts SET firing=false,incident_id=NULL WHERE actor_id=$1 AND definition->>'destinationId'=$2 AND firing AND NOT EXISTS(SELECT 1 FROM telemetry_alert_deliveries d WHERE d.alert_id=telemetry_alerts.id AND d.state='delivered' AND d.payload->>'incidentId'=telemetry_alerts.incident_id::text)")
+            .bind(actor).bind(input.id.to_string()).execute(&mut *tx).await?;
+        sqlx::query("UPDATE telemetry_alerts SET revision=revision+1,lease_id=NULL,lease_until=NULL,last_delivery_error=NULL,updated_at=now() WHERE actor_id=$1 AND definition->>'destinationId'=$2")
             .bind(actor).bind(input.id.to_string()).execute(&mut *tx).await?;
         sqlx::query("UPDATE telemetry_alert_deliveries d SET state='cancelled' FROM telemetry_alerts a WHERE d.alert_id=a.id AND a.actor_id=$1 AND a.definition->>'destinationId'=$2 AND d.state='pending'")
             .bind(actor).bind(input.id.to_string()).execute(&mut *tx).await?;
