@@ -4,6 +4,7 @@
 use super::super::{AppState, Install, Member, cut, grant, id, plain, word};
 use super::blocks::{escape, strip};
 use super::images;
+use super::inbox::escaped_within;
 use super::model::{age, thread_step};
 use crate::{
     chat::worker,
@@ -414,11 +415,11 @@ pub(in crate::chat::slack::views) async fn decision_review(
     blocks.push(json!({"type":"context","elements":[mrkdwn(&format!("*Decision*  ·  {}{by}", escape(standing)))]}));
     if let Some(rationale) = word(&doc["rationale"]) {
         blocks.push(
-            json!({"type":"section","text":mrkdwn(&format!("_{}_", escape(&cut(rationale, 600))))}),
+            json!({"type":"section","text":mrkdwn(&format!("_{}_", escaped_within(rationale, 600)))}),
         );
     }
     blocks.push(
-        json!({"type":"section","text":mrkdwn(&escape(&cut(&decision_text(&body, title), 2800)))}),
+        json!({"type":"section","text":mrkdwn(&escaped_within(&decision_text(&body, title), 2800))}),
     );
     let url = links::document(
         state.config.origin(),

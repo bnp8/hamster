@@ -299,9 +299,11 @@ fn primary(row: &Row) -> Option<Value> {
         Primary::Link(label) => json!({"type":"button","action_id":OPEN,"style":"primary",
             "text":plain(label),"url":row.url,"value":cut(&row.key, 150)}),
         // Needs you draws these itself; elsewhere they open the item in Hamster.
-        Primary::Decide | Primary::Reply | Primary::GotIt => json!({"type":"button",
+        Primary::Decide | Primary::Read | Primary::Reply | Primary::GotIt => {
+            json!({"type":"button",
             "action_id":OPEN,"style":"primary","text":plain("Open"),"url":row.url,
-            "value":cut(&row.key, 150)}),
+            "value":cut(&row.key, 150)})
+        }
     })
 }
 
