@@ -54,6 +54,7 @@ try {
     if (route.request().method() === 'PUT') {
       const input = route.request().postDataJSON(); writes.push(input);
       if (saveFailure) return reply(route, { error: saveFailure }, 400);
+      if (input.expected && JSON.stringify(input.expected) !== JSON.stringify(saved)) return reply(route, { error: 'Web search settings changed after you opened this page. Reload it before saving.' }, 409);
       saved = { ...saved, provider: input.provider, serverUrl: input.serverUrl };
     }
     return reply(route, saved);
@@ -76,6 +77,31 @@ try {
   await provider.filter({ hasText: 'Automatic' }).waitFor();
   assert.match(await page.locator('body').innerText(), /without Hamster’s link and address checks/);
   const output = process.env.WEB_SEARCH_SCREENSHOT_DIR;
+  // Another admin saves while this page is open: the first Save stops and says so, the second replaces it.
+  await provider.click();
+  await page.getByRole('option', { name: 'Off', exact: true }).click();
+  saved = { ...saved, provider: 'searxng', serverUrl: 'https://search.example.test' };
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  if (output) {
+    await mkdir(output, { recursive: true });
+    await page.waitForTimeout(1500);
+    for (const [name, width] of [['desktop', 1280], ['phone', 390]]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.screenshot({ path: join(output, `web-search-stale-${name}.png`), animations: 'disabled' });
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+  }
+  await page.getByRole('alert').filter({ hasText: 'The saved provider is now SearXNG. Save again to replace it with yours.' }).waitFor();
+  assert.equal(saved.provider, 'searxng', 'a stale save changes nothing');
+  await provider.filter({ hasText: 'Off' }).waitFor();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByRole('alert').waitFor({ state: 'detached' });
+  assert.equal(saved.provider, 'off');
+  await provider.click();
+  await page.getByRole('option', { name: 'Automatic', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('fieldset')?.disabled);
+  assert.equal(saved.provider, 'auto');
   for (const [name, theme, width] of [['light', 'light', 1280], ['dark', 'dark', 1280], ['phone', 'light', 390]]) {
     await page.evaluate(theme => document.documentElement.classList.toggle('dark', theme === 'dark'), theme);
     await page.setViewportSize({ width, height: 900 });
@@ -95,6 +121,21 @@ try {
   assert.equal(await page.getByRole('alert').innerText(), saveFailure);
   assert.equal(saved.provider, 'auto', 'a rejected save keeps the previous setting');
   if (output) await page.screenshot({ path: join(output, 'web-search-invalid-server.png'), fullPage: true, animations: 'disabled' });
+  // A refused address isn't a newer save: the corrected one saves at once.
+  saveFailure = null;
+  await page.getByRole('textbox', { name: 'Server address' }).fill('https://search.example.test/');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByRole('alert').waitFor({ state: 'detached' });
+  assert.equal(saved.serverUrl, 'https://search.example.test/');
+  // Replacing the key of a provider that already has one is not a newer save either.
+  saved = { provider: 'brave', serverUrl: null, hasApiKey: true };
+  await page.reload();
+  await page.getByLabel('API key', { exact: true }).fill('replacement');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await liveToastWith(page, 'Web search settings saved.');
+  assert.equal(writes.at(-1).apiKey, 'replacement');
+  assert.equal(await page.getByRole('alert').count(), 0);
+  saved = { provider: 'auto', serverUrl: null, hasApiKey: false };
   await page.reload();
   await provider.filter({ hasText: 'Automatic' }).waitFor();
   await page.evaluate(() => history.pushState({}, '', '#settings/web-search?control=provider'));

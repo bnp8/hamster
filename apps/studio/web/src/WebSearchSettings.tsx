@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { request } from './api';
+import { ApiError, request } from './api';
 import { isAccessRefusal, userMessage } from './api-errors.mjs';
 import { Field, Choice, formClass } from './admin/AdminControls';
 import { PanelContentHeader } from './components/PanelContentHeader';
@@ -11,7 +11,7 @@ import { LoadingPulse } from './components/LoadingPulse';
 
 import { effectiveHash, subscribeNavigation } from './navigation.mjs';
 import { settingsPageFromHash } from './settings-route';
-import { useSettingsPage } from './useSettingsPage';
+import { useSettingsPage, type SettingEntry } from './useSettingsPage';
 
 function linkedControl() {
   const hash = effectiveHash();
@@ -28,11 +28,18 @@ const providers = [
   { id: 'tavily', name: 'Tavily' }, { id: 'exa', name: 'Exa' },
   { id: 'searxng', name: 'SearXNG' },
 ];
+function savedSettings(entries?: SettingEntry[]): Settings {
+  const value = (key: string) => entries?.find(entry => entry.key === `web-search/${key}`)?.value;
+  const [provider, server, key] = [value('provider'), value('server-address'), value('api-key')];
+  return { provider: typeof provider === 'string' ? provider : 'auto', serverUrl: typeof server === 'string' ? server : null, hasApiKey: typeof key === 'object' && !!key?.present };
+}
 export function WebSearchSettings() {
   const { query, replaceValue } = useSettingsPage('instance', 'current', 'web-search');
   const [draftProvider, setProvider] = useState<string | null>(null);
   const [draftServer, setServer] = useState<string | null>(null);
   const [key, setKey] = useState('');
+  // The saved settings the draft started from; a later read never moves them, so the save can tell they changed.
+  const [startedFrom, setStartedFrom] = useState<Settings | null>(null);
   const [error, setError] = useState('');
   const [saveRefused, setRefused] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -66,20 +73,33 @@ export function WebSearchSettings() {
   }, [control, focused, showForm, provider]);
   const needsKey = ['brave', 'tavily', 'exa'].includes(provider);
   const retainedKey = savedProvider === provider && typeof keyPresence === 'object' && keyPresence?.present;
+  function startDraft() {
+    setStartedFrom(current => current ?? savedSettings(entries));
+    setProvider(current => current ?? provider);
+    setServer(current => current ?? server);
+  }
   async function save(event: React.FormEvent) {
     event.preventDefault();
     if (busy || !showForm) return;
-    setBusy(true); setError('');
+    setBusy(true); setError(''); startDraft();
     try {
-      const saved = await request<Settings>(endpoint, { method: 'PUT', body: JSON.stringify({ provider, serverUrl: provider === 'searxng' ? server : null, apiKey: key || null }) });
+      const saved = await request<Settings>(endpoint, { method: 'PUT', body: JSON.stringify({ provider, serverUrl: provider === 'searxng' ? server : null, apiKey: key || null, expected: startedFrom ?? savedSettings(entries) }) });
       await replaceValue('web-search/provider', saved.provider);
       await replaceValue('web-search/server-address', saved.serverUrl);
       await replaceValue('web-search/api-key', { present: saved.hasApiKey });
-      setProvider(null); setServer(null); setKey('');
+      setProvider(null); setServer(null); setKey(''); setStartedFrom(null);
       toast.success('Web search settings saved.', { id: 'settings:web-search' });
     } catch (failure) {
       setError(userMessage(failure));
       if (isAccessRefusal(failure)) setRefused(true);
+      if (failure instanceof ApiError && failure.status === 409) {
+        const { data, isError } = await query.refetch();
+        if (!isError && data) {
+          const now = savedSettings(data.entries);
+          setStartedFrom(now);
+          setError(`These settings changed after you opened this page. The saved provider is now ${providers.find(item => item.id === now.provider)?.name ?? now.provider}. Save again to replace it with yours.`);
+        }
+      }
     } finally { setBusy(false); }
   }
   return <section className="grid min-w-0 gap-5" aria-label="Web search">
@@ -89,10 +109,10 @@ export function WebSearchSettings() {
       <SettingsNote>Choose how Chief and coding agents search the web. They can still read public links when search is off.</SettingsNote>
       <form className={formClass} onSubmit={save} aria-describedby={error ? 'web-search-error' : undefined}>
         <fieldset disabled={busy} className="grid min-w-0 gap-4">
-          <Choice label="Provider" triggerRef={providerControl} value={provider} items={providers} onValueChange={value => { setProvider(value); setKey(''); }} />
+          <Choice label="Provider" triggerRef={providerControl} value={provider} items={providers} onValueChange={value => { startDraft(); setProvider(value); setKey(''); }} />
           {provider === 'auto' && <p className="text-muted-foreground">Claude, GPT and models on OpenRouter use their search automatically, billed with the model. For other models, choose a provider. The model’s provider handles page access and citations without Hamster’s link and address checks.</p>}
-          {needsKey && <Field label="API key"><Input ref={keyInput} type="password" autoComplete="new-password" value={key} onChange={event => { setKey(event.target.value); }} required={!retainedKey} placeholder={retainedKey ? 'Saved · enter a new key to replace' : 'Enter API key'} /></Field>}
-          {provider === 'searxng' && <Field label="Server address"><Input ref={serverInput} type="url" value={server} onChange={event => { setServer(event.target.value); }} required placeholder="https://search.example.com" /></Field>}
+          {needsKey && <Field label="API key"><Input ref={keyInput} type="password" autoComplete="new-password" value={key} onChange={event => { startDraft(); setKey(event.target.value); }} required={!retainedKey} placeholder={retainedKey ? 'Saved · enter a new key to replace' : 'Enter API key'} /></Field>}
+          {provider === 'searxng' && <Field label="Server address"><Input ref={serverInput} type="url" value={server} onChange={event => { startDraft(); setServer(event.target.value); }} required placeholder="https://search.example.com" /></Field>}
         </fieldset>
         {error && <p id="web-search-error" role="alert" className="text-destructive">{error}</p>}
         <SettingsActions busy={busy} />
