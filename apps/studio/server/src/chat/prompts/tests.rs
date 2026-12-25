@@ -3138,6 +3138,73 @@ fn unawaited_proposal_creates_no_item_or_notice_and_settlement_still_closes() {
     }
 }
 
+/// A stopped delivery's question leaves `/hamster pending`, and its card says it's no longer open.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_stopped_deliverys_question_leaves_pending() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("chat_stopped_question", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let bob = events::member(&state, "Bob").await?;
+        let install = app(&pool, &bob).await?;
+        link(&pool, install, "U1", &bob).await?;
+        let thread = Uuid::new_v4();
+        let update = |change: &str| {
+            json!({"eventId": format!("evt_{change}"), "name": "thread.updated", "data": {
+                "change": change, "threadId": thread, "questions": []}})
+        };
+        for (target, words) in [(thread, "Which file?"), (Uuid::new_v4(), "Which color?")] {
+            let asked = Item {
+                kind: "thread_question",
+                target,
+                request: "q".into(),
+                detail: json!({"text": words, "card": {"title": words}}),
+            };
+            insert(&pool, install, "U1", &asked).await?;
+        }
+        sqlx::query("INSERT INTO chat_prompts(id,install_id,external_user_id,kind,target_id,request_id,detail) VALUES($1,$2,'U1','approval',$3,'change','{\"text\":\"Merge the fix\"}')")
+            .bind(Uuid::new_v4())
+            .bind(install)
+            .bind(thread)
+            .execute(&pool)
+            .await?;
+        let subscription = chat_subscription(&bob);
+        for change in ["blocked", "failed", "completed"] {
+            record(&state, &subscription, &update(change).to_string()).await?;
+            assert_eq!(waiting(&state, install, "U1", &bob).await?.total, 3, "{change}");
+        }
+
+        record(&state, &subscription, &update("stopped").to_string()).await?;
+        let left = waiting(&state, install, "U1", &bob).await?;
+        assert_eq!(left.total, 2, "{}", left.text);
+        for kept in ["Which color?", "Merge the fix"] {
+            assert!(left.text.contains(kept), "{}", left.text);
+        }
+        let detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM chat_prompts WHERE target_id=$1 AND state='closed'",
+        )
+        .bind(thread)
+        .fetch_one(&pool)
+        .await?;
+        let (text, _) = super::super::slack::outcome_blocks("Which file?", &detail);
+        println!("stopped question card: {text}");
+        assert!(
+            text.contains("No longer open") && !text.contains("Answered"),
+            "{text}"
+        );
+        // Work picked up again on the thread asks anew.
+        let again = Item {
+            kind: "thread_question",
+            target: thread,
+            request: "q2".into(),
+            detail: json!({"text": "Which folder?"}),
+        };
+        insert(&pool, install, "U1", &again).await?;
+        assert_eq!(waiting(&state, install, "U1", &bob).await?.total, 3);
+        Ok(())
+    })
+    .await
+}
+
 fn direct_message(message: Uuid) -> Value {
     json!({"name": "message.updated", "eventId": "evt_msg", "data": {
         "change": "received", "messageId": message, "summary": "Hello",

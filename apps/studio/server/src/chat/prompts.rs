@@ -1011,6 +1011,10 @@ pub(crate) fn settles(event: &Value) -> Vec<(&'static str, Uuid, Option<Vec<Stri
                         .collect();
                     closed.push(("thread_question", thread, Some(open)));
                 }
+                // Nobody can answer a stopped delivery's question.
+                if change == "stopped" {
+                    closed.push(("thread_question", thread, None));
+                }
                 if matches!(change, "approved" | "merged" | "rejected") {
                     closed.push(("approval", thread, None));
                 }
@@ -1064,6 +1068,7 @@ pub(crate) fn elsewhere(event: &Value) -> Value {
             Some("approved") => outcome["answer"] = json!("Approved"),
             Some("merged") => outcome["answer"] = json!("Approved · merged"),
             Some("rejected") => outcome["answer"] = json!("Rejected"),
+            Some("stopped") => outcome["note"] = json!("No longer open."),
             _ => {}
         }
     }
