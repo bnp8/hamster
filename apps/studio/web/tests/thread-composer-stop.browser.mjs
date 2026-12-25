@@ -203,7 +203,7 @@ try {
     await expectFocusReturned('Escape returns focus to the stop button');
     await stop.click();
     await confirmation.waitFor();
-    await page.locator('.detail-pane .messages').click({ position: { x: 4, y: 4 } });
+    await page.locator('.detail-pane .messages').click({ position: { x: 40, y: 4 } });
     await expectConfirmationClosed('An outside click closes the confirmation');
   });
   assert.equal(await input.inputValue(), '', 'Escape and outside click preserve draft');
@@ -429,7 +429,7 @@ try {
       await confirmation.waitFor({ state: 'detached' });
       await triggerFocused();
       await openHeaderStop();
-      await page.locator('.detail-pane .messages').click({ position: { x: 4, y: 4 } });
+      await page.locator('.detail-pane .messages').click({ position: { x: 40, y: 4 } });
       await confirmation.waitFor({ state: 'detached' });
       await triggerFocused();
       continue;
@@ -629,6 +629,12 @@ try {
     return reconcileConversations([], [summary]).find(node => node.object?.kind === 'artifact')?.id;
   }, { ...withDocument, records: { ...withDocument.records, artifacts: [artifactSummary] } });
   assert.ok(documentNode, 'The document has its own conversation');
+  // The document itself opens beside its conversation, from the project's knowledge.
+  await page.route('**/api/v1/projects/*/knowledge/documents/*', route => route.fulfill({ json: {
+    revision: 'k1', head: 'k1', canDecide: false, canEdit: false, thread: { id: threadId, title: withDocument.title },
+    document: { id: artifact.documentId, path: 'specs/spec-document.md', revision: 'k1', title: artifact.title, type: artifact.kind, standing: 'reference', content: '# Spec document\n\nSpec body' },
+    history: [], receipts: [], links: { outgoing: [], backlinks: [], unresolved: [] }, sharedWith: [],
+  } }));
   await page.goto('about:blank');
   await page.goto(`${fixture.base}#thread=${encodeURIComponent(documentNode)}`);
   await page.locator('.detail-pane form.chat-composer').waitFor();
