@@ -73,6 +73,50 @@ async fn postgres_a_person_who_begins_to_write_wakes_the_workspace_once() -> any
     .await
 }
 
+/// The page of an archived project may still be open in a tab. Writing there asks for a wake that
+/// must not start anything; after a restore it wakes the workspace again.
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real Pg, no harness reachable; no model calls"]
+async fn postgres_writing_in_an_archived_project_wakes_nothing() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("wake_archived", |pool| async move {
+        let asked = asked(pool).await?;
+        let (owner, cookie) = (asked.owner, asked.owner_cookie.as_str());
+        let [in_thread, to_chief] = asked.fields();
+        let archive = |archived: bool| {
+            sqlx::query("UPDATE projects SET archived_at=CASE WHEN $2 THEN now() END WHERE id=$1")
+                .bind(asked.project)
+                .bind(archived)
+                .execute(&asked.state.pool)
+        };
+
+        archive(true).await?;
+        for phase in ["suspended", "stopping", "idle"] {
+            let before = asked.workspace(phase, None).await?;
+            // Nobody may write in its threads. Chief's own page is open to whoever may read the
+            // project, which stays readable: there the wake itself leaves the workspace alone.
+            for (path, expected) in [
+                (&in_thread, StatusCode::FORBIDDEN),
+                (&to_chief, StatusCode::NO_CONTENT),
+            ] {
+                let answer = asked.begins_to_write(owner, cookie, path).await?;
+                assert_eq!(answer, expected, "{path}: {phase}");
+                assert_eq!(asked.workspace_row().await?, before, "{path}: {phase}");
+            }
+        }
+
+        archive(false).await?;
+        for path in [&in_thread, &to_chief] {
+            asked.workspace("suspended", None).await?;
+            let answer = asked.begins_to_write(owner, cookie, path).await?;
+            assert_eq!(answer, StatusCode::NO_CONTENT, "{path}: restored");
+            let woken = asked.workspace_row().await?;
+            assert!(!woken["wake_requested_at"].is_null(), "{path}: restored");
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 #[ignore = "isolated TEST_DATABASE_URL; real Pg, no harness reachable; no model calls"]
 async fn postgres_a_person_who_may_not_write_to_chief_cannot_wake_the_workspace()
