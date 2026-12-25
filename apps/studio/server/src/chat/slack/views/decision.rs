@@ -105,12 +105,11 @@ pub(super) async fn form(
     if doc["standing"] != "proposed" {
         return Ok(notice(CHANGED));
     }
-    if !knowledge_files::can_approve(state, grant.actor_id, grant.org_id, project, document).await?
-    {
-        // Home lists a proposal to everyone it names, and one who can't decide may still read it.
-        if raw["view"]["type"] == "home" {
-            return home::review::decision_review(state, &grant, document, revision).await;
-        }
+    let decides =
+        knowledge_files::can_approve(state, grant.actor_id, grant.org_id, project, document)
+            .await?;
+    // Home lists a proposal to everyone it names, and one who can't decide may still read it.
+    if !decides && raw["view"]["type"] != "home" {
         return Err(AppError::Forbidden);
     }
     // An unrelated publication can advance the project head without changing this proposal.
@@ -125,6 +124,9 @@ pub(super) async fn form(
         if reviewed["document"]["content"] != doc["content"] {
             return Ok(notice(CHANGED));
         }
+    }
+    if !decides {
+        return home::review::decision_review(state, &grant, document, revision).await;
     }
     // Keep the reviewed revision so acceptance also checks any document it replaces.
     let mut blocks = vec![section(word(&doc["title"]).unwrap_or("Proposal"))];

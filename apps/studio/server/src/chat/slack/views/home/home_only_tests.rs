@@ -564,6 +564,29 @@ async fn postgres_a_decision_someone_cannot_make_opens_to_read() -> anyhow::Resu
                 assert_eq!(shown.get("submit").is_some(), decides, "{user}: {shown}");
             }
         }
+        // A card in a direct message still refuses someone who can't decide.
+        let prompt = Uuid::new_v4();
+        sqlx::query("INSERT INTO chat_prompts(id,install_id,external_user_id,kind,target_id,request_id,conversation_id,message_ts) VALUES($1,$2,'U2','proposal',$3,$4,'D1','1.0')")
+            .bind(prompt).bind(install.id).bind(doc).bind(revision).execute(&pool).await?;
+        let card = json!({"team":{"id":"T1"},"channel":{"id":"D1"},"message":{"ts":"1.0"},
+            "actions":[{"value":format!("{prompt}:{revision}")}]});
+        let refused = super::super::load(&state, &install, "U2", super::super::CARD, &card).await;
+        assert!(matches!(refused, Err(AppError::Forbidden)), "{refused:?}");
+        // A proposal that changed since Home listed it says so to both of them.
+        events::knowledge(&state, &editor, "knowledge.revise", json!({
+            "id":doc, "revision":revision, "operationId":"revise-read",
+            "content":"---\ntype: Decision\ntitle: Another dashboard\nsupabuild:\n  status: proposed\n---\nA new choice.\n"
+        }))
+        .await?;
+        for (user, who) in [("U1", &decider), ("U2", &editor)] {
+            let raw = json!({"team":{"id":"T1"},
+                "view":{"type":"home","private_metadata":
+                    json!({"connection":who.id,"project":who.project_id}).to_string()},
+                "actions":[{"action_id":super::super::REVIEW,
+                    "value":format!("{}:{doc}:{revision}", who.project_id)}]});
+            let shown = super::super::load(&state, &install, user, super::super::REVIEW, &raw).await?;
+            assert!(shown.to_string().contains("This proposal changed"), "{user}: {shown}");
+        }
         Ok(())
     })
     .await
