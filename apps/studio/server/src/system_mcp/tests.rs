@@ -7065,6 +7065,23 @@ async fn postgres_project_settings_show_each_project_page() -> anyhow::Result<()
             anyhow::Ok(sqlx::query_scalar::<_, uuid::Uuid>("SELECT id FROM our_git_repositories WHERE project_id=$1 AND selected ORDER BY full_name")
                 .bind(project).fetch_all(&pool).await?)
         };
+        // While the project uses GitHub repositories, selecting one here would switch it off them.
+        sqlx::query("INSERT INTO project_repositories(project_id,org_id,installation_id,repository_id,full_name,default_branch,added_by) VALUES($1,$2,71,9002,'fixture-owner/in-use','main',$3)")
+            .bind(project).bind(org).bind(owner.actor_id).execute(&pool).await?;
+        let on_github = connection.call("read", "settings/project/source", None).await?;
+        assert_eq!(on_github["value"]["provider"], "github", "{on_github}");
+        assert!(on_github.get("changes").is_none(), "the switch stays with the person: {on_github}");
+        for form in [json!({"repositoryId": ours[0]}), json!({"repositoryIds": [ours[0]]})] {
+            let refused = connection.call("update", "settings/project/source/our-git", Some(&form.to_string())).await?;
+            assert_eq!(refused["error"]["code"], "conflict", "{refused}");
+        }
+        assert_eq!(selected().await?, Vec::<uuid::Uuid>::new());
+        // A project already on Built-in Git keeps the change, even with GitHub repositories left from before.
+        sqlx::query("UPDATE our_git_repositories SET selected=true WHERE id=$1").bind(ours[0]).execute(&pool).await?;
+        let switched = connection.call("read", "settings/project/source", None).await?;
+        assert_eq!((&switched["value"]["provider"], &switched["changes"]), (&json!("our_git"), &json!(["source/our-git"])), "{switched}");
+        sqlx::query("UPDATE our_git_repositories SET selected=false WHERE id=$1").bind(ours[0]).execute(&pool).await?;
+        sqlx::query("DELETE FROM project_repositories WHERE project_id=$1").bind(project).execute(&pool).await?;
         let added = connection.call("update", "settings/project/source/our-git", Some(&json!({"repositoryId": ours[0]}).to_string())).await?;
         assert_eq!(added["changed"], true, "{added}");
         assert_eq!(selected().await?, vec![ours[0]]);

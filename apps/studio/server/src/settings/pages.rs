@@ -166,8 +166,15 @@ fn github_accounts_shown(read: &Value) -> bool {
 }
 
 /// The Built-in Git picker shows while Built-in Git is available and the project has repositories in it.
+/// Saving it while the project uses GitHub repositories switches the project off them, which the
+/// page warns about, so that stays with the person.
 fn our_git_selectable(read: &Value) -> bool {
+    let uses_github = read["provider"] == "github"
+        && read["repositories"]
+            .as_array()
+            .is_some_and(|repositories| !repositories.is_empty());
     read["ourGitAvailable"] == true
+        && !uses_github
         && read["ourGitRepositories"]
             .as_array()
             .is_some_and(|repositories| !repositories.is_empty())
@@ -3331,7 +3338,7 @@ fn stays_with_person(origin: &str, page: &Page, value: &Value) -> Option<String>
             "This is the current month; the page shows earlier ones. When billed is false this instance shows no costs, and decisions is only what the chat bot spent deciding whether to answer, not all AI use."
         }
         (Scope::Project, "source") => {
-            "Choose GitHub repositories with update source/repositories. The older source/export paths refuse when the project has more than one repository; the changes here name one. Done on the page: turning on two-way sync, importing the other host's commits, adding a Built-in Git repository this project doesn't have, finishing an unfinished one, importing a repository, connecting or replacing an export, and force sync."
+            "Choose GitHub repositories with update source/repositories. The older source/export paths refuse when the project has more than one repository; the changes here name one. Done on the page: switching a project from GitHub to Built-in Git, turning on two-way sync, importing the other host's commits, adding a Built-in Git repository this project doesn't have, finishing an unfinished one, importing a repository, connecting or replacing an export, and force sync."
         }
         (Scope::Project, "telemetry") => {
             "handoff-off stops Chief analyzing new incidents; start-work only stops it starting a sandbox for them. Done on the page: turning on the hand-off, Start work or GitHub intake, changing GitHub issue intake routes, adding an application, and storing a new application's token, which is shown once. Revoke an application with update signals/credentials/<credentialId>/revocation."
