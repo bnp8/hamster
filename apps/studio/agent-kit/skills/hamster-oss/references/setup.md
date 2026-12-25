@@ -54,9 +54,10 @@ them at all in testing (its `/hooks` view listed only the user's own hooks). Cod
 the developer to trust new hooks once: at the next interactive session it shows "Hooks
 need review"; they choose Review hooks and press `t` to trust each (or Trust all), or
 open `/hooks` later. Until then Codex does not run them. Codex keeps each approval in
-`~/.codex/config.toml` (a `trusted_hash` under `[hooks.state]`) while the hook's command
-stays the same, and the kit's command names its `current` folder, so an update needs no
-new approval. Where the hooks do not run, run the session-start steps of this skill
+`~/.codex/config.toml` (a `trusted_hash` under `[hooks.state]`) while the hook
+stays the same. The kit's command names its `current` folder, so an update needs a new
+approval only when it changes the hooks themselves; until then Codex skips the new or
+changed ones. Where the hooks do not run, run the session-start steps of this skill
 yourself at the start and the close-out check before you end.
 
 ## The agent kit
