@@ -60,7 +60,7 @@ function NextStep({ project, text, note }: { project: string; text: string; note
 function VerdictMode({ project, enforce }: { project: string; enforce: boolean }) {
   return <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
     {enforce ? 'The contract must pass before this change can merge.' : 'Verdict checks do not block a merge.'}
-    <a className={link} href={variables(project)}>Manage in Verdict settings</a>
+    <a className={link} href={variables(project)}>Open project variables</a>
   </p>;
 }
 
