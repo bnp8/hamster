@@ -20,6 +20,10 @@ use uuid::Uuid;
 pub(in crate::chat) const KIND: &str = "delivery_review";
 pub(super) const APPROVE: &str = "delivery_approve";
 pub(super) const REQUEST: &str = "delivery_request_changes";
+/// Said before a change's link when nothing tells whether its merge went through. Slack Home
+/// says the same.
+pub(in crate::chat) const MERGE_UNCONFIRMED: &str =
+    "Hamster couldn't confirm the merge. Check the change";
 const STOP: &str = "delivery_stop";
 const RETRY: &str = "delivery_retry";
 const SUBMIT: &str = "delivery_submit";
@@ -938,6 +942,7 @@ async fn submit(
     request: &Interaction,
     checked: Checked,
     note: Option<&str>,
+    url: &str,
 ) -> AppResult<std::borrow::Cow<'static, str>> {
     let Checked {
         grant,
@@ -962,11 +967,14 @@ async fn submit(
         )
         .await?;
         return Ok(match receipt["state"].as_str() {
-            Some("merged") => "The change merged.",
-            Some("approved") => "The change is approved.",
-            _ => "The change did not merge. Check the full change for the latest status.",
-        }
-        .into());
+            Some("merged") => "The change merged.".into(),
+            Some("approved") => "The change is approved.".into(),
+            Some("held") => format!(
+                "The change did not merge. Check the full change for the latest status: {url}"
+            )
+            .into(),
+            _ => format!("{MERGE_UNCONFIRMED}: {url}").into(),
+        });
     }
     let Some(note) = note.filter(|s| !s.trim().is_empty() && s.chars().count() <= 1500) else {
         return Ok("Enter a short note about what should change.".into());
@@ -995,18 +1003,25 @@ async fn submit(
     .into())
 }
 
-fn refusal(error: &AppError) -> &'static str {
-    match error {
+/// `url` is the change's link, once the person was shown to be allowed to read it.
+fn refusal(error: &AppError, approve: bool, url: Option<&str>) -> String {
+    let said = match error {
         AppError::Forbidden | AppError::Unauthorized => {
-            "You need a linked account with permission to take this action."
+            return "You need a linked account with permission to take this action.".into();
         }
         AppError::Conflict(_) | AppError::NotFound => {
-            "This review is no longer available. Check the latest card before continuing."
+            return "This review is no longer available. Check the latest card before continuing."
+                .into();
         }
         AppError::ConflictWithRecovery { .. } => {
-            "I couldn't approve this change. Open the full change to see why."
+            "I couldn't approve this change. Open the full change to see why"
         }
-        _ => "I couldn't confirm the result. Check the full change before trying again.",
+        _ if approve && url.is_some() => MERGE_UNCONFIRMED,
+        _ => "I couldn't confirm the result. Check the full change before trying again",
+    };
+    match url {
+        Some(url) => format!("{said}: {url}"),
+        None => format!("{said}."),
     }
 }
 
@@ -1410,25 +1425,34 @@ pub(in crate::chat) async fn handle(
                 };
                 modal(&bound, &checked.detail, state.config.origin(), &url)?
             }
-            Err(error) => notice(refusal(&error)),
+            Err(error) => notice(&refusal(&error, request.approve, None)),
         };
         slack::api::views_update(&install.token, &view_id, view).await?;
     } else if request.actor.is_some() {
+        let mut url = None;
         let outcome = match check(state, install, &request, team).await {
             Ok(checked) => {
-                submit(state, install, &request, checked, words(&envelope["note"])).await
+                let url = url.insert(links::change(
+                    state.config.origin(),
+                    checked.grant.project_id,
+                    &checked.version.change,
+                ));
+                let note = words(&envelope["note"]);
+                submit(state, install, &request, checked, note, url).await
             }
             Err(error) => Err(error),
         };
         // A merge that did not happen or a missing note is not a decision.
         let decided = matches!(&outcome, Ok(text)
-            if !text.starts_with("The change did not merge") && !text.starts_with("Enter a short note"));
+            if !text.starts_with("The change did not merge")
+                && !text.starts_with(MERGE_UNCONFIRMED)
+                && !text.starts_with("Enter a short note"));
         if decided && let Err(error) = shrink(&state.pool, install, &request).await {
             tracing::warn!(%error, "decided review message kept its actions");
         }
         let text = outcome.unwrap_or_else(|error| {
             tracing::warn!(%error,"delivery review was not confirmed");
-            refusal(&error).into()
+            refusal(&error, request.approve, url.as_deref()).into()
         });
         // A failed private receipt must not replay a completed review.
         if let Err(error) = slack::api::post_private(
@@ -1691,6 +1715,50 @@ mod tests {
                     "https://foundry.tryhamster.com/threads/1"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_refused_or_unclear_approval_links_its_change() {
+        let refused = AppError::ConflictWithRecovery {
+            message: "The contract must pass.".into(),
+            recovery: "Run it again.".into(),
+        };
+        let unclear = AppError::from(anyhow::anyhow!("db"));
+        let url = Some("https://h/c/1");
+        for (error, approve, url, said) in [
+            (
+                &refused,
+                true,
+                url,
+                "I couldn't approve this change. Open the full change to see why: https://h/c/1",
+            ),
+            (
+                &refused,
+                true,
+                None,
+                "I couldn't approve this change. Open the full change to see why.",
+            ),
+            (
+                &unclear,
+                true,
+                url,
+                "Hamster couldn't confirm the merge. Check the change: https://h/c/1",
+            ),
+            (
+                &unclear,
+                false,
+                url,
+                "I couldn't confirm the result. Check the full change before trying again: https://h/c/1",
+            ),
+            (
+                &unclear,
+                true,
+                None,
+                "I couldn't confirm the result. Check the full change before trying again.",
+            ),
+        ] {
+            assert_eq!(refusal(error, approve, url), said);
         }
     }
 
