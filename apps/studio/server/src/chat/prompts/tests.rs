@@ -2462,6 +2462,12 @@ fn the_digest_opens_the_message_rather_than_the_home_page() {
         let shown = summary_link("1 waits".into(), &open, 1, actions);
         assert_eq!(shown, ("1 waits".to_owned(), false));
     }
+    // One message on a thread is enough for a link, wherever it is in the list.
+    let mixed = vec![loose[0].clone(), messages[0].clone()];
+    assert_eq!(
+        summary_open("https://hamster.example", &mixed),
+        "https://hamster.example/threads/t1?message=m1"
+    );
     // Questions and reviews can wait with no message at all: those open Hamster itself.
     assert_eq!(
         summary_open("https://hamster.example/", &[]),
