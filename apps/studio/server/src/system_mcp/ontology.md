@@ -1324,7 +1324,8 @@ that turn and wait for the person's answer before introducing code setup or loca
 | `not_configured` | An operator has to install or configure something on this installation | Do not retry. Tell the person once, and continue the setup that remains. |
 | `workspace_start_failed` | Chief's workspace could not start; this synchronous request was not queued | Do not retry the call. Tell the person what it says: an operator must restore it, or they can ask again. |
 | `rate_limited` | Too many `create feedback/hamster` reports of one kind in the last hour | For your own tool trouble, carry on without sending more for now; for the person's words, tell them it was not recorded and they can send it again later. |
-| `forbidden` / `unauthorized` | Not yours to do, or the sign-in expired | Sign in again. This connection reaches only the projects `read projects` lists. A connection lasts 30 days and does not renew; `read /` gives `connection.expiresAt`. |
+| `forbidden` | Not yours to do | Follow `recovery`, not a new sign-in. This connection reaches only the projects `read projects` lists. |
+| `unauthorized` | The sign-in expired | Sign in again. It lasts 30 days and does not renew; `read /` gives `connection.expiresAt`. |
 | `unavailable` / `internal` | {productName} couldn't complete the call | Retry with the same path, key and body. |
 
 

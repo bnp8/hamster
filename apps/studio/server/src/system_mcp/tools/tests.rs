@@ -3307,6 +3307,16 @@ fn studio_refusals_become_tool_errors_in_path_terms() {
             "{next}"
         );
     }
+    let errors = section("Errors");
+    for (code, says) in [
+        ("forbidden", "not a new sign-in"),
+        ("unauthorized", "| Sign in again."),
+    ] {
+        let row = errors
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{code}` |")));
+        assert!(row.is_some_and(|row| row.contains(says)), "{code}: {row:?}");
+    }
     // A call refused on the thread owner's side is the thread's state: a conflict that names
     // the lapse, or unavailable to retry, never the caller's sign-in and its reconnect step.
     let retry = call(
