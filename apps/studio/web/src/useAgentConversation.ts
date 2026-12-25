@@ -12,7 +12,9 @@ import type { PageAgent } from "./agent-intelligence";
  * until the next turn starts. A refused read or stream (401, 403, 404) replaces the
  * messages with `refusal` and stops reading. Any other failed read or stream shows nothing: the
  * 3 s read retries, and the messages already shown stay. `agent` is what the thread page's own
- * repeated read says about an agent: while that one sleeps, this reads no more than it must. */
+ * repeated read says about an agent: while that one sleeps, this reads no more than it must.
+ * `expectMessage` is called before a message is sent to this conversation, and what it returns
+ * once Chief took it, so its answer shows without waiting for the next repeated read. */
 export function useAgentConversation(id?:string,agent?:PageAgent){
  const [messages,setMessages]=useState<AgentMessage[]>([]);
  const [loaded,setLoaded]=useState(false);
@@ -57,5 +59,6 @@ export function useAgentConversation(id?:string,agent?:PageAgent){
  // After the effect above, so a new conversation is told too. Another conversation's agent says nothing here.
  const known=agent&&agent.id===id?agent:undefined;
  useEffect(()=>{session.current?.setAgent(known);},[id,known?.live,known?.storedThrough]);
- return {messages,loaded,failedTurn,failedReason,refusal,hasOlder:before!=="",loadOlder:()=>loadOlder.current()};
+ const expectMessage=():(()=>void)=>session.current?.expectMessage()??(()=>{});
+ return {messages,loaded,failedTurn,failedReason,refusal,hasOlder:before!=="",loadOlder:()=>loadOlder.current(),expectMessage};
 }

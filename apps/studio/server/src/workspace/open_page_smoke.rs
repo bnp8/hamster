@@ -109,6 +109,40 @@ impl Asked {
         json!({"id":self.conversation,"live":true,"storedThrough":null})
     }
 
+    /// Studio ends the session Chief answered in. Until the next one exists, the conversation
+    /// names none.
+    async fn end_session(&self) -> anyhow::Result<()> {
+        sqlx::query("UPDATE conversation_sessions SET state='ended',ended_reason='sandbox_replaced',ended_at=now() WHERE conversation_id=$1")
+            .bind(self.conversation)
+            .execute(&self.state.pool)
+            .await?;
+        sqlx::query("UPDATE agent_conversations SET harness_session_id=NULL WHERE id=$1")
+            .bind(self.conversation)
+            .execute(&self.state.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The conversation goes on in the session `next`, which the agent holds.
+    async fn next_session(&self, agent: &Harness, next: &str) -> anyhow::Result<()> {
+        agent
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(next.to_owned(), vec![]);
+        sqlx::query("UPDATE agent_conversations SET harness_session_id=$2 WHERE id=$1")
+            .bind(self.conversation)
+            .bind(next)
+            .execute(&self.state.pool)
+            .await?;
+        sqlx::query("INSERT INTO conversation_sessions(conversation_id,generation,harness_session_id,state) VALUES($1,2,$2,'active')")
+            .bind(self.conversation)
+            .bind(next)
+            .execute(&self.state.pool)
+            .await?;
+        Ok(())
+    }
+
     /// A question of Chief's that Studio copied while the workspace was awake.
     async fn question(&self) -> anyhow::Result<()> {
         sqlx::query("INSERT INTO intelligence_native_inputs(id,org_id,conversation_id,session_id,input_request_id,input_event_id,delivery_ids,respondent_id,target_id,target_version,audience,policy_revision,native_request,source_snapshot) SELECT $1,r.org_id,$2,'chief-session','names','chief-session:names','{}',$3,r.id,r.version,ARRAY[$3]::uuid[],o.auth_revision,$4,'[]' FROM resources r JOIN organizations o ON o.id=r.org_id WHERE r.id=$5")
@@ -282,6 +316,137 @@ async fn postgres_a_stream_opened_while_awake_ends_when_the_workspace_sleeps() -
         let (status, body) = asked.get(&asked.stream_path(), &asked.owner_cookie).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.contains("One more thing."), "{body}");
+        server.abort();
+        Ok(())
+    })
+    .await
+}
+
+/// Longer than the pause after which Studio checks a quiet stream.
+const QUIET: Duration = Duration::from_secs(7);
+const CHECKED: Duration = Duration::from_secs(10);
+
+/// After a wake the next message starts a new session, while the page still holds a stream on the
+/// old one. The agent keeps that stream open, so Studio ends it, and the page finds the answer.
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real Pg and a local stand-in agent; no model calls"]
+async fn postgres_a_stream_ends_when_the_conversation_goes_on_in_a_new_session()
+-> anyhow::Result<()> {
+    studio_db::test_util::isolated("open_page_new_session", |pool| async move {
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let asked = asked(pool.clone()).await?;
+        let (agent, server) = asked.serve_agent().await?;
+        asked.workspace("active", None).await?;
+        sqlx::query("UPDATE team_workspaces SET last_activity_at=now()-interval '10 minutes' WHERE project_id=$1")
+            .bind(asked.project)
+            .execute(&pool)
+            .await?;
+        let before = asked.workspace_row().await?;
+
+        agent.events_only.store(true, Ordering::SeqCst);
+        let (status, body) = asked
+            .open(&asked.stream_path(), &asked.owner_cookie)
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let mut stream = body.into_data_stream();
+        assert_eq!(stream.next().await.expect("the stream opens")?, "\n");
+        assert!(
+            tokio::time::timeout(QUIET, stream.next()).await.is_err(),
+            "a quiet stream on the conversation's session stays open"
+        );
+        asked.end_session().await?;
+        assert!(
+            tokio::time::timeout(QUIET, stream.next()).await.is_err(),
+            "between two sessions there is nothing else to follow"
+        );
+
+        asked.next_session(&agent, "next-session").await?;
+        let last = tokio::time::timeout(CHECKED, stream.next())
+            .await
+            .expect("the stream ends when a new session answers");
+        assert!(last.is_none(), "it ends plainly: {last:?}");
+
+        // The page still names the old session, with its position there.
+        agent.emit(
+            "next-session",
+            json!({"type":"message.completed","meta":{"id":"next"},"data":{"turnId":"turn-1","stepIndex":0,"message":"From the new session."}}),
+        );
+        agent.events_only.store(false, Ordering::SeqCst);
+        let (status, body) = asked.get(&asked.stream_path(), &asked.owner_cookie).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("From the new session."), "{body}");
+        assert_eq!(
+            asked.workspace_row().await?,
+            before,
+            "following neither wakes the workspace nor keeps it awake"
+        );
+        server.abort();
+        Ok(())
+    })
+    .await
+}
+
+/// The old session may still be answering when the conversation has a new one. Its stream stays
+/// until its turn is over: as the stored events say it, and then as the stream itself does.
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real Pg and a local stand-in agent; no model calls"]
+async fn postgres_a_stream_stays_while_its_replaced_session_still_answers() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("open_page_last_words", |pool| async move {
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let asked = asked(pool.clone()).await?;
+        let (agent, server) = asked.serve_agent().await?;
+        asked.workspace("active", None).await?;
+        let started =
+            json!({"type":"turn.started","meta":{"id":"started"},"data":{"turnId":"turn-2"}});
+        sqlx::query("INSERT INTO conversation_events(conversation_id,generation,harness_index,event) VALUES($1,1,1,$2)")
+            .bind(asked.conversation)
+            .bind(&started)
+            .execute(&pool)
+            .await?;
+        agent.emit("chief-session", started);
+
+        // The page has read the start of the turn, so the stream begins after it.
+        agent.events_only.store(true, Ordering::SeqCst);
+        let path = asked
+            .stream_path()
+            .replace("startIndex=1", "startIndex=2");
+        let (status, body) = asked.open(&path, &asked.owner_cookie).await?;
+        assert_eq!(status, StatusCode::OK);
+        let mut stream = body.into_data_stream();
+        assert_eq!(stream.next().await.expect("the stream opens")?, "\n");
+        asked.end_session().await?;
+        asked.next_session(&agent, "next-session").await?;
+        assert!(
+            tokio::time::timeout(QUIET, stream.next()).await.is_err(),
+            "a session that thinks for a while still answers"
+        );
+
+        agent.emit(
+            "chief-session",
+            json!({"type":"message.completed","meta":{"id":"last"},"data":{"turnId":"turn-2","stepIndex":0,"message":"The last words."}}),
+        );
+        let words = tokio::time::timeout(CHECKED, stream.next())
+            .await?
+            .expect("the last words arrive")?;
+        assert!(String::from_utf8_lossy(&words).contains("The last words."));
+        assert!(
+            tokio::time::timeout(QUIET, stream.next()).await.is_err(),
+            "its turn is not over yet"
+        );
+
+        // Studio copies nothing more of an ended session: only the stream says that it is over.
+        agent.emit(
+            "chief-session",
+            json!({"type":"turn.completed","meta":{"id":"over"},"data":{"turnId":"turn-2"}}),
+        );
+        let over = tokio::time::timeout(CHECKED, stream.next())
+            .await?
+            .expect("the end of the turn arrives")?;
+        assert!(String::from_utf8_lossy(&over).contains("turn.completed"));
+        let last = tokio::time::timeout(CHECKED, stream.next())
+            .await
+            .expect("then the stream ends");
+        assert!(last.is_none(), "it ends plainly: {last:?}");
         server.abort();
         Ok(())
     })

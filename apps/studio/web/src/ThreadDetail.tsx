@@ -186,7 +186,7 @@ export function Detail({
   togglePin: () => void;
 }) {
   const agentId=(conversation.id===thread.id || (conversation.object && conversation.object.kind!=="artifact"))?thread.conversationId:thread.records.artifacts.find((record)=>record.id===conversation.object?.recordId)?.conversationId||thread.discussions.find((discussion)=>discussion.id===conversation.id)?.conversationId;
-  const {messages:agentMessages,failedTurn,failedReason,refusal:agentRefusal}=useAgentConversation(agentId ?? undefined,agent);
+  const {messages:agentMessages,failedTurn,failedReason,refusal:agentRefusal,expectMessage}=useAgentConversation(agentId ?? undefined,agent);
   const messageArtifacts =
     conversation.id === thread.id
       ? artifactTimeline(conversation.messages, thread.records?.artifacts || [])
@@ -586,7 +586,11 @@ export function Detail({
     if(pending)return;
     setPending(true);
     setRetryUncertain(null);
-    await runAction(() => onRetryMessage(message), {
+    const taken = expectMessage();
+    await runAction(async () => {
+      await onRetryMessage(message);
+      taken();
+    }, {
       toastId: "thread:retry-delivery",
       onUncertain: sentence => setRetryUncertain({ operationId: message.operationId, message: sentence }),
       describe: failure => {
@@ -695,6 +699,7 @@ export function Detail({
       setComposerError({ message: AGENT_TAKES_TEXT_ONLY });
       return;
     }
+    const taken = expectMessage();
     const sent = onMessage(text, files.uploaded);
     if (!sent) return;
     flushSync(() => {
@@ -703,13 +708,14 @@ export function Detail({
       setComposerError(null);
     });
     follow.jumpToLatest("instant");
-    sent.catch(error => failed(error, unsent(error, text.trim())));
+    sent.then(taken, error => failed(error, unsent(error, text.trim())));
   }
   /** What goes back to the field for after sign-in: nothing once the message is in the thread. */
   const unsent = (error: unknown, text: string) => error instanceof ApiError && error.stored ? "" : text;
   function resend() {
     const sentText = outbox.reserved?.value.payload.text ?? "";
-    onResend()?.catch(error => failed(error, unsent(error, sentText)));
+    const taken = expectMessage();
+    onResend()?.then(taken, error => failed(error, unsent(error, sentText)));
   }
   // A pending message reads as its stored copy will: "You", mentions marked. `ownName` groups it with stored messages.
   const ownName = thread.members.find(member => member.id === currentUserId)?.name ?? apiSession()?.user.name ?? "You";

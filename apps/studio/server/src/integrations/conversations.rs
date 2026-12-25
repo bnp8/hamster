@@ -30,6 +30,7 @@ mod admission_tests;
 mod delivery_lock_smoke;
 #[cfg(test)]
 pub(crate) mod fake_harness;
+mod followed;
 pub(crate) mod host_context;
 pub(crate) mod questions;
 pub(crate) mod reader_tool;
@@ -2166,8 +2167,12 @@ async fn active_stream_route(state: &AppState, binding: Option<Uuid>) -> AppResu
     let Some(binding) = binding else {
         return Ok(true);
     };
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM team_delivery_bindings b JOIN team_delivery_environments e ON e.thread_id=b.thread_id AND e.generation=b.generation WHERE b.id=$1 AND b.state='active' AND e.phase IN ('starting','active','suspend_requested','quiesced')) OR EXISTS(SELECT 1 FROM team_workspace_bindings b JOIN team_workspaces w ON w.project_id=b.project_id AND w.generation=b.generation WHERE b.id=$1 AND b.state='active' AND w.phase='active')")
-        .bind(binding).fetch_one(&state.pool).await?)
+    Ok(
+        sqlx::query_scalar(&format!("SELECT {}", followed::BINDING_SERVES))
+            .bind(binding)
+            .fetch_one(&state.pool)
+            .await?,
+    )
 }
 
 /// How often an open conversation stream re-validates session liveness, route
@@ -2303,20 +2308,32 @@ async fn stream(
     }
     let route_binding = conversation.minion.as_ref().map(|route| route.binding);
     // An open thread page asks for nothing else while it has a stream, so it must learn that the
-    // workspace stopped. Chief's own page wakes Chief when its stream ends: there it stays open.
-    let on_thread = conversation.on_thread();
-    let quiet = state.clone();
+    // workspace stopped, or that the conversation goes on in a newer session. Chief's own page
+    // wakes Chief when its stream ends: there it stays open.
+    let followed = conversation
+        .on_thread()
+        .then(|| followed::Followed::new(route_binding, conversation.id, session));
+    let (quiet, lines) = (state.clone(), followed.clone());
     let reachable = move || {
-        let state = quiet.clone();
+        let (state, followed) = (quiet.clone(), followed.clone());
         async move {
-            // A check that could not be made ends nothing; the next one may.
-            !on_thread
-                || active_stream_route(&state, route_binding)
-                    .await
-                    .unwrap_or(true)
+            match followed {
+                // A check that could not be made ends nothing; the next one may.
+                Some(followed) => followed.goes_on(&state).await.unwrap_or(true),
+                None => true,
+            }
         }
     };
-    let chunks = response.bytes_stream().ready_chunks(16);
+    let chunks = response
+        .bytes_stream()
+        .ready_chunks(16)
+        .inspect(move |batch| {
+            if let Some(followed) = &lines {
+                for bytes in batch.iter().flatten() {
+                    followed.read(bytes);
+                }
+            }
+        });
     // Reauthorize open streams at most once per STREAM_REAUTHZ_INTERVAL without
     // resolving or touching the workspace route again.
     let stream = throttle_stream_reauthz(
