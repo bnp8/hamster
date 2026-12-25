@@ -444,12 +444,13 @@ async function incidentClose(width, manager, status) {
 async function investigateOff(width, view) {
   const signal = view === "traces" ? traceId : JSON.stringify([entries.metrics.name, entries.metrics.type, entries.metrics.unit]);
   let handoff = { on: false, canManage: false };
+  let unreadable = false;
   const page = await fixture(width, { manager: true, list: (route, path) => body(route, path === "metrics/series"
     ? { step_seconds: 60, attributes: [], series: [{ label: "queue", points: [{ timestamp, value: 35 }] }] } : { items: [] }) });
   await page.route(`**${base}/handoff`, route => {
     if (route.request().method() === "PUT") handoff = { on: true, operator: false, canManage: true, active: true, stopped: null,
       startWork: false, canStartWork: true, repository: true, turnedOnBy: { id: "viewer", name: "Viewer", at: timestamp } };
-    return body(route, handoff);
+    return unreadable ? body(route, { error: "Signals is unavailable." }, 503) : body(route, handoff);
   });
   try {
     await page.goto(`${origin}#${new URLSearchParams({ signals: "", view, signal })}`);
@@ -464,6 +465,26 @@ async function investigateOff(width, view) {
     await page.getByRole("switch", { name: "Analyze new incidents", exact: true }).click();
     await page.getByText("Running as you.", { exact: true }).waitFor();
     await page.goBack();
+    await investigate.click({ trial: true });
+    const stopped = { on: true, operator: false, active: false, startWork: false, canStartWork: false, repository: true, turnedOnBy: { id: "other", name: "Other", at: timestamp } };
+    for (const [state, says] of [
+      [{ ...stopped, canManage: true, stopped: "connection" }, "Restart “Analyze new incidents” in Telemetry settings."],
+      [{ ...stopped, canManage: false, stopped: "access" }, "A member who manages this project’s access can restart “Analyze new incidents” in Telemetry settings."],
+      [{ on: true, operator: true, canManage: false, active: false, stopped: "connection" }, "See why in Telemetry settings."],
+    ]) {
+      handoff = state;
+      await page.reload();
+      await detail.getByText(`Investigate has stopped for this project. ${says}`, { exact: true }).waitFor();
+      if (state.canManage) await capture(page, `investigate-stopped-${view}`);
+      assert.equal(await investigate.count(), 0, "Investigate is not offered while its hand-off waits for a person");
+    }
+    for (const recovers of ["signals", "cursor"]) {
+      handoff = { ...stopped, canManage: true, stopped: recovers };
+      await page.reload();
+      await investigate.click({ trial: true });
+    }
+    unreadable = true;
+    await page.reload();
     await investigate.click({ trial: true });
   } finally { await page.close(); }
 }
