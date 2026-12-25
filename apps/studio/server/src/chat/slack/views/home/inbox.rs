@@ -182,7 +182,7 @@ pub(super) fn review_outcome(
                 (true, Some("merged")) => ("Approved and merged", true),
                 (true, Some("approved")) => ("Approved, not merged yet", true),
                 (true, Some("held")) => ("Merge blocked", false),
-                (true, _) => ("Check change status", false),
+                (true, _) => ("Couldn't confirm the merge. Check the change", false),
             };
             (format!("{said}: {url}"), done)
         }
@@ -739,8 +739,16 @@ mod tests {
             (json!("merged"), "Approved and merged", true),
             (json!("approved"), "Approved, not merged yet", true),
             (json!("held"), "Merge blocked", false),
-            (json!("pending"), "Check change status", false),
-            (json!(null), "Check change status", false),
+            (
+                json!("pending"),
+                "Couldn't confirm the merge. Check the change",
+                false,
+            ),
+            (
+                json!(null),
+                "Couldn't confirm the merge. Check the change",
+                false,
+            ),
         ] {
             assert_eq!(
                 said(json!({"changeId": "submission:1", "state": state}), true),
@@ -749,7 +757,7 @@ mod tests {
         }
         assert_eq!(
             said(json!({}), true).0,
-            "Check change status: https://h/c/1"
+            "Couldn't confirm the merge. Check the change: https://h/c/1"
         );
         assert_eq!(
             said(json!({"state": "rejected"}), false),
