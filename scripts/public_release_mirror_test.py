@@ -758,6 +758,46 @@ esac
         self.assertEqual(program.stat().st_mode & 0o777, 0o755)
         self.assertEqual(os.listdir(prefix / "bin"), ["system"])
 
+    def test_the_program_is_installed_whatever_was_there_before(self):
+        def nothing(folder):
+            folder.mkdir(parents=True)
+
+        def link(folder):
+            folder.mkdir(parents=True)
+            (self.root / "elsewhere").write_text("old")
+            (folder / "system").symlink_to(self.root / "elsewhere")
+
+        def closed_folder(folder):
+            folder.mkdir(parents=True)
+            (folder / "system").write_text("old")
+            folder.chmod(0o555)
+            self.addCleanup(folder.chmod, 0o755)
+
+        for before in (nothing, link, closed_folder):
+            with self.subTest(before=before.__name__):
+                prefix = self.root / before.__name__
+                before(prefix / "bin")
+                result = self.run_install(SYSTEM_PREFIX=str(prefix), SYSTEM_SKIP_LANDLOCK_CHECK="1")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                program = prefix / "bin/system"
+                self.assertFalse(program.is_symlink())
+                self.assertTrue(program.read_bytes().startswith(b"#!/bin/sh"))
+                self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(os.listdir(prefix / "bin"), ["system"])
+        self.assertEqual((self.root / "elsewhere").read_text(), "old")
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes to a closed folder")
+    def test_a_folder_that_takes_no_program_says_so(self):
+        folder = self.root / "prefix/bin"
+        folder.mkdir(parents=True)
+        folder.chmod(0o555)
+        self.addCleanup(folder.chmod, 0o755)
+        result = self.run_install(SYSTEM_PREFIX=str(folder.parent), SYSTEM_SKIP_LANDLOCK_CHECK="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{folder}/system", result.stderr)
+        self.assertIn("Permission denied", result.stderr)
+        self.assertEqual(os.listdir(folder), [])
+
     def test_a_copy_that_still_finds_the_program_busy_names_what_holds_it(self):
         prefix = self.root / "prefix"
         for error, told in (

@@ -310,10 +310,16 @@ tar -xzf "$ARCHIVE" -C "$WORK/archive"
   { echo "install: bootstrap archive does not contain bin/system" >&2; exit 1; }
 mkdir -p "$PREFIX/bin"
 # Moved into place in one step, so a running system command keeps the file it started from.
-NEW=$(mktemp "$PREFIX/bin/.system.XXXXXX")
+# A folder that takes no new file can still hold a program this user may write over.
+NEW=""
+[ ! -w "$PREFIX/bin" ] || NEW=$(mktemp "$PREFIX/bin/.system.XXXXXX")
 trap 'rm -rf "$WORK" "$NEW"' EXIT
-if ! copy_error=$({ cp "$WORK/archive/bin/system" "$NEW" && chmod 755 "$NEW" &&
-  mv -f "$NEW" "$PREFIX/bin/system"; } 2>&1); then
+place_program() {
+  cp "$WORK/archive/bin/system" "${NEW:-$PREFIX/bin/system}" &&
+    chmod 755 "${NEW:-$PREFIX/bin/system}" &&
+    { [ -z "$NEW" ] || mv -f "$NEW" "$PREFIX/bin/system"; }
+}
+if ! copy_error=$(place_program 2>&1); then
   case "$copy_error" in
     *"Text file busy"*)
       echo "install: $PREFIX/bin/system is in use by a running system command (an install that has not finished, or an update check); wait for it to finish, then run this installer again." >&2 ;;
