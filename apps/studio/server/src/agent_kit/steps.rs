@@ -222,7 +222,7 @@ fn client_steps(kit: &Kit, client: &str) -> Value {
     };
     // Codex keeps a hook approved until the hook itself changes; the install result says which.
     let reload = if flag == "codex" {
-        "Ask the person to start a new Codex session. When the install result asked for the hooks to be approved, they approve them in /hooks there: Codex skips new or changed ones until then. Otherwise the hooks stay approved."
+        "Ask the person to start a new Codex session. When the install result asked for the hooks to be approved, they approve them in /hooks there: Codex skips new or changed ones until then. Unchanged hooks keep any approval they already had."
     } else {
         restart
     };

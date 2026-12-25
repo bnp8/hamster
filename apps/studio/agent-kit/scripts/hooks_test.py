@@ -1823,7 +1823,8 @@ class KitTest(Base):
         self.assertTrue((self.home / ".agents" / "skills" / "hamster-oss" / "SKILL.md").is_file())
         self.assertIn("/hooks", result["next"])
         again = self.kit_command(kit_dir, "install", "--client", "codex")  # again: no duplicates
-        self.assertIn("stay approved", again["next"])  # same command: Codex keeps the approval
+        self.assertEqual(again["next"], "Ask the person to start a new Codex session; "
+                         "the hook definitions didn't change.")
         config = json.loads((self.home / ".codex" / "hooks.json").read_text())
         self.assertEqual(len(config["hooks"]["SessionStart"]), 2)
         self.assertEqual(len(config["hooks"]["Stop"]), 1)

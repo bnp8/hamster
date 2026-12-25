@@ -191,7 +191,7 @@ fn a_codex_update_says_when_the_hooks_need_approval() {
     for (client, reload) in [
         (
             "codex",
-            "Ask the person to start a new Codex session. When the install result asked for the hooks to be approved, they approve them in /hooks there: Codex skips new or changed ones until then. Otherwise the hooks stay approved.",
+            "Ask the person to start a new Codex session. When the install result asked for the hooks to be approved, they approve them in /hooks there: Codex skips new or changed ones until then. Unchanged hooks keep any approval they already had.",
         ),
         (
             "claude-code",
