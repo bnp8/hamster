@@ -3205,6 +3205,100 @@ async fn postgres_a_stopped_deliverys_question_leaves_pending() -> anyhow::Resul
     .await
 }
 
+/// A mention leaves `/hamster pending` as it leaves Slack Home: once the member writes on the
+/// thread by hand after it, or their agent picks it up or replies to it. Another person's comment,
+/// an earlier one, or their agent's other comments leave it.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_mention_answered_in_studio_leaves_pending() -> anyhow::Result<()> {
+    use crate::thread_conversation::{Entry, Subject, record as entry};
+    studio_db::test_util::isolated("chat_answered_mention", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let bob = roleplay_eval::teammate(&state, &ana, "Bob").await?;
+        let install = app(&pool, &ana).await?;
+        link(&pool, install, "U1", &bob).await?;
+        let mut threads = Vec::new();
+        for title in ["Checkout", "Billing", "Search"] {
+            let made = crate::workspace::create_thread_as(
+                &state,
+                ana.actor_id,
+                crate::workspace::CreateThread {
+                    org_id: ana.org_id,
+                    project_id: Some(ana.project_id),
+                    idea: title.into(),
+                    operation_id: format!("start-{title}"),
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await?;
+            threads.push(made["id"].as_str().unwrap().parse::<Uuid>()?);
+        }
+        let write = |thread: Uuid, actor: Uuid, kind: &'static str, to: Vec<Uuid>, data: Value, about: Option<Uuid>| {
+            let pool = pool.clone();
+            let ana = ana.clone();
+            async move {
+                let mut conn = pool.acquire().await?;
+                entry(
+                    &mut conn,
+                    Entry {
+                        org: ana.org_id,
+                        project: Some(ana.project_id),
+                        thread: Some(thread),
+                        actor: Some(actor),
+                        kind,
+                        subject: about.map(Subject::Entry),
+                        addressed: to,
+                        body: (kind == "comment").then_some("Hello"),
+                        data,
+                        operation: Uuid::new_v4().to_string(),
+                    },
+                )
+                .await?;
+                anyhow::Ok(())
+            }
+        };
+        write(threads[2], bob.actor_id, "comment", vec![], json!({"via": "studio"}), None).await?;
+        for thread in &threads {
+            write(*thread, ana.actor_id, "comment", vec![bob.actor_id], json!({"via": "studio"}), None).await?;
+        }
+        let mentions: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT thread_id,id FROM thread_activity WHERE kind='comment' AND $1=ANY(addressed) ORDER BY created_at",
+        )
+        .bind(bob.actor_id)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(mentions.len(), 3);
+        for (thread, id) in &mentions {
+            let named = Item {
+                kind: "comment_mention",
+                target: *thread,
+                request: id.to_string(),
+                detail: json!({"text": "Ana mentioned you"}),
+            };
+            insert(&pool, install, "U1", &named).await?;
+        }
+        let total = || async { waiting(&state, install, "U1", &bob).await.map(|w| w.total) };
+        assert_eq!(total().await?, 3, "a comment from before the mention doesn't answer it");
+
+        write(threads[0], ana.actor_id, "comment", vec![], json!({"via": "studio"}), None).await?;
+        write(threads[0], bob.actor_id, "comment", vec![], json!({"agent": "Codex"}), None).await?;
+        assert_eq!(total().await?, 3, "neither is Bob's own answer");
+
+        write(threads[0], bob.actor_id, "comment", vec![], json!({"via": "studio"}), None).await?;
+        assert_eq!(total().await?, 2, "answered in Studio");
+
+        write(threads[1], bob.actor_id, "picked_up", vec![], json!({}), Some(mentions[1].1)).await?;
+        assert_eq!(total().await?, 1, "picked up by Bob's agent");
+
+        let reply = json!({"agent": "Codex", "replyTo": {"entryId": mentions[2].1}});
+        write(threads[2], bob.actor_id, "comment", vec![], reply, None).await?;
+        assert_eq!(waiting(&state, install, "U1", &bob).await?.text, CAUGHT_UP);
+        Ok(())
+    })
+    .await
+}
+
 fn direct_message(message: Uuid) -> Value {
     json!({"name": "message.updated", "eventId": "evt_msg", "data": {
         "change": "received", "messageId": message, "summary": "Hello",
