@@ -683,7 +683,6 @@ read the thread, do not post.
      a merge until cleared. Close out again with no body when the rest is done.
    - **Zero-change record threads** (e.g. research or decision-only threads): call
      `update threads/<threadId>/completion?key=<key>` with no body to mark the thread Done;
-     otherwise it stays In progress and reads Idle after 24 quiet hours (its creator is told
-     once when it goes idle). When the instance refuses the path (an older instance), skip
+     otherwise it stays In progress and reads Idle after 24 quiet hours. When the instance refuses the path (an older instance), skip
      this step. Joining the thread again reopens it.
 10. Tick the close-out items. Give the developer the links.
