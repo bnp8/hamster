@@ -456,6 +456,7 @@ pub async fn deliver(state: &AppState, body: &str) -> AppResult<()> {
             continue;
         };
         if change == "question" {
+            origin.muted = muted(&state.pool, &origin).await;
             // A name that cannot be read never holds the question back: it is asked unnamed.
             origin.respondents = respondents(&state.pool, origin.install, data)
                 .await
@@ -574,11 +575,22 @@ async fn origins(pool: &sqlx::PgPool, delivery: Uuid, key: &str) -> AppResult<Ve
             external: row.get("external"),
             starter: row.get("starter"),
             respondents: Vec::new(),
+            muted: false,
             review: None,
             controls: None,
             sync_link: None,
         })
         .collect())
+}
+
+/// Whether a mute covers this thread. A mute that can't be read never holds a question back.
+async fn muted(pool: &sqlx::PgPool, origin: &Origin) -> bool {
+    super::channels::muted(pool, origin.install, &origin.conversation, &origin.thread)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "question posted without knowing whether its thread is muted");
+            false
+        })
 }
 
 /// One chat thread that started a delivery.
@@ -592,6 +604,8 @@ struct Origin {
     /// The chat users the delivery's questions wait on, for the members who linked this app:
     /// the question names them, so it reaches them in the conversation it is asked in.
     respondents: Vec<String>,
+    /// The channel or thread is muted, so a reply typed there is dropped and never answers.
+    muted: bool,
     review: Option<review::Review>,
     controls: Option<review::Controls>,
     sync_link: Option<super::thread_list::SyncThreadLink>,
@@ -840,7 +854,7 @@ async fn show(
     if change == "question" {
         let respondents = &origin.respondents;
         let notification = asked::notification(provider, data, respondents);
-        match asked::message(install, data, respondents) {
+        match asked::message(install, data, respondents, origin.muted) {
             Some((message, closed)) => {
                 // A new message alerts the people it names; an edit would be silent.
                 let ts = provider
@@ -860,6 +874,10 @@ async fn show(
             }
             None => {
                 let mut prompt = question_prompt(provider, data);
+                if origin.muted {
+                    // Only the question: a reply here would be dropped.
+                    prompt.children.truncate(1);
+                }
                 address(provider, respondents, &mut prompt);
                 provider
                     .post_card(
