@@ -3183,13 +3183,40 @@ fn former_tools_name_their_verb_and_path() {
             "create",
             "read",
             "update",
-            "delete",
             "search",
             "message",
             r#"path "/""#,
         ] {
             assert!(message.contains(verb), "{message}");
         }
+        assert!(!message.contains("delete"), "not a listed tool: {message}");
+    }
+}
+
+/// The guide lists the changes the Groups and Project access pages have, and what an incident
+/// read returns.
+#[test]
+fn the_guide_names_the_settings_changes_and_incident_fields_that_exist() {
+    let settings = section("settings");
+    for change in ["groups/add", "access/inheritance", "access/move"] {
+        assert!(
+            settings.contains(&format!("`{change}`")),
+            "settings names {change}"
+        );
+    }
+    let incidents = section("incidents");
+    for field in [
+        "error_mute",
+        "error_mute_unavailable",
+        "no_start_reason",
+        "work_state",
+        "fix_merge_commit",
+        "merge_verification_unavailable",
+    ] {
+        assert!(
+            incidents.contains(&format!("`{field}")),
+            "incidents names {field}"
+        );
     }
 }
 

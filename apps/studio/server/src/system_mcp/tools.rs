@@ -305,7 +305,7 @@ pub fn unknown_tool(name: &str) -> String {
             format!(r#"Unknown tool {name}. Use {replacement}. Read path "/" for every path."#)
         }
         None => format!(
-            r#"Unknown tool {name}. Use create, read, update, delete, search or message with a path; read path "/" for every path."#
+            r#"Unknown tool {name}. Use create, read, update, search or message with a path; read path "/" for every path."#
         ),
     }
 }
