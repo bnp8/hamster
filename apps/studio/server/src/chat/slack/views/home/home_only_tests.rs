@@ -497,6 +497,28 @@ async fn postgres_a_reply_answers_only_the_repliers_copy() -> anyhow::Result<()>
     .await
 }
 
+/// A thread someone closed says why it closed, and carries no badge that says it still waits.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_closed_thread_says_why_and_waits_on_nobody() -> anyhow::Result<()> {
+    environment();
+    studio_db::test_util::isolated("home_closed_thread", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        for (reason, label) in [("finished", "Finished"), ("dropped", "Dropped")] {
+            let closed = thread(&state, &ana, label).await?;
+            sqlx::query("INSERT INTO thread_closures(thread_id,state,reason,set_by) VALUES($1,'closed',$2,$3)")
+                .bind(closed).bind(reason).bind(ana.actor_id).execute(&pool).await?;
+            let mine = data::read(&state, &ana).await?.snapshot.mine;
+            let row = mine.iter().find(|r| r.thread == Some(closed)).expect("listed");
+            assert_eq!(row.facts[0], label);
+            assert_eq!((row.stage, row.stalled), (None, false), "{label}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Mark all seen marks exactly what Needs you lists: not a snoozed row, not one already
 /// answered, and its count is the confirm's count.
 #[tokio::test]
