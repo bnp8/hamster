@@ -90,9 +90,9 @@ struct Extra {
     /// Top-level fields of the route's own answer that the change passes on beside the page as
     /// it reads now, such as the id of a request the route accepted. Never the whole answer.
     receipt: &'static [&'static str],
-    /// The page of the thing the change was made to, from Studio's origin and the route's own
-    /// answer, passed on as `url`.
-    link: Option<fn(&str, &Value) -> Option<String>>,
+    /// The page of the thing the change was made to, from Studio's origin, the route's own
+    /// answer and the page as it reads now, passed on as `url`.
+    link: Option<fn(&str, &Value, &Value) -> Option<String>>,
 }
 
 impl Extra {
@@ -432,7 +432,11 @@ const PROJECT_WRITES: &[Write] = &[
         offered: |read| !ids_in(read, "projects").is_empty(),
         extra: Extra {
             receipt: &["previousName", "name"],
-            link: Some(|origin, renamed| {
+            link: Some(|origin, renamed, read| {
+                // Settings opens no page of an archived project; the Projects page lists it.
+                if archived_projects(read).contains(&renamed["id"]) {
+                    return Some(SettingsPage::OrganizationProjects.url(origin));
+                }
                 let project = renamed["id"].as_str()?.parse().ok()?;
                 Some(ProjectSettingsPage::Source.url(origin, project))
             }),
@@ -3582,7 +3586,7 @@ async fn send(
     if let Some(url) = write
         .extra
         .link
-        .and_then(|link| link(state.config.origin(), &answered))
+        .and_then(|link| link(state.config.origin(), &answered, &changed["answer"]))
     {
         changed["url"] = url.into();
     }

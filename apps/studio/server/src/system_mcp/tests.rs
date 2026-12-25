@@ -7561,6 +7561,13 @@ async fn postgres_a_project_rename_keeps_its_slug_and_refuses_taken_names() -> a
         assert_eq!((&recorded["previousName"], &recorded["name"]), (&json!("OLD"), &json!("Agent name")));
         assert_eq!(stored().await?, ("Agent name".to_owned(), before.1, version + 3));
 
+        // An archived project has no Settings page of its own, so its link is the Projects page.
+        let archived = page["value"]["projects"].as_array().into_iter().flatten().find(|item| item["name"] == "Old").cloned().unwrap_or_default();
+        let sent = json!({"resource": archived["id"], "name": "Older", "expectedVersion": archived["version"]}).to_string();
+        let renamed = agent.call("update", RENAME, Some(&sent)).await?;
+        assert_eq!(renamed["receipt"], json!({"previousName": "Old", "name": "Older"}), "{renamed}");
+        assert!(renamed["url"].as_str().is_some_and(|url| url.ends_with("/#settings/projects")), "{renamed}");
+
         // Creating by a name in other letters returns the project that has it, as it is named.
         let existing = agent.call("create", "source/project", Some("AGENT NAME")).await?;
         assert_eq!((&existing["created"], &existing["name"], &existing["id"]), (&json!(false), &json!("Agent name"), &json!(project)), "{existing}");
