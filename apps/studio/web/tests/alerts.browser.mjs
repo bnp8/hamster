@@ -67,6 +67,15 @@ try {
   await page.getByRole('button', { name: 'Add alert', exact: true }).click();
   const form = page.getByRole('form', { name: 'New alert' });
   await form.getByLabel('Name', { exact: true }).fill('Stuck locks');
+  for (const field of ['Environment', 'Service']) {
+    const input = form.getByLabel(field, { exact: true });
+    const before = await input.inputValue();
+    for (const [value, works] of [['Checkout API', false], ['checkout-api', true]]) {
+      await input.fill(value);
+      assert.equal(await input.evaluate(element => element.checkValidity()), works, `${field} ${value}`);
+    }
+    await input.fill(before);
+  }
   await form.getByLabel('Service', { exact: true }).fill('tenant-manager');
   await form.getByLabel('Exact message', { exact: true }).fill('mutation lock retained');
   await form.getByLabel('Lookback (minutes)', { exact: true }).fill('60');

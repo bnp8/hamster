@@ -129,6 +129,11 @@ try {
     await applicationName.fill(value);
     assert.equal(await applicationName.evaluate(element => element.checkValidity()), works, `Application name ${value}`);
   }
+  const environmentName = naming.telemetry.getByRole('textbox', { name: /^Environment/ });
+  for (const [value, works] of [['pre prod', false], ['pre-prod', true]]) {
+    await environmentName.fill(value);
+    assert.equal(await environmentName.evaluate(element => element.checkValidity()), works, `Environment ${value}`);
+  }
   await applicationName.fill('Checkout API');
   await naming.telemetry.getByRole('button', { name: 'Create credential', exact: true }).click();
   assert.equal(creates, 0, 'A refused name sends nothing');
