@@ -163,9 +163,19 @@ pub(super) fn review_outcome(
     url: &str,
 ) -> Option<(String, bool)> {
     let verb = if approve { "merge" } else { "reject" };
+    let refused = |reason: &str| {
+        let said =
+            format!("Hamster couldn't {verb} this change: {reason} Open it to see why: {url}");
+        (said, false)
+    };
     Some(match result {
         Ok(change) => {
             let (said, done) = match (approve, change["state"].as_str()) {
+                (true, Some("rejected")) => return Some(refused("It was rejected.")),
+                (true, Some("closed")) => return Some(refused("It was closed.")),
+                (true, Some("pending")) => {
+                    return Some(refused("It's waiting for approval again."));
+                }
                 (false, _) => ("Rejected", true),
                 (true, Some("merged")) => ("Approved and merged", true),
                 (true, Some("approved")) => ("Approved, not merged yet", true),
@@ -174,20 +184,13 @@ pub(super) fn review_outcome(
             };
             (format!("{said}: {url}"), done)
         }
-        Err(AppError::Conflict(reason) | AppError::Invalid(reason)) => (
-            format!(
-                "Hamster couldn't {verb} this change: {} Open it to see why: {url}",
-                crate::chat::media::escape(reason)
-            ),
-            false,
-        ),
-        Err(AppError::ConflictWithRecovery { message, .. }) => (
-            format!(
-                "Hamster couldn't {verb} this change: {} Open it to see why: {url}",
-                crate::chat::media::escape(message)
-            ),
-            false,
-        ),
+        Err(
+            AppError::Conflict(reason)
+            | AppError::Invalid(reason)
+            | AppError::ConflictWithRecovery {
+                message: reason, ..
+            },
+        ) => refused(&crate::chat::media::escape(reason)),
         Err(AppError::Forbidden | AppError::NotFound) => (
             format!("Hamster couldn't {verb} this change. Check your access: {url}"),
             false,
@@ -674,8 +677,18 @@ mod tests {
             (json!("approved"), "Approved, not merged yet", true),
             (json!("held"), "Merge blocked", false),
             (
+                json!("rejected"),
+                "Hamster couldn't merge this change: It was rejected. Open it to see why",
+                false,
+            ),
+            (
+                json!("closed"),
+                "Hamster couldn't merge this change: It was closed. Open it to see why",
+                false,
+            ),
+            (
                 json!("pending"),
-                "Hamster couldn't confirm the merge. Check the change",
+                "Hamster couldn't merge this change: It's waiting for approval again. Open it to see why",
                 false,
             ),
             (
