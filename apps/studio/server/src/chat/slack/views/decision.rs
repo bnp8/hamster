@@ -107,6 +107,10 @@ pub(super) async fn form(
     }
     if !knowledge_files::can_approve(state, grant.actor_id, grant.org_id, project, document).await?
     {
+        // Home lists a proposal to everyone it names, and one who can't decide may still read it.
+        if raw["view"]["type"] == "home" {
+            return home::review::decision_review(state, &grant, document, revision).await;
+        }
         return Err(AppError::Forbidden);
     }
     // An unrelated publication can advance the project head without changing this proposal.
