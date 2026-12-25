@@ -497,6 +497,8 @@ async function errorMute(width, manager = true) {
       return;
     }
     await mute.click();
+    await page.getByText("Failing routes can still open incidents.", { exact: true }).waitFor();
+    await capture(page, "error-mute");
     assert.equal(await page.getByRole("button", { name: "7 days", exact: true }).getAttribute("aria-pressed"), "true");
     await page.getByLabel("Reason", { exact: true }).fill("Known issue");
     await page.getByRole("button", { name: "Mute", exact: true }).click();
