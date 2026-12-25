@@ -569,6 +569,28 @@ async fn postgres_a_decision_someone_cannot_make_opens_to_read() -> anyhow::Resu
     .await
 }
 
+/// A message on no thread has no page of its own: its menu opens Hamster, never an empty address,
+/// which Slack refuses along with the whole Home.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_message_on_no_thread_opens_hamster_itself() -> anyhow::Result<()> {
+    environment();
+    studio_db::test_util::isolated("home_loose_message", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let bob = teammate(&state, &ana, "Bob").await?;
+        let sent = message(&state, &ana, &bob, "Back on Monday").await?;
+        let needs = data::read(&state, &bob).await?.snapshot.needs;
+        let row = needs
+            .iter()
+            .find(|r| r.key == format!("i:{sent}"))
+            .expect("listed");
+        assert_eq!(row.url, state.config.origin());
+        Ok(())
+    })
+    .await
+}
+
 /// A reply answers only the replier's own copy: another recipient's message still waits.
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]

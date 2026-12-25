@@ -3731,25 +3731,17 @@ pub(crate) fn summary_sender_line(
     }
 }
 
-/// Where "Open in Hamster" goes: the newest message that names a thread, at that message,
-/// else the newest message itself. With nothing to open, the home page.
+/// Where "Open in Hamster" goes: the newest message that names a thread, at that message. No page
+/// shows a message that names none, so those alone give no link. With no message, the home page.
 pub(crate) fn summary_open(origin: &str, messages: &[Value]) -> String {
-    let origin = origin.trim_end_matches('/');
-    let message = messages
+    if messages.is_empty() {
+        return origin.trim_end_matches('/').to_owned();
+    }
+    messages
         .iter()
-        .find(|message| message["thread"]["threadId"].as_str().is_some())
-        .or_else(|| messages.first());
-    let Some(message) = message else {
-        return origin.to_owned();
-    };
-    let link = message_link(origin, message);
-    if !link.is_empty() && link != origin {
-        return link;
-    }
-    match message["messageId"].as_str() {
-        Some(id) if !origin.is_empty() => format!("{origin}/#message={id}"),
-        _ => origin.to_owned(),
-    }
+        .map(|message| message_link(origin, message))
+        .find(|link| !link.is_empty())
+        .unwrap_or_default()
 }
 
 /// The message ids a rendered digest stored, in list order.
