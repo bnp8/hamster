@@ -11,6 +11,11 @@ pub type AppResult<T> = Result<T, AppError>;
 const INVITATION_LINK_DEAD: &str = "This invitation link no longer works. Sign in if you \
     already joined, or ask an administrator for a new invitation.";
 
+/// What a person hears whose answer to Chief is recorded and could not be sent yet. It is an
+/// [`AppError::Unavailable`] whose body also carries the code `answer_saved`, so the web app
+/// shows it as a state and not as a failure.
+pub const ANSWER_SAVED: &str = "Your answer is saved. Chief gets it as soon as it can be reached.";
+
 /// Why a GitHub repository waits for its binder, the member who chose it.
 /// Callers that skip a waiting repository match this, never its words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +244,10 @@ model_refusals! {
     /// away after the agent waited it out.
     TeamModelCallsFull: "team_model_calls_full", true,
         "I can't run this right now: too many questions are running at once in your team. Try again in a few minutes.";
+    /// The agent's own reason: calls that still run held the rest of the credit until the
+    /// agent's wait was over. It comes back when they end.
+    InstallationCreditHeld: "installation_credit_held", true,
+        "I can't run this right now: the questions already running in your team are using the rest of your credit. Try again in a few minutes.";
     TeamModelOutOfCredit: "team_model_out_of_credit", false,
         "I can't run this right now: the team's model account is out of credit.";
     TeamModelKeyInvalid: "team_model_key_invalid", false,
@@ -265,6 +274,12 @@ model_refusals! {
         "I can't run this right now: the key for the personal model provider used for this no longer works.";
     PersonalModelNotOffered: "personal_model_not_offered", false,
         "I can't run this right now: the model chosen in personal settings is no longer offered.";
+    /// The agent's own reasons about an outside agent's message: Studio did not admit the
+    /// connection, or gave the agent no answer about it. The model was not asked.
+    OutsideAgentNotAllowed: "outside_agent_not_allowed", false,
+        "This agent is not allowed to work here.";
+    OutsideAgentCheckFailed: "outside_agent_check_failed", true,
+        "The check whether this agent may work here did not work. Send the message again.";
 }
 
 impl std::fmt::Display for ModelRefusal {
@@ -314,6 +329,15 @@ impl ModelRefusal {
             .iter()
             .copied()
             .find(|refusal| refusal.code() == code)
+    }
+
+    /// The refusal whose sentence is exactly `sentence`, for a failed turn that carries the
+    /// sentence and no code.
+    pub fn from_sentence(sentence: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|refusal| refusal.sentence() == sentence)
     }
 
     /// The sentence for a failed turn's event (`turn.failed`, `session.failed`): a failed model
@@ -442,6 +466,9 @@ impl AppError {
         if matches!(self, Self::AgentSessionStarting) {
             body["code"] = json!("agent_session_starting");
             body["retryable"] = json!(true);
+        }
+        if matches!(self, Self::Unavailable(message) if message == ANSWER_SAVED) {
+            body["code"] = json!("answer_saved");
         }
         if matches!(self, Self::AgentUnreachable) {
             body["code"] = json!("agent_unreachable");

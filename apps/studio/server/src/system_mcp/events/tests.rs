@@ -619,7 +619,7 @@ pub(super) async fn received(
     callback.seen.lock().unwrap().clone()
 }
 
-pub(super) async fn sweep_and_settle(state: &AppState) -> anyhow::Result<()> {
+pub(in crate::system_mcp) async fn sweep_and_settle(state: &AppState) -> anyhow::Result<()> {
     sweep::sweep(state, &Sender::loopback()).await?;
     // A webhook takes batches: its events wait until it has had none for `QUIET`.
     tokio::time::sleep(super::batch::QUIET + std::time::Duration::from_millis(300)).await;
@@ -3386,7 +3386,12 @@ async fn steward_mcp_grant(pool: PgPool) -> anyhow::Result<()> {
     .await?;
     assert_eq!(forbidden_grant["isError"], true, "{forbidden_grant}");
     assert_eq!(
-        forbidden_grant["structuredContent"]["error"]["code"], "forbidden",
+        forbidden_grant["structuredContent"]["error"]["code"], "invalid_input",
+        "{forbidden_grant}"
+    );
+    assert_eq!(
+        forbidden_grant["structuredContent"]["error"]["message"],
+        "This would change your own access. Make that change yourself in Studio.",
         "{forbidden_grant}"
     );
     let saved = permission_mcp_call(

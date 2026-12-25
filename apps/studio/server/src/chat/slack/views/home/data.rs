@@ -3,7 +3,7 @@
 //! merged. Every list keeps the member's own
 //! read rights; nothing here is shared between people.
 use super::charts::Kind;
-use super::model::{Person, Primary, Row, Snapshot, Teammate, stage_of};
+use super::model::{Person, Primary, Row, Snapshot, Teammate, thread_step};
 use crate::{
     AppState,
     agent_access::Grant,
@@ -293,7 +293,7 @@ async fn mentions(pool: &sqlx::PgPool, origin: &str, grant: &Grant) -> AppResult
             } else {
                 "looped you in"
             };
-            row.tag = Some(if mention { "mention" } else { "looped you in" });
+            row.tag = (!mention).then_some("looped you in");
             row.at = Some(entry.created_at);
             if said.is_some() {
                 row.facts
@@ -362,6 +362,7 @@ pub(super) async fn messages(
     .bind(MESSAGES)
     .fetch_all(pool)
     .await?;
+    let restore = studio_core::restored::Restore::read_from(pool, None).await?;
     let cutoff = Utc::now() - chrono::Duration::days(DAYS);
     Ok(waiting
         .iter()
@@ -370,7 +371,7 @@ pub(super) async fn messages(
             let thread: Option<Uuid> = found.get("thread_id");
             let name: String = found.get("name");
             let at: DateTime<Utc> = found.get("created_at");
-            let body = crate::team_messages::body(id, found).unwrap_or_else(|error| {
+            let body = crate::team_messages::body(id, found, &restore).unwrap_or_else(|error| {
                 tracing::info!(%error, "Slack Home shows a message without its words");
                 String::new()
             });
@@ -489,10 +490,7 @@ fn in_flight(thread: &Value) -> bool {
     if matches!(activity, Some("active" | "starting" | "queued")) || thread["state"] == "Working" {
         return true;
     }
-    let (stage, _) = stage_of(
-        word(&thread["stage"]).unwrap_or(""),
-        word(&thread["state"]).unwrap_or(""),
-    );
+    let (stage, _) = thread_step(thread);
     (1..=2).contains(&stage) && thread["state"] == "Needs you"
 }
 
@@ -506,7 +504,7 @@ fn thread_row(origin: &str, thread: &Value, kind: Kind) -> Option<Row> {
         links::thread(origin, &id.to_string()),
     );
     let stage_words = word(&thread["stage"]).unwrap_or("Open");
-    let (stage, stalled) = stage_of(stage_words, word(&thread["state"]).unwrap_or(""));
+    let (stage, stalled) = thread_step(thread);
     row.stage = Some(stage);
     row.stalled = stalled;
     row.thread = Some(id);
@@ -547,21 +545,27 @@ pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
         ),
         hydrate_threads(state, grant),
         async {
-            Ok(
-                crate::source::changes_as_member(state, grant, &[], Some(40), None)
-                    .await
-                    .unwrap_or_else(|error| {
-                        tracing::info!(%error, "Slack Home shows no changes");
-                        json!({"changes":[]})
-                    }),
-            )
+            let mut changes = crate::source::changes_as_member(state, grant, &[], Some(40), None)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::info!(%error, "Slack Home shows no changes");
+                    json!({"changes":[]})
+                });
+            crate::source::read_listed_checks(state, grant, &mut changes).await;
+            Ok(changes)
         },
         merges(state, grant),
         mentions(&state.pool, origin, grant),
         messages(&state.pool, origin, grant),
     )?;
-    let threads = hydrated.project;
-    let personal = hydrated.personal;
+    let (mut threads, mut personal) = (hydrated.project, hydrated.personal);
+    crate::team_work::name_listed_checks(
+        state,
+        grant.actor_id,
+        &changes,
+        threads.iter_mut().chain(&mut personal),
+    )
+    .await;
     let all_threads: Vec<Uuid> = threads
         .iter()
         .chain(&personal)
@@ -602,6 +606,7 @@ pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
             links::change(origin, project, id),
         );
         row.change = Some(id.to_owned());
+        row.can_reject = change["canReject"] == true;
         row.thread = thread;
         let t = thread.and_then(|t| by_id.get(&t));
         row.person = change_author(change, t.and_then(|t| owner(t)));
@@ -621,10 +626,6 @@ pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
             row.facts.insert(0, format!("+{added} −{removed}"));
         }
         row.head = word(&change["headSha"]).map(str::to_owned);
-        row.on = t
-            .and_then(|t| word(&t["title"]))
-            .zip(thread)
-            .map(|(title, id)| (title.to_owned(), links::thread(origin, &id.to_string())));
         row.primary = Some(Primary::Review);
         covered.extend(thread);
         needs.push(row);
@@ -669,8 +670,9 @@ pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
                 Kind::Thread
             };
             let mut row = thread_row(origin, t, kind)?;
-            if closed(t) {
-                row.facts.insert(0, "Closed".to_owned());
+            if let Some(label) = crate::team_work::status::closed_label(&t["teamWork"]["attention"])
+            {
+                row.facts.insert(0, label.to_owned());
             }
             row.closable = (t["closure"]["canClose"] == true).then(|| closed(t));
             Some(row)
@@ -865,10 +867,7 @@ fn team(threads: &[Value], merged: &[Merge]) -> Vec<Teammate> {
         let Some(person) = owner(thread) else {
             continue;
         };
-        let (stage, _) = stage_of(
-            word(&thread["stage"]).unwrap_or(""),
-            word(&thread["state"]).unwrap_or(""),
-        );
+        let (stage, _) = thread_step(thread);
         let mate = entry(&mut people, person);
         if stage == 2 {
             mate.reviewing += 1;

@@ -61,6 +61,7 @@ pub mod comment_receipt;
 pub mod decision_view;
 pub mod feedback;
 pub mod incident_notice;
+pub(crate) mod incident_thread;
 pub mod ingress;
 pub mod link;
 pub mod media;
@@ -723,8 +724,9 @@ impl Provider {
         }
     }
 
-    /// Sends a command's answer after the provider stopped waiting for it, to the address the
-    /// command gave (`CommandCall::later`). It replaces the first reply.
+    /// Sends a command's answer after the provider stopped waiting for it, or the new text of a
+    /// private note whose button was pressed, to the address the command or press gave. It replaces
+    /// what is shown there.
     async fn late_reply(self, later: &str, text: &str) -> AppResult<()> {
         match self {
             Provider::Slack => slack::api::respond(later, &self.private_reply(text)).await,

@@ -354,11 +354,14 @@ It reaches the owner's agent and never blocks their merge, publish or deploy.
 **Hold on the thread, never on a host.** When a release or track must stop for a while (a
 broken build, an outage), place a hold on the thread it affects:
 `create threads/<threadId>/holds?key=<key>&target=track:<track>` (or `release:<buildId>`), with
-what is wrong in body. It acts at once and the thread's owner hears. It ends when that thread
-closes (or, with `cause=check:<buildId>:<target>`, when that check passes), when it is lifted,
-or at a backstop of a few hours; renew it with a reason if it is still needed. Never pause,
-stop or object to someone else's work another way: no file edits on a host, no hand-set
-pauses, no arguing it in your own thread.
+what is wrong in body. It counts from the next promotion pass, and the thread's owner hears at
+once. A hold stops a release only where this instance's release controller reads holds, and
+most do not yet. If you cannot tell, treat it as a notice: it is recorded and the owner hears
+of it, but do not rely on it to stop a release. A `rollout` hold does not reach other installs
+yet. It ends when that thread closes (or, with `cause=check:<buildId>:<target>`, when that
+check passes), when it is lifted, or at a backstop of a few hours; renew it with a reason if it
+is still needed. Never pause, stop or object to someone else's work another way: no file edits
+on a host, no hand-set pauses, no arguing it in your own thread.
 
 **Answer help on your own thread once.** A call on your thread returns `help` while teammates'
 help waits. Show it to the developer, check each entry against the work, and answer each
@@ -557,7 +560,10 @@ read the thread, do not post.
    request already exists for the branch, Studio adopts it (`action: "adopted"`); when none
    exists, no `number` was passed, and `title` is given, Studio verifies the pushed branch
    and evidence first, opens the pull request as the developer with a `Thread:` link, and
-   adopts it in the same call (`action: "opened"`). The result gives `changeId`, `action`,
+   adopts it in the same call (`action: "opened"`). A pull request that already merged on
+   the host is linked by its `number`, with its own branch and last head commit
+   (`action: "linked"`); link the thread's open ones first, and check the thread, because a
+   link cannot be moved or removed. An older instance refuses a merged one. The result gives `changeId`, `action`,
    `prUrl`, `studioUrl` and `evidenceCheck`. Raise again after a new push or after leaving
    draft. Review comments go on the pull request; a person with Merge Git and write access
    on the host approves and merges it in Hamster.

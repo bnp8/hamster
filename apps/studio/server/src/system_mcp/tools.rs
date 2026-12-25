@@ -770,7 +770,7 @@ fn schemas() -> Vec<(&'static str, Value)> {
         (
             CHANGES_LIST,
             object(
-                json!({"openFiles":{"type":"string","minLength":1,"maxLength":256},"states":{"type":"array","minItems":1,"items":{"type":"string","enum":["available","pending","held","approved","merged","rejected"]}},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+                json!({"openFiles":{"type":"string","minLength":1,"maxLength":256},"states":{"type":"array","minItems":1,"items":{"type":"string","enum":crate::source::CHANGE_STATES}},"limit":{"type":"integer","minimum":1,"maximum":200}}),
                 &[],
             ),
         ),
@@ -1070,6 +1070,13 @@ fn schemas() -> Vec<(&'static str, Value)> {
         (signals::TRACES, filters(&[crate::telemetry::TRACE_QUERY])),
         (signals::TRACE, {
             let mut schema = filters(&[crate::telemetry::TRACE_DETAIL_QUERY]);
+            schema["properties"]["traceId"] =
+                json!({"type":"string","pattern":"^[0-9A-Fa-f]{32}$"});
+            schema["required"] = json!(["traceId"]);
+            schema
+        }),
+        (signals::TRACE_ERRORS, {
+            let mut schema = filters(&[crate::telemetry::TRACE_ERRORS_QUERY]);
             schema["properties"]["traceId"] =
                 json!({"type":"string","pattern":"^[0-9A-Fa-f]{32}$"});
             schema["required"] = json!(["traceId"]);
@@ -1636,8 +1643,8 @@ fn refusal(route: &Route, status: u16, message: &str) -> Value {
         ("forbidden", _) if route.entity() == "knowledge" && route.verb == Verb::Create => {
             KNOWLEDGE_EDIT_RECOVERY.into()
         }
-        ("forbidden", _) if route.operation == route::CHANGES_APPROVE => "Approval was refused under the person's own Git permissions. Read access.approve and project state. Request a project role with teammates?grantors=git_merge only when Our Git lacks Merge Git on this project and has no separate repository access project, after the person's yes. The Contributor role grants Merge Git; explain its other actions before confirmation. If the repository belongs to another access project, or the right is still missing after a project grant, do not ask again: this route does not apply. An administrator of that access project must change access in Settings > Access. A GitHub pull request instead requires an admin of this instance. Nothing changed.".into(),
-        ("forbidden", _) if route.entity() == "changes" => "The member's own Git permissions do not allow this: reading needs Read Git, submitting or rejecting Write Git, approving Merge Git on the project and the repository (admin of this instance for a GitHub pull request). Tell the person who can grant it; nothing changed.".into(),
+        ("forbidden", _) if route.operation == route::CHANGES_APPROVE => "Approval was refused under the person's own Git permissions. Read access.approve and project state. Request a project role with teammates?grantors=git_merge only when Our Git lacks Merge Git on this project and has no separate repository access project, after the person's yes. The Contributor role grants Merge Git; explain its other actions before confirmation. If the repository belongs to another access project, or the right is still missing after a project grant, do not ask again: this route does not apply. An administrator of that access project must change access in Settings > Access. For a GitHub pull request, check Merge Git on the project and write access to the repository on GitHub. An instance admin can also approve. Nothing changed.".into(),
+        ("forbidden", _) if route.entity() == "changes" => "The member's own Git permissions do not allow this: reading needs Read Git, submitting or rejecting Write Git, approving Merge Git on the project and the repository. For a GitHub pull request, check repository access on GitHub. Approval requires Merge Git and repository write access, or an instance admin. Tell the person who can grant it; nothing changed.".into(),
         ("forbidden", _) if route.entity() == "source" => "Only an admin of this instance, or a member who can merge Git changes in this project, may change the project's source or repository choices. Exporting, enrolling with a token and connecting GitHub take an admin of this instance. Read source for the current setup status and githubNextStep; nothing changed.".into(),
         ("forbidden", _) if route.entity() == "models" => "Only an installation administrator may change the instance's models. Change the person's own choice with scope=personal, or ask an installation administrator; nothing changed.".into(),
         ("forbidden", _) if route.entity() == "github" => "Only an admin of this instance may perform this GitHub operation. Read source for the current setup status and githubNextStep; nothing changed.".into(),
@@ -1682,8 +1689,10 @@ pub(super) const DISCOVERY_UNTRUSTED: [&str; 5] = [
     "answeredRequests",
     "question",
 ];
-pub(super) const THREAD_UNTRUSTED: [&str; 22] = [
+pub(super) const THREAD_UNTRUSTED: [&str; 23] = [
     "title",
+    // What it waits for: a question's own words, or a check's name and reason on GitHub.
+    "attention",
     // The owner's list of remaining work and the names of who claimed what.
     "moreComing",
     // Members' names and words on the thread's conversation.
@@ -1820,6 +1829,22 @@ pub fn thread_next_step(status: &Value) -> String {
             "The change is awaiting your approval — approve and merge it with {}, or in {PRODUCT_NAME}: {review}",
             act("approval")
         )),
+        // GitHub's own words stay in `checksWait` and `blockers`, which are marked untrusted.
+        Some("pending")
+            if change["checksWait"].is_object()
+                && (change["checksWait"]["canApprove"] == true
+                    || change["access"]["approve"] == true) =>
+        {
+            with_links(if change["checksWait"]["state"] == "failed" {
+                format!(
+                    "Checks failed on the change. Its first blocker names them. It can merge after all checks pass: {review}"
+                )
+            } else {
+                format!(
+                    "The change waits for checks that still run. Its first blocker names them. It can merge after all checks pass: {review}"
+                )
+            })
+        }
         Some("pending") if change["access"]["approve"] == true => attention(),
         Some("pending") if change["provider"] == "github" => with_links(format!(
             "The change is awaiting approval by an admin of this instance in {PRODUCT_NAME}: {review}"
@@ -1846,6 +1871,9 @@ pub fn thread_next_step(status: &Value) -> String {
         ),
         _ => {
             let attention = &status["attention"];
+            if let Some(label) = crate::team_work::status::closed_label(attention) {
+                return format!("{label}.{unread} {PRODUCT_NAME}: {studio}");
+            }
             let label = link(&attention["state"]).unwrap_or("Working");
             match link(&attention["stage"]) {
                 Some(stage) => format!("{label}: {stage}.{unread} {PRODUCT_NAME}: {studio}"),
@@ -2292,6 +2320,7 @@ fn untrusted(operation: &str) -> &'static [&'static str] {
             "author",
             "blockers",
             "checks",
+            "checksWait",
             "verdict",
             "files",
             "diff",
