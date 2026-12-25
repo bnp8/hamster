@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, apiSession, operationId, post, request } from "./api";
-import { singleFlight } from "./single-flight.mjs";
+import { createVisibilityPoller } from "./visibility-poll.mjs";
 import { failedReadOutcome, userMessage } from "./api-errors.mjs";
 
+export type NativeInputOption = {
+  id:string;label:string;description?:string;style?:"primary"|"danger"|"default";
+};
 export type NativeInput = {
-  id:string;inputRequestId:string;title?:string;prompt:string;kind:string;display?:string;allowFreeform?:boolean;
-  /** The question's one line and the links Chief gave. */
-  question?:string;links?:{label:string;url:string}[];
-  options?:{id:string;label:string;description?:string}[];state:string;canReply:boolean;unavailableReason?:string;
+  id:string;inputEventId?:string;inputRequestId:string;title?:string;prompt:string;kind:string;display?:string;allowFreeform?:boolean;
+  /** The question's one line, optional details and the links Chief gave. */
+  question?:string;details?:string;links?:{label:string;url:string}[];
+  options?:NativeInputOption[];state:string;operationId?:string|null;held?:boolean;canReply:boolean;unavailableReason?:string;
   action?:{toolName?:string;input?:unknown;kind?:string};targetId?:string;targetVersion?:number;respondentId?:string;
   nativeRequest?:{action?:{toolName?:string;input?:unknown;kind?:string}};
 };
@@ -18,54 +21,69 @@ export function useIntelligence(orgId:string,resourceId?:string,conversationId?:
   // `loaded`: a read answered for these arguments, so empty states describe a presentation that loaded. A failed read follows
   // `failedReadOutcome` (none of these reads is the person's): a refusal replaces the presentation with its reason; with
   // nothing loaded the reason shows; over a loaded presentation it says nothing and keeps it.
-  const [state,setState]=useState<{value:IntelligencePresentation;loaded:boolean;error:string}>(()=>({value:empty(),loaded:false,error:""}));
+  // `starting`: the error is a 503, so Chief's workspace is starting, waking or not started yet, not a failure.
+  const [state,setState]=useState<{value:IntelligencePresentation;loaded:boolean;error:string;starting:boolean}>(()=>({value:empty(),loaded:false,error:"",starting:false}));
   const [revision,setRevision]=useState(0);
   const refresh=useCallback(()=>setRevision(current=>current+1),[]);
   useEffect(()=>{
-    setState({value:empty(),loaded:false,error:""});
+    setState({value:empty(),loaded:false,error:"",starting:false});
   },[orgId,resourceId,conversationId,active]);
   useEffect(()=>{
     if(!orgId||!active)return;
-    const abort=new AbortController();
     const params=new URLSearchParams({orgId});
     if(resourceId)params.set("resourceId",resourceId);
     if(conversationId)params.set("conversationId",conversationId);
     let recoveryAttempts=0;
     let recoveryTimer:number|undefined;
-    const load=singleFlight(async()=>{
-      window.clearTimeout(recoveryTimer);
-      try {
-        const result=await request<IntelligencePresentation>(`/api/v1/intelligence/presentation?${params}`,{signal:abort.signal});
-        if(abort.signal.aborted)return;
-        const next={...empty(),...result};
-        setState(current=>({value:JSON.stringify(current.value)===JSON.stringify(next)?current.value:next,loaded:true,error:""}));
-        recoveryAttempts=0;
-      }
-      catch(cause){
-        if(abort.signal.aborted)return;
-        if(cause instanceof ApiError&&cause.status===503&&cause.code==="agent_session_starting"){
-          setState(current=>({...current,error:""}));
-          recoveryAttempts++;
-          recoveryTimer=window.setTimeout(()=>void load(),Math.min(recoveryAttempts,5)*1000);
-          return;
+    const clearRecovery=()=>{
+      if(recoveryTimer!==undefined){window.clearTimeout(recoveryTimer);recoveryTimer=undefined;}
+    };
+    const poller=createVisibilityPoller({
+      intervalMs:3000,
+      poll,
+      immediate:true,
+      onHide:clearRecovery,
+      run:async(signal)=>{
+        clearRecovery();
+        try {
+          const result=await request<IntelligencePresentation>(`/api/v1/intelligence/presentation?${params}`,{signal});
+          if(signal.aborted)return;
+          const next={...empty(),...result};
+          setState(current=>{
+            const unchanged=JSON.stringify(current.value)===JSON.stringify(next);
+            if(unchanged&&current.loaded&&current.error==="")return current;
+            return {value:unchanged?current.value:next,loaded:true,error:"",starting:false};
+          });
+          recoveryAttempts=0;
         }
-        setState(current=>{
-          const outcome=failedReadOutcome(cause,{shown:current.loaded,started:false});
-          return outcome==="refused"?{value:empty(),loaded:false,error:userMessage(cause)}:outcome==="in-place"?{...current,error:userMessage(cause)}:current;
-        });
-        // A 503 says Chief's workspace is still starting, waking or recovering. Read again until
-        // it answers, so its status line goes away when the workspace has started, also where
-        // nothing else asks for this read again (`poll: false`).
-        if(cause instanceof ApiError&&cause.status===503){
-          recoveryAttempts++;
-          recoveryTimer=window.setTimeout(()=>void load(),Math.min(recoveryAttempts,5)*1000);
+        catch(cause){
+          if(signal.aborted)return;
+          if(cause instanceof ApiError&&cause.status===503&&cause.code==="agent_session_starting"){
+            setState(current=>current.error===""?current:{...current,error:""});
+            recoveryAttempts++;
+            if(!document.hidden){
+              recoveryTimer=window.setTimeout(()=>{recoveryTimer=undefined;poller.trigger();},Math.min(recoveryAttempts,5)*1000);
+            }
+            return;
+          }
+          setState(current=>{
+            const outcome=failedReadOutcome(cause,{shown:current.loaded,started:false});
+            const starting=cause instanceof ApiError&&cause.status===503;
+            return outcome==="refused"?{value:empty(),loaded:false,error:userMessage(cause),starting}:outcome==="in-place"?{...current,error:userMessage(cause),starting}:current;
+          });
+          // A 503 says Chief's workspace is still starting, waking or recovering. Read again until
+          // it answers, so its status line goes away when the workspace has started, also where
+          // nothing else asks for this read again (`poll: false`).
+          if(cause instanceof ApiError&&cause.status===503&&!document.hidden){
+            recoveryAttempts++;
+            recoveryTimer=window.setTimeout(()=>{recoveryTimer=undefined;poller.trigger();},Math.min(recoveryAttempts,5)*1000);
+          }
         }
-      }
+      },
     });
-    void load();const timer=poll?window.setInterval(()=>{if(!document.hidden)void load();},3000):undefined;
-    return()=>{abort.abort();window.clearInterval(timer);window.clearTimeout(recoveryTimer);};
+    return()=>{clearRecovery();poller.stop();};
   },[orgId,resourceId,conversationId,active,poll,revision]);
-  return {...state.value,error:state.error,loaded:state.loaded,refresh};
+  return {...state.value,error:state.error,starting:state.starting,loaded:state.loaded,refresh};
 }
 export type PendingOperation<T=unknown>={operationId:string;value:T};
 const pendingOperations=new Map<string,PendingOperation<any>>();

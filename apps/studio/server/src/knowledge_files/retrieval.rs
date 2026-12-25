@@ -2,7 +2,7 @@
 //! Results always carry that revision and each document's standing.
 use super::graph::{self, Graph};
 use super::*;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -61,6 +61,23 @@ struct Neighbors {
 
 const STANDINGS: [&str; 4] = ["accepted", "proposed", "historical", "reference"];
 
+/// Refuses a standing no document has: it would match nothing and read as an empty project.
+fn known_standing(standing: Option<&str>) -> AppResult<()> {
+    if standing.is_some_and(|standing| !STANDINGS.contains(&standing)) {
+        return Err(invalid(
+            "Standing is accepted, proposed, historical or reference.",
+        ));
+    }
+    Ok(())
+}
+
+/// Adds the reason to a result that is empty because its filter names nothing in use.
+fn noted(result: &mut Value, rows: &str, note: Option<String>) {
+    if let Some(note) = note.filter(|_| result[rows].as_array().is_some_and(Vec::is_empty)) {
+        result["note"] = json!(note);
+    }
+}
+
 /// Reuses an immutable published graph before reading any object-store content.
 /// The current head is resolved for every request that does not pin a revision.
 pub(super) async fn published_graph(
@@ -73,20 +90,37 @@ pub(super) async fn published_graph(
         Some(revision) => revision,
         None => head(state, project).await?.ok_or(AppError::NotFound)?,
     };
-    if let Some(graph) = graph::cached_graph(project, revision, storage.identity()) {
-        return Ok(graph);
-    }
-    let snapshot = load_unchecked(state, project, Some(revision), storage).await?;
-    Ok(graph::cached(project, revision, storage.identity(), || {
-        Graph::build(
-            revision,
-            snapshot
-                .files
-                .into_iter()
-                .map(|(id, path, content, _)| (id, path, content))
-                .collect(),
-        )
-    }))
+    graph::get_or_build(project, revision, storage.identity(), || async {
+        let (_, manifest) = manifest_at(state, project, Some(revision), storage).await?;
+        let parent = manifest
+            .parent_revision
+            .and_then(|id| graph::cached_graph(project, id, storage.identity()));
+        let indexed = futures::stream::iter(manifest.files)
+            .map(|file| {
+                let parent = parent.as_deref();
+                async move {
+                    if let Some(node) = parent.and_then(|g| g.nodes.get(&file.id))
+                        && node.path == file.path
+                        && node.object.as_ref() == Some(&file.object)
+                    {
+                        return Ok(Arc::clone(node));
+                    }
+                    let bytes = storage.read(&file.object).await?;
+                    let content = String::from_utf8(bytes).map_err(anyhow::Error::from)?;
+                    Ok::<_, AppError>(Arc::new(graph::Node::index(
+                        file.id,
+                        file.path,
+                        content,
+                        Some(file.object),
+                    )))
+                }
+            })
+            .buffered(8)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(Graph::from_nodes(revision, indexed))
+    })
+    .await
 }
 
 /// Builds (or reuses) the derived graph for an authorized exact revision.
@@ -142,21 +176,13 @@ pub(super) async fn execute(
             if input.query.trim().is_empty() || input.query.len() > 2000 {
                 return Err(invalid("Provide a search query up to 2000 characters."));
             }
-            if input
-                .standing
-                .as_deref()
-                .is_some_and(|s| !STANDINGS.contains(&s))
-            {
-                return Err(invalid(
-                    "Standing is accepted, proposed, historical or reference.",
-                ));
-            }
+            known_standing(input.standing.as_deref())?;
             let prefix = path_prefix(input.path.as_deref())?;
             let graph = graph_at(state, authority, input.revision, storage).await?;
             let limit = input.limit.unwrap_or(10).clamp(1, 50);
             // A path filter applies before the limit, so rank every match, then keep the limit.
             let hits: Vec<_> = graph
-                .search(
+                .search_current(
                     &input.query,
                     input.standing.as_deref(),
                     &input.types,
@@ -170,7 +196,7 @@ pub(super) async fn execute(
                 .filter(|(id, _)| graph.under(*id, prefix))
                 .take(limit)
                 .collect();
-            Ok(json!({
+            let mut found = json!({
                 "revision": graph.revision,
                 "results": hits.iter().map(|(id, score)| {
                     let mut hit = graph.summary(*id);
@@ -179,12 +205,15 @@ pub(super) async fn execute(
                     hit["rationale"] = json!(graph.rationale(*id));
                     hit
                 }).collect::<Vec<_>>(),
-            }))
+            });
+            noted(&mut found, "results", graph.unused_types(&input.types));
+            Ok(found)
         }
         "knowledge.list" => {
             let input: List = serde_json::from_value(args.clone()).map_err(|_| {
                 invalid("Provide optional revision, types, standing, proposed, path, limit.")
             })?;
+            known_standing(input.standing.as_deref())?;
             let prefix = path_prefix(input.path.as_deref())?;
             let graph = graph_at(state, authority, input.revision, storage).await?;
             let proposed = matches!(input.proposed, Some(Proposed::Any));
@@ -205,6 +234,9 @@ pub(super) async fn execute(
                 // The body is already in the graph, so a one-line summary costs no read.
                 .map(|n| {
                     let mut document = graph.summary(n.id);
+                    if document["standing"] == "proposed" {
+                        document["contentSha256"] = json!(digest(n.content.as_bytes()));
+                    }
                     document["snippet"] = json!(graph.snippet(n.id, ""));
                     document["rationale"] = json!(graph.rationale(n.id));
                     document
@@ -215,7 +247,9 @@ pub(super) async fn execute(
             if proposed || input.standing.as_deref() == Some("proposed") {
                 name_proposers(state, authority.project_id, &graph, &mut documents, storage).await;
             }
-            Ok(json!({"revision":graph.revision,"documents":documents,"next":next}))
+            let mut listed = json!({"revision":graph.revision,"documents":documents,"next":next});
+            noted(&mut listed, "documents", graph.unused_types(&input.types));
+            Ok(listed)
         }
         "knowledge.get" => {
             let input: Get = serde_json::from_value(args.clone())
@@ -228,9 +262,19 @@ pub(super) async fn execute(
             }
             .ok_or(AppError::NotFound)?;
             let mut document = graph.summary(node.id);
+            if let Some(current) = graph.successor(node.id) {
+                document["successor"] = graph.summary(current);
+                document["successor"]["content"] = json!(graph.nodes[&current].content);
+            }
             document["content"] = json!(node.content);
             document["rationale"] = json!(graph.rationale(node.id));
             Ok(json!({"revision":graph.revision,"document":document,"links":graph.links(node.id)}))
+        }
+        "knowledge.lesson_index" => {
+            let revision: Option<Uuid> = serde_json::from_value(args["revision"].clone())
+                .map_err(|_| invalid("Give revision as a revision ID."))?;
+            let graph = graph_at(state, authority, revision, storage).await?;
+            Ok(graph.lesson_index().json())
         }
         "knowledge.neighbors" => {
             let input: Neighbors = serde_json::from_value(args.clone()).map_err(|_| {
@@ -251,14 +295,16 @@ pub(super) async fn execute(
                 direction,
                 input.limit.unwrap_or(25).clamp(1, 100),
             );
-            Ok(json!({
+            let mut found = json!({
                 "revision": graph.revision,
                 "start": graph.summary(input.id),
                 "complete": walk.complete(),
                 "limitReached": walk.limit_reached,
                 "depthReached": walk.depth_reached,
                 "neighbors": walk.neighbors,
-            }))
+            });
+            noted(&mut found, "neighbors", graph.unused_relations(&input.rels));
+            Ok(found)
         }
         _ => Err(invalid("Unknown knowledge operation.")),
     }
@@ -307,6 +353,83 @@ pub(super) async fn with_provenance(
     found["receipts"] = receipts;
     found["proposedBy"] = proposed_by;
     Ok(found)
+}
+
+pub(crate) async fn open_decisions(state: &AppState, grant: &Grant) -> AppResult<Value> {
+    let authority = Authority::from(grant);
+    authorize(state, &authority, "read").await?;
+    let Some(revision) = head(state, grant.project_id).await? else {
+        return empty_read("knowledge.list");
+    };
+    let storage = Storage::configured()?;
+    let graph = graph_at(state, &authority, Some(revision), &storage).await?;
+    let types = ["decision".to_owned()];
+    let mut proposals = Vec::new();
+    let mut documents = Vec::new();
+    for id in graph.nodes.keys().copied() {
+        if !graph.lists(id, &types, None, true)
+            || graph
+                .successor(id)
+                .is_some_and(|successor| graph.lists(successor, &types, None, true))
+        {
+            continue;
+        }
+        let mut document = graph.summary(id);
+        if document["standing"] == "proposed" {
+            proposals.push(id.to_string());
+        }
+        document["snippet"] = json!(graph.snippet(id, ""));
+        document["rationale"] = json!(graph.rationale(id));
+        documents.push(document);
+    }
+    if !proposals.is_empty() {
+        let audience: BTreeMap<String, (bool, bool, bool)> =
+            sqlx::query_as::<_, (String, bool, bool, bool)>(
+                "SELECT proposal.id, \
+               EXISTS (SELECT 1 FROM thread_activity e WHERE e.org_id=$1 AND e.project_id=$2 \
+                 AND e.subject_kind='document' AND e.subject_id=proposal.id \
+                 AND e.kind='review_requested' AND cardinality(e.addressed)>0), \
+               EXISTS (SELECT 1 FROM thread_activity e WHERE e.org_id=$1 AND e.project_id=$2 \
+                 AND e.subject_kind='document' AND e.subject_id=proposal.id \
+                 AND e.kind='review_requested' AND $4=ANY(e.addressed)), \
+               EXISTS (SELECT 1 FROM workspace_artifacts a JOIN resources r ON r.id=a.thread_id \
+                 WHERE a.document_id=proposal.id::uuid AND r.org_id=$1 AND r.project_id=$2 \
+                   AND (r.creator_id=$4 OR EXISTS (SELECT 1 FROM workspace_thread_members m \
+                     WHERE m.thread_id=a.thread_id AND m.user_id=$4))) \
+             FROM unnest($3::text[]) AS proposal(id)",
+            )
+            .bind(grant.org_id)
+            .bind(grant.project_id)
+            .bind(&proposals)
+            .bind(grant.actor_id)
+            .fetch_all(&state.pool)
+            .await?
+            .into_iter()
+            .map(|(id, requested, asked, participant)| (id, (requested, asked, participant)))
+            .collect();
+        for document in documents
+            .iter_mut()
+            .filter(|row| row["standing"] == "proposed")
+        {
+            let deciders = decision_deciders(document);
+            let mut has_deciders = false;
+            let mut named = false;
+            for decider in deciders {
+                has_deciders = true;
+                named |= decider == grant.actor_id;
+            }
+            let (requested, asked, participant) = document["id"]
+                .as_str()
+                .and_then(|id| audience.get(id))
+                .copied()
+                .unwrap_or_default();
+            document["waitingOnYou"] =
+                json!(named || asked || (!has_deciders && !requested && participant));
+        }
+    }
+    name_proposers(state, grant.project_id, &graph, &mut documents, &storage).await;
+    authorize(state, &authority, "read").await?;
+    Ok(json!({"revision":revision,"documents":documents}))
 }
 
 /// Adds `proposedBy` to each proposal row, as `knowledge.get` does. The proposer only

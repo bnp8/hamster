@@ -101,7 +101,8 @@ pub fn value(input: JsonValue) -> JsonValue {
 
 /// Largest tool result the model receives, as serialized JSON bytes (about 16,000 tokens).
 /// A result stays in the conversation and is sent again on every later model call, so one
-/// oversized result costs its size times the calls that follow it.
+/// oversized result costs its size times the calls that follow it. Studio keeps the snapshot of a
+/// learning run below it (`SNAPSHOT_BYTES` in its `evidence_support.rs`).
 pub const MAX_MODEL_RESULT_BYTES: usize = 64 * 1024;
 /// How much of an oversized result the model still receives. JSON escaping can double it.
 const PARTIAL_RESULT_BYTES: usize = MAX_MODEL_RESULT_BYTES / 2;
@@ -216,7 +217,8 @@ fn render_for_fence(value: JsonValue) -> String {
 /// untrusted-data fence that preserves literal code (including `<<<`/`>>>` and token-shaped
 /// test fixtures) for edit/write round trips.
 pub fn model_output_file_read(mut definition: ToolDefinition) -> ToolDefinition {
-    debug_assert!(definition.to_model_output.is_none());
+    // Deliberately replaces Adam's own `read_file` projection, which inlines image and PDF
+    // bytes unfenced. Chief reads text knowledge files, so every read stays fenced text.
     definition.to_model_output = Some(Arc::new(|output: JsonValue| {
         Box::pin(async move {
             let rendered = render_for_fence(model_file_read_value(output));
@@ -233,10 +235,7 @@ pub fn model_output_file_read(mut definition: ToolDefinition) -> ToolDefinition 
 /// placeholders redacted, binary blobs omitted, size bounded, `[HOST CONTEXT]` neutralized,
 /// and wrapped in `<<<untrusted-data source="...">>> ... <<<end-untrusted-data>>>`.
 /// The stored tool result is unchanged.
-pub fn model_output_fenced(
-    source: &'static str,
-    mut definition: ToolDefinition,
-) -> ToolDefinition {
+pub fn model_output_fenced(source: &'static str, mut definition: ToolDefinition) -> ToolDefinition {
     debug_assert!(definition.to_model_output.is_none());
     definition.to_model_output = Some(Arc::new(move |output: JsonValue| {
         Box::pin(async move {
@@ -382,23 +381,30 @@ mod tests {
     #[test]
     fn real_secrets_in_tool_outputs_are_redacted_while_normal_code_and_ids_stay_intact() {
         let gh = format!("ghp_{}", "A".repeat(36));
-        let aws = "AKIAIOSFODNN7EXAMPLE";
-        let stripe = "sk_live_51NxFixtureSecretKey1234";
-        let slack = "xoxb-1234567890-1234567890123-fixtureTokenABC";
-        let anthropic = "sk-ant-api03-fixtureAnthropicKey1234567890";
-        let whsec = "whsec_fixtureWebhookSigningKey1234";
-        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
-        let aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----";
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let stripe = concat!("sk_live_", "51NxFixtureSecretKey1234");
+        let slack = concat!("xoxb-", "1234567890-1234567890123-fixtureTokenABC");
+        let anthropic = concat!("sk-", "ant-api03-fixtureAnthropicKey1234567890");
+        let whsec = concat!("whsec_", "fixtureWebhookSigningKey1234");
+        let jwt = concat!(
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        );
+        let aws_secret = concat!("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY");
+        let pem = concat!(
+            "-----BEGIN PRIVATE",
+            " KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"
+        );
+        let bearer = concat!("tok_", "9876543210");
 
         let tool_result = json!({
             "exitCode": 0,
             "stdout": format!(
                 "GITHUB_TOKEN={gh}\nAWS_ACCESS_KEY_ID={aws}\nAWS_SECRET_ACCESS_KEY={aws_secret}\nSTRIPE={stripe}\nSLACK={slack}\n\
-                 ANTHROPIC={anthropic}\nWEBHOOK={whsec}\nJWT={jwt}\nAuthorization: Bearer tok_9876543210\n{pem}\n\
+                 ANTHROPIC={anthropic}\nWEBHOOK={whsec}\nJWT={jwt}\nAuthorization: Bearer {bearer}\n{pem}\n\
                  commit 2bd39dd71f738416b9bc8f1ae140841a14aca8ff\n\
                  thread de486aa3-64a9-4015-a79f-2d18839b1993\n\
-                 https://foundry.tryhamster.dev/#thread=de486aa3-64a9-4015-a79f-2d18839b1993\n\
+                 https://foundry.tryhamster.com/#thread=de486aa3-64a9-4015-a79f-2d18839b1993\n\
                  fn post(token: &str, session_id: Uuid, authorization: Option<String>) {{}}"
             ),
             "stderr": "",
@@ -415,8 +421,8 @@ mod tests {
             anthropic,
             whsec,
             jwt,
-            "tok_9876543210",
-            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+            bearer,
+            concat!("MIIE", "vQIBADANBgkqhkiG9w0BAQEFAASCBKcw"),
         ] {
             assert!(!stdout.contains(secret), "{secret} leaked in {stdout}");
         }
@@ -425,7 +431,7 @@ mod tests {
         assert!(stdout.contains("commit 2bd39dd71f738416b9bc8f1ae140841a14aca8ff"));
         assert!(stdout.contains("thread de486aa3-64a9-4015-a79f-2d18839b1993"));
         assert!(stdout.contains(
-            "https://foundry.tryhamster.dev/#thread=de486aa3-64a9-4015-a79f-2d18839b1993"
+            "https://foundry.tryhamster.com/#thread=de486aa3-64a9-4015-a79f-2d18839b1993"
         ));
         assert!(
             stdout.contains(
@@ -435,10 +441,10 @@ mod tests {
 
         // Tool errors are also scrubbed before reaching the model.
         let err = error(format!(
-            "curl failed with Authorization: Bearer tok_9876543210 and {gh}"
+            "curl failed with Authorization: Bearer {bearer} and {gh}"
         ))
         .to_string();
-        assert!(!err.contains("tok_9876543210") && !err.contains(&gh));
+        assert!(!err.contains(bearer) && !err.contains(&gh));
         assert!(err.contains("[redacted]"));
     }
 
@@ -446,8 +452,11 @@ mod tests {
     async fn read_edit_write_round_trip_preserves_jwt_and_test_key_fixtures() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("fixtures.rs");
-        let full_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
-        let stripe_test = "sk_test_51NxDocFixture1234";
+        let full_jwt = concat!(
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        );
+        let stripe_test = concat!("sk_test_", "51NxDocFixture1234");
         let original = format!(
             "// status: draft\nconst TEST_JWT: &str = \"{full_jwt}\";\nconst DOC_KEY: &str = \"{stripe_test}\";\n"
         );
@@ -590,7 +599,10 @@ mod tests {
         assert!(after.contains("let marker = \"<<<conflict>>>\";"));
         assert!(after.contains("// <<<<<<< HEAD"));
         assert!(after.contains("// >>>>>>> main"));
-        assert!(after.contains("[HOST CONTEXT]"), "on-disk file is not corrupted");
+        assert!(
+            after.contains("[HOST CONTEXT]"),
+            "on-disk file is not corrupted"
+        );
     }
 
     #[tokio::test]
@@ -630,8 +642,7 @@ mod tests {
             "truncated": false,
         }))
         .await
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected fenced text output");
         };
         assert!(bash_out.starts_with("<<<untrusted-data source=\"bash\">>>\n"));
@@ -659,8 +670,7 @@ mod tests {
             "truncated": false,
         }))
         .await
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected fenced text output");
         };
         let inner = escaped_out

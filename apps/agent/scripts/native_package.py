@@ -27,12 +27,20 @@ import tarfile
 import tempfile
 
 APPLICATION = "system-agent"
+REVISION = "bin/system-agent.revision"
 VERTEX_MODELS = ("gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon")
 SOURCE_ROOTS = ("src", "agent", "delivery", "extensions", "evals", "vendor", "sandbox")
 SOURCE_FILES = ("Cargo.toml", "Cargo.lock", "build.rs", "LICENSE")
 # Reviewed qualification source participates in the same authored identity as
 # Rust and native agent sources; this is not a general Python payload allowance.
 QUALIFICATION_SOURCE_FILES = frozenset({"evals/fixtures/synthetic_oauth_provider.py"})
+# A non-Rust file under src/ is authored source only when Rust under src/ compiles it in
+# by literal path, relative to the Rust file or to the Cargo manifest.
+EMBEDDED_SOURCE = re.compile(r'include_str!\(\s*"([^"\\]+)"\s*\)')
+MANIFEST_SOURCE = re.compile(
+    r'include_str!\(\s*concat!\(\s*env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,'
+    r'\s*"/src/([^"\\]+)"\s*,?\s*\)\s*\)'
+)
 HASH = re.compile(r"^[0-9a-f]{64}$")
 IDENTITY_PREFIX = "shared/identity/"
 # The agent kit's thread-writing rules, which the coding session's guide includes
@@ -174,8 +182,24 @@ def authored_source(root, name):
     return root / name
 
 
+def embedded_sources(src):
+    """The files under `src` that a Rust file under it embeds with include_str!."""
+    src = src.absolute()
+    found = set()
+    for source in sorted(src.rglob("*.rs")) if src.is_dir() else ():
+        rust = source.read_text(encoding="utf-8")
+        targets = [source.parent / target for target in EMBEDDED_SOURCE.findall(rust)]
+        targets.extend(src / target for target in MANIFEST_SOURCE.findall(rust) if not target.startswith("/"))
+        for target in targets:
+            path = pathlib.Path(os.path.normpath(target))
+            if path.is_relative_to(src):
+                found.add(path)
+    return found
+
+
 def source_files(root, generated=False):
     paths = [root / name for name in SOURCE_FILES]
+    embedded = embedded_sources(root / "src")
     for name in SOURCE_ROOTS:
         for path in sorted((root / name).rglob("*")):
             if name == "delivery" and ".adam" in path.relative_to(root).parts:
@@ -192,6 +216,7 @@ def source_files(root, generated=False):
                     continue
                 require(path.suffix in (".rs", ".md", ".toml") or path.name in (".gitignore", "LICENSE")
                         or path.relative_to(root).as_posix() in QUALIFICATION_SOURCE_FILES
+                        or (name == "src" and pathlib.Path(os.path.normpath(path.absolute())) in embedded)
                         or (name == "vendor" and path.name in ("LICENSE.txt", "NOTICE.txt"))
                         or (name == "extensions" and path.name == "Cargo.lock")
                         or (name == "sandbox" and (path.suffix in (".sh", ".js") or path.name == "contract"))
@@ -299,7 +324,7 @@ def valid_execution(execution):
     if (set(execution) not in (fields, fields | {"sandboxBackend"})
             or execution.get("sandboxBackend", "docker") not in ("docker", "process", "ax", "openshell")
             or execution.get("profile") not in ("studio", "local")
-            or execution.get("modelProvider") not in ("chatgpt", "openai", "anthropic", "openrouter", "tuara", "vertex")
+            or execution.get("modelProvider") not in ("chatgpt", "openai", "anthropic", "openrouter", "tuara", "vertex", "bedrock")
             or not valid_model_id(execution.get("modelId"), execution.get("modelProvider"))
             or type(execution.get("contextWindowTokens")) is not int
             or not 4096 <= execution["contextWindowTokens"] <= 2_000_000):
@@ -379,6 +404,23 @@ def inventory(root):
     return result
 
 
+def package_revision(source):
+    """The line `bin/system-agent.revision` holds: the commit a running agent reports.
+
+    The agent reads it beside its executable at startup (`<executable>.revision`,
+    extensions/service-lifecycle/src/version.rs), so no build stamps the commit into the
+    binary. The sandbox bundle never carries it: that bundle's digest decides whether a
+    sandbox's agent is replaced, and a commit that changes no agent code must not."""
+    return source["gitCommit"] + ("-dirty" if source["dirty"] else "") + "\n"
+
+
+def verify_revision(root, manifest):
+    """The revision file names the manifest's commit; older packages have no such file."""
+    require(REVISION not in manifest["files"]
+            or (root / REVISION).read_text() == package_revision(manifest["source"]),
+            "Agent revision file disagrees with the package's source commit")
+
+
 def deployment_identity(source_graph_hash, binary_hash):
     return "build:" + hashlib.sha256((source_graph_hash + ":" + binary_hash).encode()).hexdigest()[:32]
 
@@ -402,7 +444,7 @@ def binary_platform(path):
     raise ValueError("Only native Linux ELF and macOS Mach-O packages are supported")
 
 
-def stage_sandbox(stage, app, env, args):
+def stage_sandbox(stage, app, env, args, runner):
     """The sandbox agent the lifecycle owner delivers (sandbox_bundle.py), from this build.
 
     Compiles the in-sandbox definitions with the sandbox's own execution profile in the
@@ -420,10 +462,10 @@ def stage_sandbox(stage, app, env, args):
                 "oss-verdict executable is not for this package's platform")
     with tempfile.TemporaryDirectory(prefix="system-sandbox-") as temporary:
         compiled = pathlib.Path(temporary)
-        run([str(binary), "adam-compile", str(app / "delivery")], cwd=app,
+        run([*runner, str(binary), "adam-compile", str(app / "delivery")], cwd=app,
             env=dict(local, SYSTEM_AGENT_ROLE="delivery"), stdout=subprocess.DEVNULL)
         shutil.move(app / "delivery/.adam", compiled / "delivery")
-        run([str(binary), "adam-compile", str(app)], cwd=app, env=local, stdout=subprocess.DEVNULL)
+        run([*runner, str(binary), "adam-compile", str(app)], cwd=app, env=local, stdout=subprocess.DEVNULL)
         shutil.move(app / ".adam", compiled / "discovery")
         sandbox_bundle.build(binary, app, compiled / "delivery", compiled / "discovery",
                              args.model_provider, args.model_id, stage / "sandbox", verdict)
@@ -478,6 +520,13 @@ def stage_root(directory):
         yield root
 
 
+def archive_member(member):
+    # Hosted build volumes propagate setgid to new directories. Never ship it.
+    if member.isdir():
+        member.mode &= ~stat.S_ISGID
+    return member
+
+
 def build(args):
     require(valid_execution({"sandboxBackend": args.sandbox_backend, "profile": args.execution_profile,
                             "modelProvider": args.model_provider, "modelId": args.model_id,
@@ -498,6 +547,19 @@ def build(args):
                 "SYSTEM_AGENT_CONTEXT_WINDOW_TOKENS": str(args.context_window)})
     target = run(["rustc", "-vV"], env=env, capture_output=True, text=True).stdout
     rust_target = next(line.split(": ", 1)[1] for line in target.splitlines() if line.startswith("host: "))
+    machine = platform.machine()
+    runner = []
+    if args.target:
+        require(rust_target == "x86_64-unknown-linux-gnu", "Cross-build the Linux arm64 package on Linux x86_64")
+        rust_target = args.target
+        machine = "aarch64"
+        runner = ["qemu-aarch64"]
+        env.update(CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc",
+                   CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc",
+                   CXX_aarch64_unknown_linux_gnu="aarch64-linux-gnu-g++",
+                   AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar",
+                   PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig",
+                   PKG_CONFIG_ALLOW_CROSS_aarch64_unknown_linux_gnu="1")
     sdk = sdk_identity(root)
     version = re.search(r'^version = "([^"\n]+)"$', (root / "Cargo.toml").read_text(), re.M)[1]
     out = pathlib.Path(args.output).resolve()
@@ -532,21 +594,25 @@ def build(args):
         binaries = ["--bin", APPLICATION]
         if args.sandbox_backend == "ax":
             binaries += ["--bin", "system-ax-sandbox"]
+        if args.target:
+            binaries += ["--target", rust_target]
         run(["cargo", "build", "--locked", "--profile", args.profile, *binaries,
              "--target-dir", str(cache)], cwd=app, env=env)
+        if args.target:
+            cache = cache / rust_target
         binary = cache / ("debug" if args.profile == "dev" else "release") / APPLICATION
         (stage / "bin").mkdir()
         shutil.copyfile(binary, stage / "bin/system-agent")
         (stage / "bin/system-agent").chmod(0o555)
         if args.sandbox_backend == "ax":
             actor = binary.parent / "system-ax-sandbox"
-            require(binary_platform(actor) == (platform.system(), platform.machine()),
+            require(binary_platform(actor) == (platform.system(), machine),
                     "AX actor binary platform disagrees")
             shutil.copyfile(actor, stage / "bin/system-ax-sandbox")
             (stage / "bin/system-ax-sandbox").chmod(0o555)
         if platform.system() == "Linux":
-            stage_sandbox(stage, app, env, args)
-        run([str(stage / "bin/system-agent"), "adam-compile", str(app)], cwd=app,
+            stage_sandbox(stage, app, env, args, runner)
+        run([*runner, str(stage / "bin/system-agent"), "adam-compile", str(app)], cwd=app,
             env=env, stdout=subprocess.DEVNULL)
         metadata = compiler_identity(app)
         require(metadata["generator"]["version"] == sdk["version"], "Compiler and linked SDK versions disagree")
@@ -560,9 +626,10 @@ def build(args):
         helper = stage / "bin/native_package.py"
         shutil.copyfile(pathlib.Path(__file__), helper)
         helper.chmod(0o555)
+        (stage / REVISION).write_text(package_revision({"gitCommit": commit, "dirty": dirty}))
         shutil.copyfile(root / "docs/native-package.schema.json", stage / "manifest.schema.json")
-        require(binary_platform(stage / "bin/system-agent") == (platform.system(), platform.machine()),
-                "Built executable does not match the native host platform")
+        require(binary_platform(stage / "bin/system-agent") == (platform.system(), machine),
+                "Built executable does not match the package target")
         binary_hash = digest(stage / "bin/system-agent")
         manifest_hash = metadata["compile"]["manifest"]["sha256"]
         manifest = {"formatVersion": 1,
@@ -572,7 +639,7 @@ def build(args):
                                "files": files, "packagedFiles": packaged_source},
                     "adamSdk": sdk,
                     "platform": {"rustTarget": rust_target, "os": platform.system(),
-                                 "architecture": platform.machine()},
+                                 "architecture": machine},
                     "build": {"profile": args.profile, "rustc": target.splitlines()[0],
                               "execution": {"sandboxBackend": args.sandbox_backend, "profile": args.execution_profile,
                                             "modelProvider": args.model_provider,
@@ -585,13 +652,13 @@ def build(args):
         (stage / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
         for path in stage.rglob("*"):
             if path.is_file():
-                path.chmod(0o555 if path.parent == stage / "bin" else 0o444)
+                path.chmod(0o555 if path.parent == stage / "bin" and path != stage / REVISION else 0o444)
         (stage / "manifest.json").chmod(0o444)
         verify(stage)
         archive = out / (stage.name + ".tar.gz")
         require(not archive.exists(), "Refuse to replace an existing package")
         with tarfile.open(archive, "w:gz") as tar:
-            tar.add(stage, arcname=stage.name)
+            tar.add(stage, arcname=stage.name, filter=archive_member)
         checksum = digest(archive)
         archive.with_suffix(archive.suffix + ".sha256").write_text(checksum + "  " + archive.name + "\n")
         print(json.dumps({"archive": str(archive), "sha256": checksum,
@@ -629,7 +696,7 @@ def verify(root, expected_manifest=None, sandbox_executable=True):
     require(inventory(root) == manifest["files"], "Package contains missing or unlisted files")
     app = root / "app"
     sources = manifest["source"]
-    allowed = {"bin/system-agent", "bin/native_package.py", "manifest.schema.json",
+    allowed = {"bin/system-agent", REVISION, "bin/native_package.py", "manifest.schema.json",
                "sandbox/agent.tar.gz", "sandbox/agent.json"}
     if execution.get("sandboxBackend") == "ax":
         allowed.add("bin/system-ax-sandbox")
@@ -640,6 +707,7 @@ def verify(root, expected_manifest=None, sandbox_executable=True):
         require(pathlib.PurePosixPath(name).name not in (".env", "auth.json", "oauth.secret")
                 and not name.endswith((".db", ".sqlite", ".sqlite3", ".env")),
                 "Private runtime material cannot enter a package")
+    verify_revision(root, manifest)
     verify_sandbox(root, manifest, sandbox_executable)
     require(source_digest(sources["files"]) == sources["sha256"], "Authored source identity disagrees")
     require(source_files(app, generated=True) == sources["packagedFiles"], "Packaged authored snapshot disagrees")
@@ -729,6 +797,20 @@ def execution_environment(execution):
             "SYSTEM_AGENT_CONTEXT_WINDOW_TOKENS": str(execution["contextWindowTokens"])}
 
 
+def launch_environment(execution, env):
+    """AWS ships one signed OpenShell agent for both platform model bindings."""
+    selected = execution_environment(execution)
+    if (execution["profile"] == "studio" and execution.get("sandboxBackend") == "openshell"
+            and execution["modelProvider"] == "bedrock"
+            and env.get("SYSTEM_AGENT_MODEL_PROVIDER") == "openrouter"
+            and env.get("SYSTEM_AGENT_MODEL_ID") == "particle-ai/particle-1"
+            and all(env.get("SYSTEM_AGENT_MODEL_BROKER_" + key) for key in ("URL", "CA_FILE", "TOKEN_FILE"))):
+        # The agent validates the broker transport. Never substitute a local API key.
+        selected["SYSTEM_AGENT_MODEL_PROVIDER"] = "openrouter"
+        selected["SYSTEM_AGENT_MODEL_ID"] = "particle-ai/particle-1"
+    return selected
+
+
 def validate_owner_routes(manifest, env):
     require(env.get("SYSTEM_SETUP_ONLY", "0") in ("0", "1"), "SYSTEM_SETUP_ONLY must be 0 or 1")
     raw = env.get("ADAM_STUDIO_ORGANIZATION_EXECUTION_JSON", "")
@@ -777,7 +859,7 @@ def launch(args):
             or env["SYSTEM_AGENT_EXPECTED_DEPLOYMENT_ID"] == manifest["artifacts"]["nativeDeploymentId"],
             "Selected native deployment identity disagrees with package")
     execution = manifest["build"]["execution"]
-    for key, value in execution_environment(execution).items():
+    for key, value in launch_environment(execution, env).items():
         # The package selects the startup model, including after a model upgrade.
         # An installation's previous model must not prevent that package launching.
         if key != "SYSTEM_AGENT_MODEL_ID":
@@ -821,6 +903,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     package = commands.add_parser("build")
     package.add_argument("--output", default="target/packages")
+    package.add_argument("--target", choices=("aarch64-unknown-linux-gnu",))
     package.add_argument("--target-dir")
     package.add_argument("--stage-dir", help="persistent stage, one per execution configuration and target directory")
     package.add_argument("--profile", choices=("release", "dev"), default="release")
@@ -829,7 +912,7 @@ def main():
                                            "to deliver in the sandbox agent; Linux packages only")
     package.add_argument("--sandbox-backend", choices=("docker", "process", "ax", "openshell"), default="docker")
     package.add_argument("--execution-profile", choices=("studio", "local"), default="studio")
-    package.add_argument("--model-provider", choices=("openai", "chatgpt", "anthropic", "openrouter", "tuara", "vertex"), default="chatgpt")
+    package.add_argument("--model-provider", choices=("openai", "chatgpt", "anthropic", "openrouter", "tuara", "vertex", "bedrock"), default="chatgpt")
     package.add_argument("--model-id")
     package.add_argument("--context-window", type=int, default=32768)
     for command in ("verify", "launch"):
@@ -841,7 +924,7 @@ def main():
     args = parser.parse_args()
     if args.command == "build":
         if args.model_id is None:
-            args.model_id = {"openrouter": "openai/gpt-oss-120b", "tuara": "google/gemini-4-argon", "anthropic": "claude-sonnet-5", "vertex": VERTEX_MODELS[0]}.get(args.model_provider, "gpt-6.1-sol")
+            args.model_id = {"openrouter": "openai/gpt-oss-120b", "tuara": "google/gemini-4-argon", "anthropic": "claude-sonnet-5", "vertex": VERTEX_MODELS[0], "bedrock": "us.anthropic.claude-sonnet-5-5"}.get(args.model_provider, "gpt-6.1-sol")
         require(4096 <= args.context_window <= 2_000_000, "Invalid model context window")
         require(valid_model_id(args.model_id, args.model_provider), "Invalid configured model identifier")
         build(args)

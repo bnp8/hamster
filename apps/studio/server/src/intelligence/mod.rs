@@ -1,4 +1,5 @@
 //! Studio-owned intelligence records and the scoped native harness adapter.
+mod ancestry;
 pub mod broker;
 pub mod budgets;
 pub mod channels;
@@ -13,9 +14,16 @@ pub mod organization;
 pub mod outbound_connections;
 pub mod outreach;
 pub mod presentation;
+pub(crate) mod projects;
+mod projects_records;
+#[cfg(test)]
+mod projects_records_smoke;
+#[cfg(test)]
+mod projects_smoke;
 pub mod research;
 pub(crate) mod runtime_affinity;
 mod slow_call;
+mod source;
 pub(crate) mod sources;
 #[cfg(test)]
 mod telemetry_scope_smoke;
@@ -128,6 +136,8 @@ struct Claims {
     actor_id: Uuid,
     session_id: String,
     #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
     external_grant_id: Option<Uuid>,
     #[serde(default)]
     root_session_id: Option<String>,
@@ -209,6 +219,9 @@ fn minion_permits(capability: &str, previews: bool) -> bool {
     matches!(
         capability,
         "context"
+            | "web.search"
+            | "web.search.report"
+            | "web.fetch"
             | "model.selection"
             | "telemetry.inference"
             | "telemetry.agent"
@@ -226,6 +239,8 @@ fn minion_permits(capability: &str, previews: bool) -> bool {
             | "team.suspend"
             | "team.coding"
             | "team.validation"
+            | "team.verdict_refresh.claim"
+            | "team.verdict_refresh.complete"
             | "team.code_checkpoint"
             | "team.code_checkpoint.read"
             | "team.source.list"
@@ -284,8 +299,32 @@ fn minion_authority_excludes_chief_operations() {
         "knowledge.publish",
         "workspace.create_thread",
         "workspace.command",
+        "workspace.setup_help",
         "outreach.prepare",
         "memory.remember",
+        "source.readiness",
+        "source.repositories.list",
+        "source.repositories.select",
+        "source.repositories.new",
+        "source.changes.list",
+        "source.changes.get",
+        "source.changes.comment",
+        "threads.handoff",
+        "threads.close",
+        "threads.reopen",
+        "conversation.readers",
+        "team.retry",
+        "team.answer",
+        "organization.list",
+        "organization.directory",
+        "organization.create_unit",
+        "organization.create_project",
+        "organization.update_unit",
+        "organization.update_project",
+        "goals.list",
+        "goals.get",
+        "incidents.list",
+        "incidents.get",
     ] {
         assert!(!minion_permits(denied, true), "{denied}");
     }
@@ -319,6 +358,15 @@ fn only_offered_reads_retry_and_only_on_an_access_rule_change() {
         "knowledge.decide",
         "memory.remember",
         "team.message",
+        "team.retry",
+        "team.answer",
+        "threads.close",
+        "threads.reopen",
+        "source.changes.comment",
+        "organization.create_unit",
+        "organization.create_project",
+        "organization.update_unit",
+        "organization.update_project",
     ] {
         assert!(!RETRIED_READS.contains(&write), "{write} must not retry");
     }
@@ -346,7 +394,7 @@ fn native_assertion(
         .filter(|s| s.len() <= 4096)
         .ok_or(AppError::Unauthorized)?;
     let now = chrono::Utc::now().timestamp().max(0) as u64;
-    let key = system_identity::proof::SigningKey::derive(secret, "agent-to-system")
+    let key = system_identity::proof::SigningKey::derive_p384(secret, "agent-to-system")
         .map_err(|_| AppError::Unauthorized)?;
     let claims: Claims =
         system_identity::proof::verify(token, &key.public_key(), principal, "studio-tools", now)
@@ -376,6 +424,8 @@ const RETRIED_READS: &[&str] = &[
     "goals.get",
     "organization.list",
     "organization.directory",
+    "projects.search",
+    "projects.read",
     "research.list",
     "research.read",
     "research.search",
@@ -383,11 +433,21 @@ const RETRIED_READS: &[&str] = &[
     "memory.search",
     "guidance.list",
     "guidance.get",
+    // Records what a turn works with, in the one statement after its check: a refused try has
+    // recorded nothing.
+    "guidance.package",
     "people.list",
     "vocabulary.glossary",
     "vocabulary.terms",
     "vocabulary.term",
     "vocabulary.coverage",
+    "source.readiness",
+    "source.repositories.list",
+    "source.changes.list",
+    "source.changes.get",
+    "workspace.setup_help",
+    "incidents.list",
+    "incidents.get",
 ];
 
 /// `runtime`: the call is for one of [`system_identity::RUNTIME_CAPABILITIES`]
@@ -411,7 +471,7 @@ async fn native_context(
         .as_deref()
         .unwrap_or(&claims.session_id);
     let current = || {
-        sqlx::query("SELECT thread_id,project_id,creator_id FROM agent_conversations WHERE id=$1 AND org_id=$2 AND (harness_session_id=$3 OR $4) AND application_id='system-agent'").bind(id).bind(claims.organization_id).bind(root).bind(runtime)
+        sqlx::query("SELECT thread_id,project_id,creator_id,isolated,creation_operation FROM agent_conversations WHERE id=$1 AND org_id=$2 AND (harness_session_id=$3 OR $4) AND application_id='system-agent'").bind(id).bind(claims.organization_id).bind(root).bind(runtime)
     };
     let mut row = current().fetch_optional(&state.pool).await?;
     // `binding`: the verified current thread binding. A replacement sandbox can resume the
@@ -438,29 +498,67 @@ async fn native_context(
         claims.organization_id,
     )
     .await?;
-    state
-        .authz
-        .check(claims.actor_id, claims.organization_id, id, "comment")
-        .await?;
     let resource = row
         .get::<Option<Uuid>, _>("thread_id")
         .or(row.get::<Option<Uuid>, _>("project_id"));
-    if let Some(resource) = resource {
+    // A participant's turn in someone else's Chief conversation (`readers`) acts as them: one
+    // participant check (their project access and the cached Slack thread membership),
+    // whatever the conversation's length or its number of participants, then their own
+    // context, not narrowed to the starter's.
+    let participant = participant_turn(state, claims, &row).await?;
+    // A call signed as the starter in a turn a participant sent comes from an agent that does
+    // not act as the speaker: refuse it (`conversations::turns`).
+    if !participant
+        && row.get::<Option<Uuid>, _>("thread_id").is_none()
+        && claims.actor_id == row.get::<Uuid, _>("creator_id")
+    {
+        crate::integrations::conversations::turns::refuse_starter_call_in_participant_turn(
+            state,
+            claims.organization_id,
+            id,
+            claims.actor_id,
+            claims.turn_id.as_deref(),
+        )
+        .await?;
+    }
+    if !participant {
         state
             .authz
-            .check(claims.actor_id, claims.organization_id, resource, "read")
+            .check(claims.actor_id, claims.organization_id, id, "comment")
             .await?;
+        if let Some(resource) = resource {
+            state
+                .authz
+                .check(claims.actor_id, claims.organization_id, resource, "read")
+                .await?;
+        }
     }
     // Context is disclosed to this conversation's readers, not everyone who
     // can read its project. Keep the project/thread as the work scope.
-    let mut context =
-        browser_context(state, claims.actor_id, claims.organization_id, Some(id)).await?;
+    let mut context = browser_context(
+        state,
+        claims.actor_id,
+        claims.organization_id,
+        (!participant).then_some(id),
+    )
+    .await?;
     context.resource_id = resource;
     context.conversation_id = Some(id);
     context.project_id = row.get("project_id");
     context.initiating_actor_id = row.get("creator_id");
     context.external_grant_id = claims.external_grant_id;
-    chat_audience(state, &mut context, id).await?;
+    if participant {
+        participant_audience(
+            state,
+            &mut context,
+            id,
+            row.get("creator_id"),
+            row.get("project_id"),
+        )
+        .await?;
+    } else {
+        chat_audience(state, &mut context, id).await?;
+    }
     // System has two agents, Chief and a thread's delivery agent, and neither starts child
     // sessions. A claim that names another agent or a parent session is refused.
     if claims.specialist.is_some()
@@ -474,7 +572,98 @@ async fn native_context(
     channels::validate_native_context(state, &context).await?;
     crate::team_work::scope(state, &mut context).await?;
     sources::revalidate(state, &context).await?;
+    if crate::integrations::conversations::dream_run(
+        row.get("isolated"),
+        row.get("creation_operation"),
+    ) == Some("knowledge")
+    {
+        context.capabilities = crate::knowledge_files::maintenance::CAPABILITIES
+            .map(String::from)
+            .to_vec();
+    }
     Ok(context)
+}
+
+/// The context a tool call of `actor`'s turn in `conversation` acts with, as the agent's
+/// signed call reaches it.
+#[cfg(test)]
+pub(crate) async fn turn_context(
+    state: &AppState,
+    org: Uuid,
+    conversation: Uuid,
+    actor: Uuid,
+) -> AppResult<ExecutionContext> {
+    turn_context_in(state, org, conversation, actor, None).await
+}
+
+/// [`turn_context`] for a call the agent signs with its turn `turn`.
+#[cfg(test)]
+pub(crate) async fn turn_context_in(
+    state: &AppState,
+    org: Uuid,
+    conversation: Uuid,
+    actor: Uuid,
+    turn: Option<&str>,
+) -> AppResult<ExecutionContext> {
+    let claims = Claims {
+        organization_id: org,
+        conversation_id: conversation,
+        actor_id: actor,
+        session_id: "turn".into(),
+        turn_id: turn.map(str::to_owned),
+        external_grant_id: None,
+        root_session_id: None,
+        parent_session_id: None,
+        parent_call_id: None,
+        specialist: None,
+    };
+    native_context(state, &claims, true, None).await
+}
+
+/// Whether this call is a participant's turn in a Chief conversation someone else started,
+/// and they may take it (`readers::steers`): `Ok(false)` for the starter or a team thread
+/// conversation, which keep their grant checks; a refused participant is `Forbidden`.
+async fn participant_turn(
+    state: &AppState,
+    claims: &Claims,
+    row: &sqlx::postgres::PgRow,
+) -> AppResult<bool> {
+    if claims.actor_id == row.get::<Uuid, _>("creator_id")
+        || row.get::<Option<Uuid>, _>("thread_id").is_some()
+    {
+        return Ok(false);
+    }
+    match crate::integrations::conversations::readers::steers(
+        state,
+        claims.actor_id,
+        claims.organization_id,
+        claims.conversation_id,
+        row.get("project_id"),
+    )
+    .await?
+    {
+        Ok(()) => Ok(true),
+        Err(_) => Err(AppError::Forbidden),
+    }
+}
+
+/// A shared Chief turn runs as its speaker and discloses results to the session
+/// owner and the channel. Questions and agent calls must agree on that audience.
+async fn participant_audience(
+    state: &AppState,
+    context: &mut ExecutionContext,
+    id: Uuid,
+    creator: Uuid,
+    project: Option<Uuid>,
+) -> AppResult<()> {
+    context.resource_id = project;
+    context.project_id = project;
+    context.initiating_actor_id = creator;
+    context.conversation_id = Some(id);
+    context.audience.push(creator);
+    context.audience.sort_unstable();
+    context.audience.dedup();
+    chat_audience(state, context, id).await
 }
 
 /// An ask started from a shared chat conversation reads only what everyone there may read
@@ -524,18 +713,37 @@ pub async fn browser_context(
     let revision = revision.ok_or(AppError::Forbidden)?;
     let mut project = None;
     let audience = if let Some(resource) = resource {
-        state.authz.check(actor, org, resource, "read").await?;
-        project = sqlx::query_scalar("SELECT project_id FROM resources WHERE id=$1 AND org_id=$2")
-            .bind(resource)
-            .bind(org)
-            .fetch_one(&state.pool)
-            .await?;
-        let members:Vec<Uuid>=sqlx::query_scalar("SELECT m.user_id FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.org_id=$1 AND m.active AND u.active AND authz_permission_valid($1,m.user_id,$2,'read',false,ARRAY[]::uuid[]) ORDER BY m.user_id LIMIT 501").bind(org).bind(resource).fetch_all(&state.pool).await?;
+        // One audience statement, run beside the project lookup. A caller in the audience
+        // passed the same read check, so the separate caller check runs only otherwise.
+        let (members, resolved_project) = tokio::try_join!(
+            async {
+                sqlx::query_scalar::<_, Uuid>("SELECT m.user_id FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.org_id=$1 AND m.active AND u.active AND authz_permission_valid($1,m.user_id,$2,'read',false,ARRAY[]::uuid[]) ORDER BY m.user_id LIMIT 501")
+                    .bind(org)
+                    .bind(resource)
+                    .fetch_all(&state.pool)
+                    .await
+                    .map_err(AppError::from)
+            },
+            async {
+                sqlx::query_scalar::<_, Option<Uuid>>(
+                    "SELECT project_id FROM resources WHERE id=$1 AND org_id=$2",
+                )
+                .bind(resource)
+                .bind(org)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(AppError::from)
+            }
+        )?;
+        if !members.contains(&actor) {
+            state.authz.check(actor, org, resource, "read").await?;
+        }
         if members.len() > 500 {
             return Err(AppError::Invalid(
                 "Select a conversation with a bounded audience.".into(),
             ));
         }
+        project = resolved_project.ok_or(AppError::NotFound)?;
         members
     } else {
         vec![actor]
@@ -556,9 +764,47 @@ pub async fn browser_context(
     Ok(context)
 }
 
+/// Capabilities offered only inside thread delivery environments, never to Chief Discovery.
+pub(crate) const THREAD_ONLY_CAPABILITIES: &[&str] = &[
+    "team.workspace",
+    "team.suspend",
+    "team.preview",
+    "team.coding",
+    "team.validation",
+    "team.verdict_refresh.claim",
+    "team.verdict_refresh.complete",
+    "team.code_checkpoint",
+    "team.code_checkpoint.read",
+    "team.source.list",
+    "team.source.checkout",
+    "team.source.authorize_remote",
+    "team.source.submit",
+    "team.delivery_screenshot",
+    "team.media",
+    "team.comment",
+    "team.knowledge",
+    "team.knowledge.used",
+    "team.knowledge.read",
+    "team.knowledge.search",
+    "terminology.check",
+    "team.progress",
+    "team.complete",
+    "team.question",
+];
+
+/// Chief's Discovery capability catalog (the full catalog minus thread-only delivery operations).
+pub(crate) fn discovery_capabilities() -> Vec<String> {
+    let mut catalog = capability_catalog(false);
+    catalog.retain(|c| !THREAD_ONLY_CAPABILITIES.contains(&c.as_str()));
+    catalog
+}
+
 /// `previews` is whether this installation offers `team.preview` (`preview::offered`).
 fn capability_catalog(previews: bool) -> Vec<String> {
     let mut catalog: Vec<String> = [
+        "web.search",
+        "web.search.report",
+        "web.fetch",
         "team.progress",
         "team.complete",
         "team.question",
@@ -567,6 +813,8 @@ fn capability_catalog(previews: bool) -> Vec<String> {
         "team.suspend",
         "team.coding",
         "team.validation",
+        "team.verdict_refresh.claim",
+        "team.verdict_refresh.complete",
         "team.code_checkpoint",
         "team.code_checkpoint.read",
         "team.source.list",
@@ -587,17 +835,26 @@ fn capability_catalog(previews: bool) -> Vec<String> {
         "team.delegate",
         "team.message",
         "team.stop",
+        "team.retry",
+        "team.answer",
         "threads.comment",
+        "threads.handoff",
+        "threads.close",
+        "threads.reopen",
         "knowledge.read",
         "knowledge.accepted",
         "knowledge.publish",
         "workspace.orient",
         "workspace.context",
+        "workspace.setup_help",
         "workspace.create_thread",
         "workspace.command",
         "workspace.read_document",
         "signals.inspect",
         "signals.investigate",
+        "signals.lookup_error",
+        "incidents.list",
+        "incidents.get",
         "goals.list",
         "goals.get",
         "organization.list",
@@ -606,6 +863,8 @@ fn capability_catalog(previews: bool) -> Vec<String> {
         "organization.create_project",
         "organization.update_unit",
         "organization.update_project",
+        "projects.search",
+        "projects.read",
         "research.list",
         "research.fetch",
         "research.read",
@@ -616,6 +875,8 @@ fn capability_catalog(previews: bool) -> Vec<String> {
         "knowledge.neighbors",
         "knowledge.context",
         "media.read",
+        "media.create",
+        "media.share",
         "collaboration.decisions",
         "collaboration.feature",
         "vocabulary.glossary",
@@ -642,6 +903,7 @@ fn capability_catalog(previews: bool) -> Vec<String> {
         "guidance.delete",
         "guidance.package",
         "people.list",
+        "conversation.readers",
         "connection.request",
         "connection.get",
         "outbound.list",
@@ -650,6 +912,13 @@ fn capability_catalog(previews: bool) -> Vec<String> {
         "outbound.guard",
         "outbound.challenge",
         "outbound.verified",
+        "source.readiness",
+        "source.repositories.list",
+        "source.repositories.select",
+        "source.repositories.new",
+        "source.changes.list",
+        "source.changes.get",
+        "source.changes.comment",
     ]
     .into_iter()
     .map(String::from)
@@ -681,6 +950,15 @@ async fn native_operation(
     let mut slow = slow_call::SlowCall::start(id, &input.capability, &input.arguments);
     let result = native_operation_inner(state, id, headers, input, &mut slow).await;
     slow.finished();
+    if let Err(
+        error @ (AppError::Unavailable(_)
+        | AppError::IdentityUnanswered
+        | AppError::AgentSessionStarting
+        | AppError::AgentUnreachable),
+    ) = &result
+    {
+        slow.unavailable(error);
+    }
     result
 }
 
@@ -798,10 +1076,12 @@ async fn native_operation_inner(
         )?;
         return Ok(Json(serde_json::json!({"accepted":true})));
     }
+    slow.stage = "operation guard";
     let guard = match claims.external_grant_id {
         Some(grant) => Some(crate::agent_access::operation_guard(&state, grant).await?),
         None => None,
     };
+    slow.stage = "conversation grant";
     let state = if let Some(id) = claims.external_grant_id {
         let grant = crate::agent_access::conversation_grant(
             &state,
@@ -835,7 +1115,9 @@ async fn native_operation_inner(
     // The thread binding `native_claims` verified as current. Workspace sessions
     // keep `recover_workspace_session`, with its execution revision guard.
     let binding = minion.as_ref().map(|binding| binding.id);
+    slow.stage = "conversation context";
     let mut context = native_context(&state, &claims, runtime, binding).await?;
+    slow.stage = "capability";
     crate::signal_discovery::confine(&state, &mut context, &input.capability).await?;
     if input.capability == "model.selection" {
         return Ok(Json(
@@ -868,6 +1150,23 @@ async fn native_operation_inner(
     if input.capability != "context" && !context.capabilities.contains(&input.capability) {
         return Err(AppError::Forbidden);
     }
+    if matches!(
+        input.capability.as_str(),
+        "web.search" | "web.search.report" | "web.fetch"
+    ) {
+        let ask = claims
+            .turn_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+            .ok_or(AppError::Forbidden)?;
+        let result =
+            crate::web_research::execute(&state, &context, ask, &input.capability, input.arguments)
+                .await?;
+        if let Some(guard) = guard {
+            guard.commit().await?;
+        }
+        return Ok(Json(result));
+    }
     let mut arguments = input.arguments;
     if let Some(arguments) = arguments.as_object_mut() {
         // Server-verified binding only; never accept it from tool or model input.
@@ -899,7 +1198,7 @@ async fn native_operation_inner(
     }
     slow.prepared();
     let mut attempt = 1;
-    let result = loop {
+    let mut result = loop {
         // Boxed: a retry keeps this handler's own future the size it was before retries.
         match Box::pin(execute(
             &state,
@@ -942,9 +1241,98 @@ async fn native_operation_inner(
     // knowledge_files call once a project's tree passed the per-result source limit.
     if input.capability != "team.delegate"
         && input.capability != "knowledge.read"
+        && !crate::knowledge_files::maintenance::CAPABILITIES.contains(&input.capability.as_str())
         && !crate::vocabulary::dreaming::is_run_capability(&input.capability)
     {
         sources::capture(&state, &context, &result).await?;
+    }
+    let silent_threads_lookup = suppresses_threads_card(&input.capability, &arguments);
+    if input.capability == "workspace.context"
+        && arguments.get("kind").and_then(Value::as_str) == Some("threads")
+        && !silent_threads_lookup
+        && result.is_array()
+        && let Some(descriptor) = crate::cards::chief::descriptor_for_capability_for_actor(
+            &input.capability,
+            &result,
+            state.config.origin(),
+            context.project_id,
+            None,
+        )
+        && let Ok(card) = serde_json::to_value(descriptor)
+    {
+        let threads = std::mem::replace(&mut result, Value::Null);
+        result = serde_json::json!({ "threads": threads, "card": card });
+    } else if !silent_threads_lookup
+        && result.is_object()
+        && result.get("card").is_none()
+        && result.get("error").is_none()
+    {
+        let card_project_id = if input.capability == "projects.read" {
+            result
+                .get("project")
+                .and_then(|p| p.get("id"))
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .or(context.project_id)
+        } else {
+            context.project_id
+        };
+        let can_decide = if matches!(input.capability.as_str(), "knowledge.get" | "projects.read")
+            && result
+                .get("document")
+                .and_then(|doc| doc.get("standing"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("proposed"))
+            && result.get("canDecide").is_none()
+            && result
+                .get("document")
+                .and_then(|doc| doc.get("canDecide"))
+                .is_none()
+        {
+            match card_project_id {
+                Some(project_id) => {
+                    let check_state = if Some(project_id) != context.project_id
+                        && let Some(grant) = state.authz.external_grant_id()
+                    {
+                        AppState {
+                            authz: std::sync::Arc::new(state.authz.within_project(
+                                context.organization_id,
+                                project_id,
+                                grant,
+                            )),
+                            ..state.clone()
+                        }
+                    } else {
+                        state.clone()
+                    };
+                    Some(
+                        check_state
+                            .authz
+                            .check(
+                                context.actor_id,
+                                context.organization_id,
+                                project_id,
+                                "approve",
+                            )
+                            .await
+                            .is_ok(),
+                    )
+                }
+                None => Some(false),
+            }
+        } else {
+            None
+        };
+        if let Some(descriptor) = crate::cards::chief::descriptor_for_capability_for_actor(
+            &input.capability,
+            &result,
+            state.config.origin(),
+            card_project_id,
+            can_decide,
+        ) && let Ok(card) = serde_json::to_value(descriptor)
+        {
+            result["card"] = card;
+        }
     }
     if let Some(guard) = guard {
         guard.commit().await?;
@@ -975,6 +1363,13 @@ pub async fn execute(
     if capability.starts_with("workspace.action.") {
         return Err(AppError::Forbidden);
     }
+    // A project named by its name is named: the guard asks for one, and routing takes its ID.
+    let args = if capability == "team.delegate" {
+        projects::with_project_id(state, context, args).await?
+    } else {
+        args
+    };
+    guard_fallback_home_write(state, context, capability, &args).await?;
     if capability == "team.delegate" {
         return crate::team_work::delegate(state, context, &args).await;
     }
@@ -984,9 +1379,32 @@ pub async fn execute(
     if capability == "team.message" {
         return crate::team_work::message_native(state, context, &args).await;
     }
+    if capability == "team.retry" {
+        return crate::team_work::retry_native(state, context, &args).await;
+    }
+    if capability == "team.answer" {
+        return crate::team_work::answer_native(state, context, &args).await;
+    }
     // Chief's comment on a thread, as a person's comment box posts it.
     if capability == "threads.comment" {
         return crate::thread_conversation::operations::native_comment(state, context, &args).await;
+    }
+    // Chief hands a thread to the member's own local agent, on their word.
+    if capability == "threads.handoff" {
+        return crate::thread_conversation::local_handoff::native(state, context, &args).await;
+    }
+    // The starter of a Chief conversation lets a named teammate open it, or asks why they cannot.
+    if capability == "conversation.readers" {
+        return crate::integrations::conversations::reader_tool::execute_native(
+            state, context, args,
+        )
+        .await;
+    }
+    if capability == "threads.close" {
+        return workspace::close_thread(state, context, args).await;
+    }
+    if capability == "threads.reopen" {
+        return workspace::reopen_thread(state, context, args).await;
     }
     // Chief's and the delivery sandbox's word that they acted on a comment (`pickups`).
     if capability == "team.pickup" {
@@ -1012,6 +1430,12 @@ pub async fn execute(
         return crate::integrations::external_agents::decisions::read_native(state, context, &args)
             .await;
     }
+    if crate::knowledge_files::maintenance::CAPABILITIES.contains(&capability) {
+        let review: futures::future::BoxFuture<'_, AppResult<Value>> = Box::pin(
+            crate::knowledge_files::maintenance::execute(state, context, capability, args),
+        );
+        return review.await;
+    }
     if capability.starts_with("knowledge.")
         || matches!(
             capability,
@@ -1021,10 +1445,21 @@ pub async fn execute(
         return crate::knowledge_files::execute_native(state, context, capability, &args).await;
     }
     match capability.split('.').next().unwrap_or("") {
-        "context" => Ok(serde_json::to_value(context).map_err(anyhow::Error::from)?),
+        "context" => {
+            // Negotiate in the ordinary context reply. Older agents reject extra
+            // fields, and older Studios ignore the opt-in and return no marker.
+            let mut result = serde_json::to_value(context).map_err(anyhow::Error::from)?;
+            if args["projectFiles"] == 1 {
+                result["projectFiles"] = serde_json::json!(1);
+            }
+            Ok(result)
+        }
         "workspace" => workspace::execute(state, context, capability, args).await,
         "signals" if capability == "signals.investigate" => {
             crate::telemetry_investigation::execute(state, context, args).await
+        }
+        "signals" if capability == "signals.lookup_error" => {
+            crate::failure_records::lookup_for_intelligence(state, context, args).await
         }
         "signals" if capability == "signals.inspect" => {
             #[derive(Deserialize)]
@@ -1037,12 +1472,25 @@ pub async fn execute(
             })?;
             crate::integrations::inspect_signals(state, context, input.thread_id).await
         }
+        "incidents" => {
+            Box::pin(crate::telemetry::answer_incidents(
+                state, context, capability, args,
+            ))
+            .await
+        }
         "research" => research::execute(state, context, capability, args).await,
+        "projects" => projects::execute(state, context, capability, args).await,
         "organization" => organization::execute(state, context, capability, args).await,
         "goals" => goals::execute(state, context, capability, args).await,
         "memory" => memory::execute(state, context, capability, args).await,
         "media" if capability == "media.read" => {
             crate::media::layout::execute_native(state, context, args).await
+        }
+        "media" if capability == "media.create" => {
+            crate::media::chief::execute_native(state, context, args).await
+        }
+        "media" if capability == "media.share" => {
+            crate::media::chief::execute_share_native(state, context, args).await
         }
         "outreach" => outreach::execute(state, context, capability, args).await,
         "outbound" => outbound_connections::execute(state, context, capability, args).await,
@@ -1051,6 +1499,83 @@ pub async fn execute(
         "guidance" | "people" | "connection" => {
             guidance::execute(state, context, capability, args).await
         }
+        "source" => source::execute(state, context, capability, args).await,
         _ => Err(AppError::Invalid("Unknown intelligence capability.".into())),
     }
+}
+
+/// Returns `true` when a `workspace.context(kind: "threads")` call explicitly opted out of
+/// emitting an inline `threads` card (for example, silent pre-flight overlap checks before
+/// `create_thread`). Explicit thread list lookups omit `silent` or pass `silent: false`.
+pub(crate) fn suppresses_threads_card(capability: &str, arguments: &Value) -> bool {
+    capability == "workspace.context"
+        && arguments.get("kind").and_then(Value::as_str) == Some("threads")
+        && arguments.get("silent").and_then(Value::as_bool) == Some(true)
+}
+
+#[cfg(test)]
+mod threads_card_suppression_tests {
+    use super::suppresses_threads_card;
+    use serde_json::json;
+
+    #[test]
+    fn silent_threads_context_suppresses_card_while_explicit_lookups_keep_it() {
+        assert!(suppresses_threads_card(
+            "workspace.context",
+            &json!({"kind": "threads", "silent": true})
+        ));
+        assert!(suppresses_threads_card(
+            "workspace.context",
+            &json!({"kind": "threads", "q": "dark mode", "silent": true})
+        ));
+        assert!(!suppresses_threads_card(
+            "workspace.context",
+            &json!({"kind": "threads"})
+        ));
+        assert!(!suppresses_threads_card(
+            "workspace.context",
+            &json!({"kind": "threads", "silent": false})
+        ));
+        assert!(!suppresses_threads_card(
+            "workspace.context",
+            &json!({"kind": "thread", "id": "t1", "silent": true})
+        ));
+        assert!(!suppresses_threads_card(
+            "team.status",
+            &json!({"silent": true})
+        ));
+    }
+}
+
+async fn guard_fallback_home_write(
+    state: &AppState,
+    context: &ExecutionContext,
+    capability: &str,
+    args: &Value,
+) -> AppResult<()> {
+    let Some(conversation) = context.conversation_id else {
+        return Ok(());
+    };
+    use crate::integrations::conversations::host_context;
+    if (host_context::fallback_home_write(capability, args)
+        || matches!(capability, "team.message" | "team.retry"))
+        && host_context::repeats_question(&state.pool, context.organization_id, conversation)
+            .await?
+    {
+        return Err(AppError::Invalid(
+            "Studio answers this message with the telemetry setup guide, so start no work. A later message that asks for the code change can start it.".into(),
+        ));
+    }
+    if !host_context::fallback_home_guards_write(true, capability, args) {
+        return Ok(());
+    }
+    if host_context::conversation_home_fallback(&state.pool, context.organization_id, conversation)
+        .await?
+    {
+        return Err(AppError::InvalidCode {
+            code: "project_unclear",
+            message: "This Slack thread has no clear project. If the request points to a project, call again naming it. If nothing points to one and several readable projects fit, ask one question in the thread: \"This would start work. <best guess> looks most likely (<short reason>).\" with at most three options worded \"Start in <project>\", best guess first. Then call again naming the chosen project.".into(),
+        });
+    }
+    Ok(())
 }

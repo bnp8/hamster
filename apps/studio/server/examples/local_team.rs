@@ -13,10 +13,18 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve() -> anyhow::Result<()> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("studio=info")),
+    // As `studio serve`: the error layer captures warnings and errors for telemetry.
+    use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer().with_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("studio=info")),
+            ),
+        )
+        .with(
+            studio::platform_telemetry::ErrorLayer
+                .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
         )
         .try_init();
     studio::sandbox_access::require()?;
@@ -72,8 +80,17 @@ async fn serve() -> anyhow::Result<()> {
         .connect_with(connect.clone())
         .await?;
     studio_core::db_pool::register(&pool);
+    let background = studio::db_watch::pool_options(
+        studio::db_watch::PoolConfig::default().background_max_connections,
+    )
+    .connect_with(connect.clone())
+    .await?;
     studio::db_watch::start(connect, pool.clone());
     studio_db::migrate(&pool).await?;
+    // The same start step as `studio` serve: earlier Slack `/hamster project` choices.
+    if let Err(error) = studio::chat::command::carry_over_dm_projects(&pool).await {
+        eprintln!("Carrying earlier Slack /hamster project choices pending: {error}");
+    }
     studio::variables::start_app_secrets(&pool);
     // Defaults retain the original fixture ports; a new candidate selects its own.
     let bind = std::env::var("SYSTEM_TEAM_BIND").unwrap_or_else(|_| "127.0.0.1:18790".into());
@@ -218,12 +235,25 @@ async fn serve() -> anyhow::Result<()> {
             }
         }
     });
+    let knowledge = tokio::spawn(studio::knowledge_files::run_maintenance(
+        AppState {
+            authz: Arc::new(state.authz.on_pool(background.clone())),
+            pool: background.clone(),
+            config: state.config.clone(),
+        },
+        pool.clone(),
+    ));
     // As `studio serve`: private memory dreaming runs on its own loop.
     let dreaming = tokio::spawn(studio::intelligence::memory::dreaming::run(state.clone()));
     // As `studio serve`: MCP Events reach subscribers and Studio-configured webhooks.
     tokio::spawn(studio::system_mcp::events::run(state.clone()));
+    // As `studio serve`: Studio's own OTLP export, when the OTEL_* variables configure it.
+    studio::telemetry::start_own_export();
     // Merged changes the local Releases host published or deployed, told on their threads.
     tokio::spawn(studio::telemetry::watch_releases(state.clone()));
+    // As `studio serve`: applications added from Slack, told of their first batch.
+    tokio::spawn(studio::telemetry::watch_setups(state.clone()));
+    tokio::spawn(studio::managed_releases::thread_holds::run(state.clone()));
     // As `studio serve`: media nobody attached, and the stored files of deleted media.
     tokio::spawn(studio::media::run(state.clone()));
     // As `studio serve`: provider revocations still waiting on a sandbox to detach.
@@ -234,6 +264,10 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(studio::github::run_device_codes(state.clone()));
     // As `studio serve`: chat apps' events become asks, and answers go back to the chat.
     let _chat_worker = studio::chat::worker::start(state.clone());
+    // As `studio serve`: incidents of projects with the hand-off on are analyzed.
+    let _signals_discovery = studio::signal_discovery::start(state.clone())?;
+    // As `studio serve`: production incidents notify the people chosen in Settings → Telemetry.
+    let _incident_notices = studio::signal_discovery::incident_reader::start(state.clone());
     // As `studio serve`: project snapshot rebuild triggers.
     tokio::spawn(studio::dependency_preparations::run(state.clone()));
     // Product vocabulary: scan project code when it moves, as the Studio server does.
@@ -320,6 +354,8 @@ async fn serve() -> anyhow::Result<()> {
     }
     worker.abort();
     dreaming.abort();
+    knowledge.abort();
+    background.close().await;
     workspace_sweep.abort();
     status_facts.abort();
     pool.close().await;

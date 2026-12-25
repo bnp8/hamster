@@ -754,6 +754,7 @@ async fn comments(state: &AppState, issuer: &str) -> anyhow::Result<()> {
         Some(thread),
         since,
         10,
+        None,
     )
     .await?;
     let id: Uuid = serde_json::from_value(first["entryId"].clone())?;
@@ -764,6 +765,17 @@ async fn comments(state: &AppState, issuer: &str) -> anyhow::Result<()> {
     assert_eq!(
         shown,
         "Result test's delivery sandbox commented on the thread"
+    );
+    // A Settings page the sandbox names is a link on the thread.
+    let page = json!({"operationId":"outbox-page","body":"Choose a model in Settings → Instance → Inference → Models.","_minionBinding":binding});
+    let page = super::super::native(state, &context, "team.comment", page).await?;
+    let shown: String = sqlx::query_scalar("SELECT body FROM thread_activity WHERE id=$1")
+        .bind(Uuid::parse_str(page["entryId"].as_str().unwrap())?)
+        .fetch_one(&state.pool)
+        .await?;
+    assert!(
+        shown.contains("/#settings/instance-inference?tab=models)"),
+        "{shown}"
     );
     // Too long, or after the thread closed: refused, nothing written.
     let long = json!({"operationId":"outbox-2","body":"x".repeat(601),"_minionBinding":binding});
@@ -786,6 +798,16 @@ async fn comments(state: &AppState, issuer: &str) -> anyhow::Result<()> {
             .fetch_one(&state.pool)
             .await?;
     assert_eq!(addressed, vec![reader]);
+    assert!(entry.2.get("milestone").is_none());
+    let milestone = json!({"operationId":"outbox-milestone","body":"Two steps are working.","milestone":true,"_minionBinding":binding});
+    let posted = super::super::native(state, &context, "team.comment", milestone).await?;
+    let data: Value =
+        sqlx::query_scalar("SELECT data FROM thread_activity WHERE id=$1 AND thread_id=$2")
+            .bind(Uuid::parse_str(posted["entryId"].as_str().unwrap())?)
+            .bind(thread)
+            .fetch_one(&state.pool)
+            .await?;
+    assert_eq!(data["milestone"], true);
     // Without a live binding, a sandbox writes nothing.
     sqlx::query("UPDATE team_delivery_bindings SET state='revoked' WHERE id=$1")
         .bind(binding)

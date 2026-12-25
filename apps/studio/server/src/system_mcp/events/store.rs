@@ -5,6 +5,7 @@
 //! legacy plaintext columns, the upgrade is one-way: older Studio binaries cannot deliver webhooks
 //! on rollback until Studio rolls forward again, and database restores (including a hosted tenant
 //! database restored into a new namespace) must preserve `STUDIO_HARNESS_SERVICE_SECRET`.
+use super::{chat, thread_list_feed};
 use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -13,8 +14,19 @@ use studio_core::column_seal::{
     self, MCP_EVENT_SUBSCRIPTION_AUTH_HEADER, MCP_EVENT_SUBSCRIPTION_PREVIOUS_SECRET,
     MCP_EVENT_SUBSCRIPTION_SEALED_SENTINEL, MCP_EVENT_SUBSCRIPTION_SECRET,
 };
+use studio_core::restored::Restore;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
+
+const TABLE: &str = "mcp_event_subscriptions";
+/// Why nothing is sent for a subscription whose secret the restore of this workspace lost.
+/// Settings shows it with the webhook, and senders learn that its events do not arrive.
+const LOST: &str = "This webhook's secret could not be restored. Set the webhook up again.";
+
+/// Whether `error`, from opening a subscription's columns, means that they are lost for good.
+fn lost(restore: &Restore, error: &AppError, updated_at: DateTime<Utc>) -> bool {
+    matches!(error, AppError::Internal(_)) && restore.lost(TABLE, updated_at.timestamp_millis())
+}
 
 /// Subscriptions one grant may hold at once.
 pub const PER_GRANT: i64 = 50;
@@ -94,36 +106,49 @@ pub async fn upsert(pool: &PgPool, new: New<'_>) -> AppResult<bool> {
         new.secret,
     )?;
     let existing = sqlx::query(
-        "SELECT secret, secret_sealed FROM mcp_event_subscriptions WHERE id=$1 FOR UPDATE",
+        "SELECT secret, secret_sealed, updated_at FROM mcp_event_subscriptions WHERE id=$1 FOR UPDATE",
     )
     .bind(new.id)
     .fetch_optional(&mut *tx)
     .await?;
     let created = if let Some(existing) = existing {
-        let current_secret = column_seal::open_required_sealed(
+        let restore = Restore::read(&mut tx, Some(&seal_secret)).await?;
+        let current_secret = match column_seal::open_required_sealed(
             Some(&seal_secret),
             MCP_EVENT_SUBSCRIPTION_SECRET,
             new.id,
             &grant_id_str,
             existing.get("secret"),
             existing.get("secret_sealed"),
-        )?;
-        let rotated = !bool::from(current_secret.as_bytes().ct_eq(new.secret.as_bytes()));
+        ) {
+            Ok(secret) => Some(secret),
+            // Nothing can sign with the lost secret, so the new one takes over at once.
+            Err(error) if lost(&restore, &error, existing.get("updated_at")) => None,
+            Err(error) => return Err(error),
+        };
+        let rotated = current_secret
+            .as_ref()
+            .is_none_or(|current| !bool::from(current.as_bytes().ct_eq(new.secret.as_bytes())));
         if rotated {
-            let sealed_previous = column_seal::seal_with(
-                &seal_secret,
-                MCP_EVENT_SUBSCRIPTION_PREVIOUS_SECRET,
-                new.id,
-                &grant_id_str,
-                &current_secret,
-            )?;
-            sqlx::query("UPDATE mcp_event_subscriptions SET batch=$2,secret=$3,secret_sealed=$4,previous_secret=NULL,previous_secret_sealed=$5,rotated_at=now(),expires_at=$6,updated_at=now() WHERE id=$1")
+            let sealed_previous = current_secret
+                .map(|current| {
+                    column_seal::seal_with(
+                        &seal_secret,
+                        MCP_EVENT_SUBSCRIPTION_PREVIOUS_SECRET,
+                        new.id,
+                        &grant_id_str,
+                        &current,
+                    )
+                })
+                .transpose()?;
+            sqlx::query("UPDATE mcp_event_subscriptions SET batch=$2,secret=$3,secret_sealed=$4,previous_secret=NULL,previous_secret_sealed=$5,rotated_at=now(),expires_at=$6,updated_at=now(),last_delivery_error=nullif(last_delivery_error,$7) WHERE id=$1")
                 .bind(new.id)
                 .bind(new.batch)
                 .bind(MCP_EVENT_SUBSCRIPTION_SEALED_SENTINEL)
                 .bind(&sealed_secret)
                 .bind(&sealed_previous)
                 .bind(new.expires_at)
+                .bind(LOST)
                 .execute(&mut *tx)
                 .await?;
         } else {
@@ -162,7 +187,8 @@ pub async fn upsert(pool: &PgPool, new: New<'_>) -> AppResult<bool> {
 }
 
 /// A new `message.updated` subscription starts at the member's oldest message still waiting
-/// for them, so a message sent before the webhook existed still reaches it. The sweep skips
+/// for them that no client of theirs has had, so a message sent before the webhook existed
+/// still reaches it. The sweep skips
 /// older messages that no longer wait. Other events are untouched.
 async fn start_from_waiting_messages(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -171,7 +197,7 @@ async fn start_from_waiting_messages(
     sqlx::query("UPDATE mcp_event_subscriptions s SET observed_through=least(s.observed_through,( \
         SELECT min(t.created_at) FROM team_messages t JOIN team_message_recipients r ON r.message_id=t.id \
         JOIN agent_connections c ON c.id=s.grant_id \
-        WHERE r.recipient_id=c.actor_id AND t.org_id=c.org_id AND r.state='pending')) \
+        WHERE r.recipient_id=c.actor_id AND t.org_id=c.org_id AND r.state='pending' AND r.delivered_at IS NULL)) \
         WHERE s.id=$1 AND s.event=$2")
         .bind(subscription)
         .bind(super::MESSAGE_UPDATED)
@@ -325,56 +351,124 @@ pub async fn live(pool: &PgPool) -> AppResult<(DateTime<Utc>, Vec<Subscription>)
         .await?;
     add_message_events(pool).await?;
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(pool).await?;
-    let rows = sqlx::query("SELECT id,grant_id,event,arguments,url,secret,secret_sealed,previous_secret,previous_secret_sealed,auth_header,auth_header_sealed,observed_through,created_at,origin,batch FROM mcp_event_subscriptions ORDER BY grant_id,id")
-        .fetch_all(pool)
-        .await?;
-    let subscriptions = rows
-        .iter()
-        .map(|row| {
-            let id: String = row.get("id");
-            let grant_id: Uuid = row.get("grant_id");
-            let grant_id_str = grant_id.to_string();
-            let secret = column_seal::open_required_sealed(
-                None,
-                MCP_EVENT_SUBSCRIPTION_SECRET,
-                &id,
-                &grant_id_str,
-                row.get("secret"),
-                row.get("secret_sealed"),
-            )?;
-            let previous_secret = column_seal::open_optional_sealed(
-                None,
-                MCP_EVENT_SUBSCRIPTION_PREVIOUS_SECRET,
-                &id,
-                &grant_id_str,
-                row.get("previous_secret"),
-                row.get("previous_secret_sealed"),
-            )?;
-            let auth_header = column_seal::open_optional_sealed(
-                None,
-                MCP_EVENT_SUBSCRIPTION_AUTH_HEADER,
-                &id,
-                &grant_id_str,
-                row.get("auth_header"),
-                row.get("auth_header_sealed"),
-            )?;
-            Ok(Subscription {
-                id,
-                grant_id,
-                event: row.get("event"),
-                arguments: row.get("arguments"),
-                url: row.get("url"),
-                secret,
-                previous_secret,
-                auth_header,
-                observed_through: row.get("observed_through"),
-                created_at: row.get("created_at"),
-                origin: row.get("origin"),
-                batch: row.get("batch"),
-            })
-        })
-        .collect::<AppResult<Vec<_>>>()?;
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM mcp_event_subscriptions ORDER BY grant_id,id"
+    ))
+    .fetch_all(pool)
+    .await?;
+    let mut subscriptions = Vec::with_capacity(rows.len());
+    let mut unusable: Vec<String> = Vec::new();
+    let restore = Restore::read_from(pool, None).await?;
+    for row in &rows {
+        match subscription(row) {
+            Ok(subscription) => subscriptions.push(subscription),
+            Err(error @ AppError::NotConfigured(_)) => return Err(error),
+            // One that does not open is left out; the others still get their events.
+            Err(error) => {
+                if lost(&restore, &error, row.get("updated_at")) {
+                    unusable.push(row.get("id"));
+                }
+            }
+        }
+    }
+    if !unusable.is_empty() {
+        sqlx::query("UPDATE mcp_event_subscriptions SET last_delivery_error=$2 WHERE id=ANY($1) AND last_delivery_error IS DISTINCT FROM $2")
+            .bind(unusable)
+            .bind(LOST)
+            .execute(pool)
+            .await?;
+    }
     Ok((now, subscriptions))
+}
+
+const COLUMNS: &str = "id,grant_id,event,arguments,url,secret,secret_sealed,previous_secret,previous_secret_sealed,auth_header,auth_header_sealed,observed_through,created_at,updated_at,origin,batch";
+
+/// A subscription row with its sealed columns opened. Nothing signs a chat member's prompts or
+/// the Slack thread list, so theirs stay closed: they work whatever key sealed them.
+fn subscription(row: &sqlx::postgres::PgRow) -> AppResult<Subscription> {
+    let id: String = row.get("id");
+    let grant_id: Uuid = row.get("grant_id");
+    let grant_id_str = grant_id.to_string();
+    let origin: String = row.get("origin");
+    if matches!(origin.as_str(), chat::ORIGIN | thread_list_feed::ORIGIN) {
+        return Ok(Subscription {
+            id,
+            grant_id,
+            event: row.get("event"),
+            arguments: row.get("arguments"),
+            url: row.get("url"),
+            secret: MCP_EVENT_SUBSCRIPTION_SEALED_SENTINEL.into(),
+            previous_secret: None,
+            auth_header: None,
+            observed_through: row.get("observed_through"),
+            created_at: row.get("created_at"),
+            origin,
+            batch: row.get("batch"),
+        });
+    }
+    let secret = column_seal::open_required_sealed(
+        None,
+        MCP_EVENT_SUBSCRIPTION_SECRET,
+        &id,
+        &grant_id_str,
+        row.get("secret"),
+        row.get("secret_sealed"),
+    )?;
+    let previous_secret = column_seal::open_optional_sealed(
+        None,
+        MCP_EVENT_SUBSCRIPTION_PREVIOUS_SECRET,
+        &id,
+        &grant_id_str,
+        row.get("previous_secret"),
+        row.get("previous_secret_sealed"),
+    )?;
+    let auth_header = column_seal::open_optional_sealed(
+        None,
+        MCP_EVENT_SUBSCRIPTION_AUTH_HEADER,
+        &id,
+        &grant_id_str,
+        row.get("auth_header"),
+        row.get("auth_header_sealed"),
+    )?;
+    Ok(Subscription {
+        id,
+        grant_id,
+        event: row.get("event"),
+        arguments: row.get("arguments"),
+        url: row.get("url"),
+        secret,
+        previous_secret,
+        auth_header,
+        observed_through: row.get("observed_through"),
+        created_at: row.get("created_at"),
+        origin,
+        batch: row.get("batch"),
+    })
+}
+
+/// One live subscription: not expired, with its replaced secret only while it still signs
+/// (`super::ROTATION`). `None` when it was removed, has expired or lost its secret.
+pub async fn by_id(pool: &PgPool, id: &str) -> AppResult<Option<Subscription>> {
+    // A sweep clears a replaced secret past its window; until it runs, it is not used here.
+    let signs = "rotated_at>now()-make_interval(mins=>$2)";
+    let row = sqlx::query(&format!(
+        "SELECT id,grant_id,event,arguments,url,secret,secret_sealed,\
+         CASE WHEN {signs} THEN previous_secret END AS previous_secret,\
+         CASE WHEN {signs} THEN previous_secret_sealed END AS previous_secret_sealed,\
+         auth_header,auth_header_sealed,observed_through,created_at,updated_at,origin,batch \
+         FROM mcp_event_subscriptions WHERE id=$1 AND (expires_at IS NULL OR expires_at>now())"
+    ))
+    .bind(id)
+    .bind(minutes(super::ROTATION))
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let restore = Restore::read_from(pool, None).await?;
+    match subscription(&row) {
+        Ok(subscription) => Ok(Some(subscription)),
+        Err(error) if lost(&restore, &error, row.get("updated_at")) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Teammates' messages, and what happens on the threads a member follows, always reach a
@@ -389,7 +483,7 @@ async fn add_message_events(pool: &PgPool) -> AppResult<()> {
 }
 
 async fn add_studio_event(pool: &PgPool, event: &str) -> AppResult<()> {
-    let missing = sqlx::query("SELECT DISTINCT ON (s.grant_id) s.id,s.grant_id,s.url,s.secret,s.secret_sealed,s.auth_header,s.auth_header_sealed,s.batch FROM mcp_event_subscriptions s \
+    let missing = sqlx::query("SELECT DISTINCT ON (s.grant_id) s.id,s.grant_id,s.url,s.secret,s.secret_sealed,s.auth_header,s.auth_header_sealed,s.batch,s.updated_at FROM mcp_event_subscriptions s \
         WHERE s.origin='studio' AND NOT EXISTS(SELECT 1 FROM mcp_event_subscriptions m WHERE m.grant_id=s.grant_id AND m.origin='studio' AND m.event=$1) \
         AND (SELECT count(*) FROM mcp_event_subscriptions n WHERE n.grant_id=s.grant_id)<$2 \
         ORDER BY s.grant_id,s.id")
@@ -401,27 +495,39 @@ async fn add_studio_event(pool: &PgPool, event: &str) -> AppResult<()> {
         return Ok(());
     }
     let seal_secret = column_seal::resolve_secret(None)?;
+    let restore = Restore::read_from(pool, None).await?;
     let origin = serde_json::json!({"origin": "studio"});
     for row in missing {
         let source_id: String = row.get("id");
         let (grant_id, url): (Uuid, String) = (row.get("grant_id"), row.get("url"));
         let grant_id_str = grant_id.to_string();
-        let plain_secret = column_seal::open_required_sealed(
+        let opened = column_seal::open_required_sealed(
             Some(&seal_secret),
             MCP_EVENT_SUBSCRIPTION_SECRET,
             &source_id,
             &grant_id_str,
             row.get("secret"),
             row.get("secret_sealed"),
-        )?;
-        let plain_auth = column_seal::open_optional_sealed(
-            Some(&seal_secret),
-            MCP_EVENT_SUBSCRIPTION_AUTH_HEADER,
-            &source_id,
-            &grant_id_str,
-            row.get("auth_header"),
-            row.get("auth_header_sealed"),
-        )?;
+        )
+        .and_then(|secret| {
+            let auth = column_seal::open_optional_sealed(
+                Some(&seal_secret),
+                MCP_EVENT_SUBSCRIPTION_AUTH_HEADER,
+                &source_id,
+                &grant_id_str,
+                row.get("auth_header"),
+                row.get("auth_header_sealed"),
+            )?;
+            Ok((secret, auth))
+        });
+        let (plain_secret, plain_auth) = match opened {
+            Ok(opened) => opened,
+            // A webhook that does not open gets no more events; the others still do.
+            Err(error) => {
+                lost(&restore, &error, row.get("updated_at"));
+                continue;
+            }
+        };
         let id = super::subscription_id(grant_id, &url, event, &origin);
         let sealed_secret = column_seal::seal_with(
             &seal_secret,
@@ -564,6 +670,69 @@ pub struct StudioView {
     /// The latest delivery across its events, and its error if it failed.
     pub last_delivery_at: Option<DateTime<Utc>>,
     pub last_delivery_error: Option<String>,
+}
+
+/// Plaintext credentials of a grant's Studio-configured webhook, opened under their
+/// subscription's AAD so edits without a new URL can re-seal them under new subscription IDs
+/// and per-connection tests can sign directly.
+pub struct StudioCredentials {
+    pub url: String,
+    pub auth_header: Option<String>,
+    pub secret: String,
+    pub batch: bool,
+}
+
+pub async fn studio_credentials(
+    pool: &PgPool,
+    grant_id: Uuid,
+    configured_secret: Option<&str>,
+) -> AppResult<Option<StudioCredentials>> {
+    let row = sqlx::query(
+        "SELECT id, url, auth_header, auth_header_sealed, secret, secret_sealed, batch, updated_at \
+         FROM mcp_event_subscriptions \
+         WHERE grant_id=$1 AND origin='studio' \
+         ORDER BY updated_at DESC, id LIMIT 1",
+    )
+    .bind(grant_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let sub_id: String = row.get("id");
+    let owner = grant_id.to_string();
+    let restore = Restore::read_from(pool, configured_secret).await?;
+    let explained = |error: AppError| {
+        if lost(&restore, &error, row.get("updated_at")) {
+            AppError::Invalid(LOST.into())
+        } else {
+            error
+        }
+    };
+    let secret = column_seal::open_required_sealed(
+        configured_secret,
+        MCP_EVENT_SUBSCRIPTION_SECRET,
+        &sub_id,
+        &owner,
+        row.get("secret"),
+        row.get("secret_sealed"),
+    )
+    .map_err(explained)?;
+    let auth_header = column_seal::open_optional_sealed(
+        configured_secret,
+        MCP_EVENT_SUBSCRIPTION_AUTH_HEADER,
+        &sub_id,
+        &owner,
+        row.get("auth_header"),
+        row.get("auth_header_sealed"),
+    )
+    .map_err(explained)?;
+    Ok(Some(StudioCredentials {
+        url: row.get("url"),
+        auth_header,
+        secret,
+        batch: row.get("batch"),
+    }))
 }
 
 pub async fn studio(pool: &PgPool, grant_id: Uuid) -> AppResult<Option<StudioView>> {
@@ -710,7 +879,9 @@ pub async fn changed_invocations(
     // starts. It changes again when `read discovery/<invocationId>` may report it lost,
     // measured as that read measures it: its silence reaches `SILENT_AFTER` or `LOST_AFTER`,
     // an open model call's permit expires, or the sandbox its session ran in is replaced
-    // within the hour after its last activity. The newest event and session are primary-key
+    // within the hour after its last activity. Beyond LOST_AFTER, starting or ending a
+    // session cannot newly lose the ask. A follow-up advances active on its own clock.
+    // The newest event and session are primary-key
     // probes; deliveries use the creator's (org_id, actor_id) key prefix; open permits use
     // their partial index.
     let minutes = |span: chrono::Duration| i32::try_from(span.num_minutes()).unwrap_or(i32::MAX);
@@ -719,10 +890,13 @@ pub async fn changed_invocations(
     Ok(sqlx::query_as("SELECT c.project_id,c.id,changed.at FROM agent_conversations c \
         CROSS JOIN LATERAL (SELECT GREATEST((SELECT e.recorded_at FROM conversation_events e WHERE e.conversation_id=c.id ORDER BY e.generation DESC,e.harness_index DESC LIMIT 1),(SELECT max(o.updated_at) FROM backend_operations o WHERE o.org_id=c.org_id AND o.actor_id=c.creator_id AND o.resource_id=c.id AND o.action='agent_message' AND o.state<>'rejected'),c.created_at) AS active, \
             s.ended_at AS ended, s.created_at AS started, \
-            (SELECT COALESCE(GREATEST(b.revoked_at,w.updated_at),now()) FROM team_workspace_bindings b LEFT JOIN team_workspaces w ON w.project_id=b.project_id WHERE b.id=s.route_binding AND (w.project_id IS NULL OR w.phase IN ('stopping','suspended','lost') OR w.sandbox_id IS DISTINCT FROM b.sandbox_id)) AS moved, \
+            (SELECT COALESCE(GREATEST(b.revoked_at,w.updated_at),now()) FROM team_workspace_bindings b LEFT JOIN team_workspaces w ON w.project_id=b.project_id WHERE b.id=s.route_binding AND (w.project_id IS NULL OR w.sandbox_id IS DISTINCT FROM b.sandbox_id)) AS moved, \
             (SELECT max(p.deadline) FROM model_call_permits p WHERE p.conversation_id=c.id AND p.completion IS NULL AND p.deadline<=now()) AS expired \
             FROM (SELECT 1) one LEFT JOIN LATERAL (SELECT * FROM conversation_sessions s WHERE s.conversation_id=c.id ORDER BY s.generation DESC LIMIT 1) s ON true) f \
-        CROSS JOIN LATERAL (SELECT GREATEST(f.active,f.ended,f.started,(SELECT max(i.replied_at) FROM intelligence_native_inputs i WHERE i.conversation_id=c.id AND i.respondent_id=$1),CASE WHEN f.active+make_interval(mins=>$7)<=now() THEN f.active+make_interval(mins=>$7) END,CASE WHEN f.active+make_interval(mins=>$9)<=now() THEN f.active+make_interval(mins=>$9) END,CASE WHEN f.moved>=f.active AND f.moved<f.active+make_interval(mins=>$7) THEN LEAST(f.moved,now()) END,CASE WHEN f.expired>f.active THEN f.expired END) AS at) changed \
+        CROSS JOIN LATERAL (SELECT GREATEST(f.active, \
+            CASE WHEN f.ended<f.active+make_interval(mins=>$7) THEN f.ended END, \
+            CASE WHEN f.started<f.active+make_interval(mins=>$7) THEN f.started END, \
+            (SELECT max(i.replied_at) FROM intelligence_native_inputs i WHERE i.conversation_id=c.id AND i.respondent_id=$1),CASE WHEN f.active+make_interval(mins=>$7)<=now() THEN f.active+make_interval(mins=>$7) END,CASE WHEN f.active+make_interval(mins=>$9)<=now() THEN f.active+make_interval(mins=>$9) END,CASE WHEN f.moved>=f.active AND f.moved<f.active+make_interval(mins=>$7) THEN LEAST(f.moved,now()) END,CASE WHEN f.expired>f.active THEN f.expired END) AS at) changed \
         WHERE c.org_id=$2 AND c.project_id=ANY($3) AND ((c.creator_id=$1 AND (c.creation_operation LIKE 'mcp-invocation-%' OR ($8 AND c.creation_operation NOT LIKE 'team:%'))) OR EXISTS(SELECT 1 FROM intelligence_events r WHERE r.org_id=c.org_id AND r.resource_id=c.id AND r.producer='studio:teammate-outreach' AND r.direction='observe' AND r.kind='teammate.mcp-route' AND r.payload->>'respondentId'=$1::text AND (r.payload->>'expiresAt')::timestamptz>now() AND NOT EXISTS(SELECT 1 FROM intelligence_events x WHERE x.org_id=r.org_id AND x.producer=r.producer AND x.direction='observe' AND x.kind='teammate.cancelled' AND x.operation_id='teammate.cancelled:'||r.id::text))) AND ($4::uuid IS NULL OR c.id=$4) AND changed.at>$5 ORDER BY changed.at LIMIT $6")
         .bind(grant.actor_id).bind(grant.org_id).bind(projects).bind(only).bind(since).bind(CHANGED_LIMIT as i64).bind(lost).bind(own).bind(silent)
         .fetch_all(pool).await?)

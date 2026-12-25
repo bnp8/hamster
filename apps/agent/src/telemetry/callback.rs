@@ -1,5 +1,8 @@
 //! Metadata-only Adam spans sent through the sandbox's signed Studio callback.
-use super::batch::{BatchConfig, TelemetryBatcher};
+use super::{
+    batch::{BatchConfig, TelemetryBatcher},
+    failures,
+};
 use crate::client::StudioClient;
 use adam::context::{ContextReaderExt, keys::SESSION_KEY};
 use opentelemetry::{
@@ -10,7 +13,7 @@ use opentelemetry_sdk::{
     error::{OTelSdkError, OTelSdkResult},
     trace::{Span, SpanData, SpanProcessor},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Mutex,
@@ -45,6 +48,8 @@ struct TraceClients {
 pub(super) struct CallbackProcessor {
     clients: Mutex<TraceClients>,
     batcher: TelemetryBatcher,
+    /// The release this process started as, the one `/version` names.
+    revision: Option<String>,
 }
 
 impl std::fmt::Debug for CallbackProcessor {
@@ -71,6 +76,7 @@ impl CallbackProcessor {
         Ok(Self {
             clients: Mutex::new(TraceClients::default()),
             batcher,
+            revision: crate::channels::version::version().source_commit.clone(),
         })
     }
 }
@@ -127,6 +133,9 @@ impl SpanProcessor for CallbackProcessor {
                 Some(json!({"key":key,"value":value}))
             })
             .collect::<Vec<_>>();
+        if span.name == "agent.action" {
+            describe_action(&span, &mut attributes);
+        }
         let role = crate::minion::binding()
             .ok()
             .flatten()
@@ -171,13 +180,7 @@ impl SpanProcessor for CallbackProcessor {
             let message = diagnostic(&messages.join("; caused by: "), 2048);
             attributes.push(json!({"key":"exception.message","value":{"stringValue":message}}));
         }
-        if let Some(revision) = option_env!("GIT_SHA")
-            && !attributes.iter().any(|a| a["key"] == "source.revision")
-        {
-            attributes.push(
-                json!({"key":"source.revision","value":{"stringValue":diagnostic(revision,128)}}),
-            );
-        }
+        name_release(&mut attributes, self.revision.as_deref());
         let sample = json!({"name":span.name,"traceId":span.span_context.trace_id().to_string(),
             "spanId":span.span_context.span_id().to_string(),"parentSpanId":span.parent_span_id.to_string(),
             "startTimeUnixNano":span.start_time.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().to_string(),
@@ -204,6 +207,43 @@ impl SpanProcessor for CallbackProcessor {
                 "Agent telemetry is still draining".into(),
             ))
         }
+    }
+}
+
+/// Names the release that made the span, unless the span already names one.
+fn name_release(attributes: &mut Vec<Value>, revision: Option<&str>) {
+    if let Some(revision) = revision
+        && !attributes.iter().any(|a| a["key"] == "source.revision")
+    {
+        attributes.push(json!({"key":"source.revision","value":{"stringValue":revision}}));
+    }
+}
+
+/// Adds a tool call's name, and for a failed one the cause the tool recorded, in place of
+/// Adam's single code for every failure.
+fn describe_action(span: &SpanData, attributes: &mut Vec<Value>) {
+    let text = |key: &str| {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == key)
+            .map(|attribute| attribute.value.as_str().into_owned())
+    };
+    let set = |attributes: &mut Vec<Value>, key: &str, value: String| {
+        attributes.retain(|attribute| attribute["key"] != key);
+        attributes.push(json!({"key":key,"value":{"stringValue":value}}));
+    };
+    if let Some(name) = text("agent.action.name") {
+        set(attributes, "gen_ai.tool.name", name);
+    }
+    let key = failures::CallKey {
+        session: text("agent.run.id").unwrap_or_default(),
+        turn: text("agent.turn.id").unwrap_or_default(),
+        call: text("agent.action.call_id").unwrap_or_default(),
+    };
+    if let Some(code) = failures::take(&key)
+        && matches!(span.status, Status::Error { .. })
+    {
+        set(attributes, "error.type", code);
     }
 }
 
@@ -346,4 +386,134 @@ fn diagnostic(value: &str, limit: usize) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     words.chars().take(limit).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry::{
+        KeyValue,
+        trace::{SpanContext, SpanId, SpanKind},
+    };
+
+    fn action(turn: &str, status: Status) -> SpanData {
+        SpanData {
+            span_context: SpanContext::empty_context(),
+            parent_span_id: SpanId::INVALID,
+            parent_span_is_remote: false,
+            span_kind: SpanKind::Internal,
+            name: "agent.action".into(),
+            start_time: UNIX_EPOCH,
+            end_time: UNIX_EPOCH,
+            attributes: vec![
+                KeyValue::new("agent.run.id", "callback-test"),
+                KeyValue::new("agent.turn.id", turn.to_owned()),
+                KeyValue::new("agent.action.call_id", "search:0"),
+                KeyValue::new("agent.action.name", "search"),
+                KeyValue::new("error.type", "ACTION_RESULT_FAILED"),
+            ],
+            dropped_attributes_count: 0,
+            events: Default::default(),
+            links: Default::default(),
+            status,
+            instrumentation_scope: Default::default(),
+        }
+    }
+
+    fn described(span: &SpanData) -> HashMap<String, String> {
+        let mut attributes =
+            vec![json!({"key":"error.type","value":{"stringValue":"ACTION_RESULT_FAILED"}})];
+        describe_action(span, &mut attributes);
+        attributes
+            .iter()
+            .map(|attribute| {
+                (
+                    attribute["key"].as_str().unwrap().to_owned(),
+                    attribute["value"]["stringValue"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_span_names_the_release_once_and_only_when_it_is_known() {
+        let releases = |own: Option<&str>, revision: Option<&str>| {
+            let mut attributes = own
+                .map(|own| json!({"key":"source.revision","value":{"stringValue":own}}))
+                .into_iter()
+                .collect::<Vec<_>>();
+            name_release(&mut attributes, revision);
+            attributes
+                .iter()
+                .map(|attribute| {
+                    attribute["value"]["stringValue"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(releases(None, Some("abc123")), ["abc123"]);
+        assert_eq!(releases(Some("own"), Some("abc123")), ["own"]);
+        assert!(releases(None, None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_span_reaches_studio_with_the_release_the_version_route_names() {
+        use crate::telemetry::batch::tests::{ENV_LOCK, OPS_PATH};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let _guard = ENV_LOCK.lock().await;
+        let studio = MockServer::start().await;
+        Mock::given(path(OPS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accepted": true})))
+            .mount(&studio)
+            .await;
+        let _env = crate::budgets::smoke::StudioEnvironment::start(&studio.uri()).await;
+        let started = CallbackProcessor::new().unwrap();
+        assert_eq!(
+            started.revision,
+            crate::channels::version::version().source_commit
+        );
+        // A test executable has no release of its own, so name one.
+        let processor = CallbackProcessor {
+            revision: Some("abc123".into()),
+            ..started
+        };
+        let span = action("release", Status::Ok);
+        processor.clients.lock().unwrap().values.insert(
+            span.span_context.trace_id(),
+            StudioClient::for_tests_at(&format!("{}/", studio.uri())),
+        );
+        processor.on_end(span);
+        assert!(processor.batcher.flush_async(Duration::from_secs(5)).await);
+        let requests = studio.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let sent = body["arguments"].to_string();
+        assert!(
+            sent.contains(r#"{"key":"source.revision","value":{"stringValue":"abc123"}}"#),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_failed_tool_call_names_its_tool_and_its_cause() {
+        failures::record(
+            failures::CallKey {
+                session: "callback-test".into(),
+                turn: "one".into(),
+                call: "search:0".into(),
+            },
+            "search_query_missing".into(),
+        );
+        let failed = described(&action("one", Status::error("")));
+        assert_eq!(failed["gen_ai.tool.name"], "search");
+        assert_eq!(failed["error.type"], "search_query_missing");
+        assert_eq!(failed.len(), 2, "one value for each key");
+        // The same call ID in a later turn is another call: Adam's own code stays.
+        let other = described(&action("two", Status::error("")));
+        assert_eq!(other["error.type"], "ACTION_RESULT_FAILED");
+    }
 }

@@ -180,12 +180,18 @@ fn the_command_line_names_the_session_its_directory_and_the_task() {
         "/sandbox/.coding/native/x",
         "--scope",
         r#"{"sessionId":"s"}"#,
+        "--model",
+        r#"{"provider":"openrouter","modelId":"m"}"#,
         "--",
         "Fix",
         "the tabs",
     ]))
     .unwrap();
     assert!(parsed.resume);
+    assert_eq!(
+        parsed.model,
+        Some(json!({"provider":"openrouter","modelId":"m"}))
+    );
     assert_eq!(parsed.prompt, "Fix the tabs");
     assert_eq!(parsed.scope, Some(json!({"sessionId":"s"})));
     assert!(
@@ -221,6 +227,154 @@ fn the_command_line_names_the_session_its_directory_and_the_task() {
         ]))
         .is_err()
     );
+}
+
+/// The session sends its calls as the delivery agent's go: the relay, OpenShell's Vertex
+/// provider, else the provider itself.
+#[test]
+fn the_route_follows_the_agents_own_model_calls() {
+    let route = |pairs: &[(&str, &str)]| {
+        super::route(|name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    };
+    let vertex = ("SYSTEM_AGENT_MODEL_PROVIDER", "vertex");
+    assert_eq!(
+        route(&[vertex, ("SYSTEM_AGENT_MODEL_BROKER_RELAY", "1")]),
+        super::Route::Relay
+    );
+    assert_eq!(
+        route(&[vertex, ("GOOGLE_VERTEX_AI_TOKEN", "placeholder")]),
+        super::Route::Gateway
+    );
+    assert_eq!(
+        route(&[vertex, ("GOOGLE_VERTEX_AI_TOKEN", "")]),
+        super::Route::Direct
+    );
+    assert_eq!(
+        route(&[("SYSTEM_AGENT_MODEL_PROVIDER", "chatgpt")]),
+        super::Route::Direct
+    );
+}
+
+/// Without the broker the session runs only on a provider whose credential the sandbox can
+/// hold, and only at an endpoint the sandbox may reach.
+#[test]
+fn a_direct_model_needs_a_provider_the_sandbox_holds_a_key_for() {
+    let error = |selection: Value| {
+        format!(
+            "{:#}",
+            crate::model_selection::coding_model(&selection)
+                .err()
+                .unwrap()
+        )
+    };
+    assert!(
+        error(json!({"provider":"vertex","modelId":"gemini"})).contains("cannot run on the vertex")
+    );
+    assert!(
+        error(json!({"provider":"chatgpt","modelId":"gpt"})).contains("cannot run on the chatgpt")
+    );
+    assert!(
+        error(json!({"provider":"openai-compatible","modelId":"llama3","baseUrl":"http://127.0.0.1:11434/v1"}))
+            .contains("endpoint")
+    );
+    assert!(error(json!({"provider":"openrouter","modelId":" "})).contains("Invalid"));
+    assert!(error(json!({"modelId":"m"})).contains("not named"));
+}
+
+/// Every provider the team can choose for built-in coding becomes a broker call, on the wire
+/// Studio reserves for it. A provider only a subscription or the installation has does not.
+#[test]
+fn the_teams_model_is_called_through_the_broker_on_its_own_wire() {
+    let compatible = |transport: &str| {
+        json!({"provider":"openai-compatible","modelId":"qwen","transport":transport,
+            "baseUrl":"https://models.example.com/v1"})
+    };
+    for (selection, wire) in [
+        (
+            json!({"provider":"openrouter","modelId":"particle-ai/particle-1","chosen":true}),
+            "openrouter.chat",
+        ),
+        (
+            json!({"provider":"tuara","modelId":"org/model"}),
+            "tuara.chat",
+        ),
+        (
+            json!({"provider":"openai","modelId":"gpt-6"}),
+            "openai.responses",
+        ),
+        (
+            json!({"provider":"anthropic","modelId":"claude-sonnet-5"}),
+            "anthropic.messages",
+        ),
+        (compatible("chat"), "openai.chat"),
+        (compatible("responses"), "openai-compatible.responses"),
+    ] {
+        let model = crate::model_selection::brokered_coding_model(&selection).unwrap();
+        assert_eq!(model.provider(), wire, "{selection}");
+        assert_eq!(model.model_id(), selection["modelId"], "{selection}");
+    }
+    for provider in ["chatgpt", "vertex"] {
+        let selection = json!({"provider":provider,"modelId":"m"});
+        assert!(crate::model_selection::brokered_coding_model(&selection).is_err());
+    }
+}
+
+/// Studio's reason why the team's model cannot run is what the thread reads, whatever this
+/// sandbox could call instead.
+#[test]
+fn a_refused_model_starts_no_session_on_another_one() {
+    let why = "The model `a/b` cannot call tools, so it cannot write code.";
+    let error = super::hosted::from_environment(None, Some(&json!({ "refusal": why })))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error
+            .downcast_ref::<super::hosted::Refused>()
+            .unwrap()
+            .to_string(),
+        why
+    );
+}
+
+/// What a person can fix is said with what to do, by the broker's class or, without a
+/// broker, by the provider's own status.
+#[test]
+fn a_lasting_provider_failure_says_what_to_do() {
+    use super::hosted::{KEY_REFUSED, NOT_OFFERED, OUT_OF_CREDIT, classify};
+    use adam::model::ModelError;
+    let class = |reason: &str| ModelError::AdmissionRefused {
+        reason: reason.into(),
+        message: "The model did not answer.".into(),
+        retryable: false,
+    };
+    let status = |status, message: &str| ModelError::ApiCall {
+        provider: "openrouter.chat".into(),
+        status,
+        message: message.into(),
+        body: String::new(),
+        data: None,
+        retryable: None,
+    };
+    for (error, sentence) in [
+        (class("team_model_out_of_credit"), OUT_OF_CREDIT),
+        (class("team_model_key_invalid"), KEY_REFUSED),
+        (class("team_model_not_offered"), NOT_OFFERED),
+        (status(402, "Insufficient credits"), OUT_OF_CREDIT),
+        (status(401, "No auth credentials found"), KEY_REFUSED),
+        (
+            status(404, "No endpoints found that support tool use"),
+            NOT_OFFERED,
+        ),
+    ] {
+        assert_eq!(classify(error), Failure::End(sentence.into()));
+    }
+    let long = "This endpoint's maximum context length is 128000 tokens.";
+    assert_eq!(classify(status(400, long)), Failure::TooLarge);
 }
 
 #[tokio::test]
@@ -644,7 +798,7 @@ fn old_tool_output_goes_first_then_the_oldest_steps() {
 #[tokio::test]
 #[ignore = "mutates isolated process environment; run this HTTP smoke alone"]
 async fn the_relay_reserves_in_the_coding_class_and_reads_studios_refusals() {
-    use super::hosted::Relay;
+    use super::hosted::{Adapter, Relay};
     use wiremock::{Mock, MockServer, Respond, ResponseTemplate, matchers::path_regex};
     let studio = MockServer::start().await;
     let broker = MockServer::start().await;
@@ -655,7 +809,7 @@ async fn the_relay_reserves_in_the_coding_class_and_reads_studios_refusals() {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             assert_eq!(body["capability"], "budget.reserve");
             assert_eq!(body["arguments"]["class"], "coding");
-            assert_eq!(body["arguments"]["modelId"], "gemini-test");
+            assert_eq!(body["arguments"]["modelId"], "gemini-4-hydrogen");
             self.0.lock().unwrap().pop_front().unwrap_or_else(|| {
                 ResponseTemplate::new(200).set_body_json(json!({
                     "callId": body["arguments"]["callId"], "callPermit": "p".repeat(64),
@@ -693,10 +847,8 @@ async fn the_relay_reserves_in_the_coding_class_and_reads_studios_refusals() {
     let scope = json!({"organizationId":uuid::Uuid::new_v4(),"conversationId":uuid::Uuid::new_v4(),
         "actorId":uuid::Uuid::new_v4(),"sessionId":"session-1"});
     let client = crate::client::StudioClient::for_coding_session(&scope).unwrap();
-    let config: &'static crate::model_broker::Config = Box::leak(Box::new(
-        crate::model_broker::Config::plain(broker.uri(), String::new()),
-    ));
-    let relay = Relay::new(config, client, "gemini-test");
+    let config = crate::model_broker::Config::plain(broker.uri(), String::new());
+    let relay = Relay::new(&config, client, "gemini-4-hydrogen", Adapter::Gemini);
     let request = || ModelRequest::new(vec![ModelMessage::user_text("Task.")]);
     assert_eq!(relay.generate(request()).await.err(), Some(Failure::Budget));
     assert_eq!(
@@ -874,6 +1026,19 @@ fn a_model_error_is_retried_only_when_a_later_call_can_succeed() {
     assert!(matches!(classify(api(400)), Failure::End(why) if why.contains("refused")));
     assert!(matches!(classify(api(429)), Failure::Transient(_)));
     assert!(matches!(classify(api(503)), Failure::Transient(_)));
+    // The relay waited out a rate limit and the provider or the team's broker share still
+    // limits calls: a throttle, not the model refusing the request.
+    for limiter in [
+        crate::model_rate_limit::Limiter::Provider,
+        crate::model_rate_limit::Limiter::Broker,
+        crate::model_rate_limit::Limiter::Credit,
+    ] {
+        let exhausted = crate::model_rate_limit::exhausted(limiter, None);
+        assert!(
+            matches!(classify(exhausted), Failure::Transient(why) if why.contains("Try again")),
+            "{limiter:?}"
+        );
+    }
     assert!(matches!(
         classify(ModelError::Network {
             provider: "relay".into(),
@@ -881,6 +1046,75 @@ fn a_model_error_is_retried_only_when_a_later_call_can_succeed() {
         }),
         Failure::Transient(_)
     ));
+    // The model may have the call: sent again, but not as often as one that did nothing.
+    assert!(matches!(
+        classify(ModelError::call_failed(
+            "cut",
+            adam_protocol::FailureEffect::Unknown,
+            true,
+            None
+        )),
+        Failure::Interrupted(_)
+    ));
+    assert!(
+        matches!(classify(ModelError::other("bad")), Failure::End(why) if why.contains("refused"))
+    );
+    // Hamster stopped the call: its own reason and advice reach the person.
+    let own = crate::budgets::RESERVATION_FAILED;
+    assert_eq!(
+        classify(crate::budgets::error(own)),
+        Failure::End(own.into())
+    );
+}
+
+/// An interrupted call may be paid for twice, so it is sent again at most twice in a row.
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_call_is_sent_again_at_most_twice() {
+    let cut = || Err(Failure::Interrupted("cut".into()));
+    let place = Place::new();
+    let hosted = Scripted::new(vec![cut(), cut(), text("Done.")]);
+    assert_eq!(
+        place.run(&hosted, false, "Task.").await,
+        Outcome::Done("Done.".into())
+    );
+    let place = Place::new();
+    let hosted = Scripted::new(vec![cut(), cut(), cut(), text("Done.")]);
+    let Outcome::Failed(why) = place.run(&hosted, false, "Task.").await else {
+        panic!("the third interruption ends the turn");
+    };
+    assert!(why.contains("did not answer"), "{why}");
+    assert!(why.contains("Settings → Personal → Inference"), "{why}");
+    assert_eq!(hosted.sent(), 3);
+}
+
+/// Answers between interruptions do not lift the turn's own limit.
+#[tokio::test(start_paused = true)]
+async fn a_turn_sends_at_most_ten_interrupted_calls_again() {
+    let answers = |cuts: usize| {
+        (0..cuts)
+            .flat_map(|cut| {
+                let step = call(&format!("c{cut}"), "read_file", json!({"path":"absent"}));
+                [
+                    Err(Failure::Interrupted("cut".into())),
+                    reply(vec![step], FinishReason::Stop),
+                ]
+            })
+            .chain([text("Done.")])
+            .collect()
+    };
+    let place = Place::new();
+    let hosted = Scripted::new(answers(10));
+    assert_eq!(
+        place.run(&hosted, false, "Task.").await,
+        Outcome::Done("Done.".into())
+    );
+    let place = Place::new();
+    let hosted = Scripted::new(answers(11));
+    let Outcome::Failed(why) = place.run(&hosted, false, "Task.").await else {
+        panic!("the eleventh interruption ends the turn");
+    };
+    assert!(why.contains("did not answer"), "{why}");
+    assert_eq!(hosted.sent(), 21);
 }
 
 #[tokio::test]
@@ -1025,4 +1259,126 @@ async fn only_a_resent_call_reuses_its_request_hash() {
             "request {later}"
         );
     }
+}
+
+/// Particle-1, the hosted default, uses the same permit and coding-budget path on the
+/// broker's OpenRouter route. The tool call and its arguments arrive in pieces. An error
+/// inside the stream and an unknown outcome are interruptions, not the model's refusal.
+#[tokio::test]
+#[ignore = "mutates isolated process environment; run this HTTP smoke alone"]
+async fn openrouter_relay_reserves_coding_and_streams_chat_completions() {
+    use super::hosted::{Adapter, Relay};
+    use wiremock::{Mock, MockServer, Respond, ResponseTemplate, matchers::path};
+    let studio = MockServer::start().await;
+    let broker = MockServer::start().await;
+    let _environment = crate::budgets::smoke::StudioEnvironment::start(&studio.uri()).await;
+    struct Admission;
+    impl Respond for Admission {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["capability"], "budget.reserve");
+            assert_eq!(body["arguments"]["class"], "coding");
+            assert_eq!(body["arguments"]["provider"], "openrouter.chat");
+            assert_eq!(body["arguments"]["modelId"], "particle-ai/particle-1");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "callId":body["arguments"]["callId"],"callPermit":"p".repeat(64),
+                "connectionId":uuid::Uuid::new_v4(),"connectionRevision":1,
+                "outputTokens":512,"outputBytes":4096,
+                "policy":{"kind":"bounded_calls","deadlineUnixMs":now_ms()+60_000,"maxInputBytes":1_048_576,"maxOutputBytes":524_288}
+            }))
+        }
+    }
+    Mock::given(wiremock::matchers::path_regex(
+        "/internal/agent/conversations/.*/operations",
+    ))
+    .respond_with(Admission)
+    .expect(4)
+    .mount(&studio)
+    .await;
+    let events = [
+        json!({"id":"g","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"bash","arguments":"{\"command\":"}}]},"finish_reason":null}]}),
+        json!({"id":"g","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]},"finish_reason":"tool_calls"}]}),
+        json!({"id":"g","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}),
+    ]
+    .map(|event| format!("data: {event}\n\n"))
+    .concat();
+    // As the broker answers OpenRouter's used daily limit.
+    let limited = ResponseTemplate::new(429).set_body_json(json!({"error":{
+        "type":crate::model_broker::PROVIDER_RATE_LIMITED,"message":"limited","retryAfterMs":121_000}}));
+    let answers = [
+        limited,
+        ResponseTemplate::new(200).set_body_raw(
+            "data: {\"id\":\"g\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hal\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"g\",\"error\":{\"code\":502,\"message\":\"Provider overloaded\"},\"choices\":[]}\n\n",
+            "text/event-stream",
+        ),
+        ResponseTemplate::new(502).set_body_json(
+            json!({"error":{"type":crate::model_broker::OUTCOME_UNKNOWN,"message":"unknown"}}),
+        ),
+    ];
+    for answer in answers {
+        Mock::given(path("/openrouter/v1/chat/completions"))
+            .respond_with(answer)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&broker)
+            .await;
+    }
+    Mock::given(path("/openrouter/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("{events}data: [DONE]\n\n"), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&broker)
+        .await;
+    let scope = json!({"organizationId":uuid::Uuid::new_v4(),"conversationId":uuid::Uuid::new_v4(),"actorId":uuid::Uuid::new_v4(),"sessionId":"session-1"});
+    let client = crate::client::StudioClient::for_coding_session(&scope).unwrap();
+    let config = crate::model_broker::Config::plain(broker.uri(), String::new());
+    let relay = Relay::new(
+        &config,
+        client,
+        "particle-ai/particle-1",
+        Adapter::OpenRouterChat,
+    );
+    // The person reads who limited the call, not that nobody took it.
+    let limited = relay
+        .generate(ModelRequest::new(vec![ModelMessage::user_text("Task.")]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&limited, Failure::Transient(why) if why.contains("busy") && why.contains("121 seconds")),
+        "{limited:?}"
+    );
+    for reason in ["broke off its answer", "interrupted"] {
+        let failure = relay
+            .generate(ModelRequest::new(vec![ModelMessage::user_text("Task.")]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Interrupted(why) if why.contains(reason)),
+            "{failure:?}"
+        );
+    }
+    let result = relay
+        .generate(ModelRequest::new(vec![ModelMessage::user_text("Task.")]))
+        .await
+        .unwrap();
+    let calls: Vec<_> = result
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            GeneratedPart::ToolCall {
+                tool_name, input, ..
+            } => Some((tool_name.as_str(), input.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, [("bash", json!({"command":"ls"}))]);
+    assert_eq!(result.usage.input_tokens, 7);
+    assert_eq!(result.usage.output_tokens, 3);
+    let sent = broker.received_requests().await.unwrap();
+    let sent: Value = serde_json::from_slice(&sent[3].body).unwrap();
+    assert_eq!(sent["model"], "particle-ai/particle-1");
+    assert_eq!(sent["max_completion_tokens"], 512);
+    assert_eq!(sent["stream_options"], json!({"include_usage":true}));
 }

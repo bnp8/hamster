@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables, type McpUiDisplayMode, type McpUiHostContext, type McpUiStyleVariableKey } from "@modelcontextprotocol/ext-apps";
-import { cardMeta, cardProject, followUpResult, hostRefused, hostShowsTitle, isEntrypoint, inProject, isStudioUrl, toolCancelled, withStructuredContent, type ToolResultLike } from "../mcp-apps-cards.mjs";
+import { cardMeta, cardProject, expandsInPlace, followUpResult, hostRefused, hostShowsTitle, isChatGPTHost, isEntrypoint, inProject, isStudioUrl, toolCancelled, withStructuredContent, type ToolResultLike } from "../mcp-apps-cards.mjs";
 
 /**
  * The only module that talks to the host, through the MCP Apps bridge. The view
@@ -12,6 +12,7 @@ export type BridgeState = {
   hostContext: McpUiHostContext;
   toolInput: Record<string, unknown> | null;
   toolResult: ToolResultLike | null;
+  toolResultVersion: number;
   /** A host request that failed after the card rendered, shown on the card. */
   failure: string;
   /** The view opened from ChatGPT's rail or a deep link and loaded the decisions itself. */
@@ -41,13 +42,14 @@ export const studioOrigin = new URL(import.meta.url).origin;
 
 const app = new App({ name: "supabuild-cards", version: "1.0.0" }, { availableDisplayModes: MODES }, { autoResize: false });
 
-let state: BridgeState = { connected: false, hostContext: {}, toolInput: null, toolResult: null, failure: "", entrypoint: false, disconnected: false };
+let state: BridgeState = { connected: false, hostContext: {}, toolInput: null, toolResult: null, toolResultVersion: 0, failure: "", entrypoint: false, disconnected: false };
 const listeners = new Set<() => void>();
 const teardowns = new Set<() => void>();
 let stopSizeNotifications: (() => void) | null = null;
 
 function setState(patch: Partial<BridgeState>) {
-  state = { ...state, ...patch };
+  const toolResultVersion = state.toolResultVersion + Number("toolResult" in patch);
+  state = { ...state, ...patch, toolResultVersion };
   for (const listener of listeners) listener();
 }
 
@@ -180,6 +182,11 @@ export const bridge = {
     setState({ toolResult: followUpResult(state.toolResult, result), failure: "" });
   },
 
+  /** Whether a list's Show all grows the card in place (`expandsInPlace`). */
+  expandsInPlace(): boolean {
+    return expandsInPlace(state.hostContext);
+  },
+
   canExpand(): boolean {
     const modes = state.hostContext.availableDisplayModes;
     return !!modes?.includes("fullscreen") && state.hostContext.displayMode !== "fullscreen";
@@ -206,11 +213,12 @@ export const bridge = {
     await guard(app.updateModelContext({ content: [{ type: "text", text }] }));
   },
 
-  /** Opens a Studio page. Studio URLs skip the host's link prompt through openExternal; anything else goes through ui/open-link. */
+  /** Opens a Studio page. On ChatGPT a Studio URL skips the link prompt through openExternal; anything else, and every
+   * other host, goes through ui/open-link. */
   async open(url: string): Promise<void> {
     if (!url) return;
     const openai = window.openai;
-    if (isStudioUrl(url, studioOrigin) && openai?.openExternal) {
+    if (isStudioUrl(url, studioOrigin) && isChatGPTHost(openai) && openai?.openExternal) {
       await guard(Promise.resolve().then(() => openai.openExternal?.({ href: url, redirectUrl: false })));
       return;
     }
@@ -227,9 +235,9 @@ export const bridge = {
     return state.hostContext.toolInfo?.tool.name ?? (state.entrypoint ? "open_decisions" : "");
   },
 
-  /** ChatGPT is recognised by its `window.openai` extras. */
+  /** ChatGPT is recognised by its own `window.openai` extras, not by a host's `window.openai` shim. */
   isChatGPT(): boolean {
-    return !!window.openai;
+    return isChatGPTHost(window.openai);
   },
 
   /** The card's title as the server declares it, else the opening tool's title; empty when the host already shows it. */

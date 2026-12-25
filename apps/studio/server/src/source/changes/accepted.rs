@@ -42,6 +42,7 @@ fn project_revision(row: &Value) -> Change {
         url: None,
         author: None,
         state: "merged".into(),
+        reason: None,
         merge_sha: Some(commit),
         blockers: Vec::new(),
         can_review: false,
@@ -53,6 +54,7 @@ fn project_revision(row: &Value) -> Change {
         merge: None,
         checks: Vec::new(),
         evidence_check: None,
+        checks_wait: None,
         files: None,
         diff: None,
     }

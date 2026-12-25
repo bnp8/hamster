@@ -7,6 +7,7 @@
 //! [`Tenant::start`] turns a binding into the running tenant, taking its limits and
 //! outboxes from the broker's [`Runtime`].
 use crate::{
+    contract::Route,
     outbox::{Outbox, Settled},
     reload::Runtime,
 };
@@ -17,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use system_model_federation::{Config as FederationConfig, Federation, Owner};
@@ -30,9 +31,18 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
+    #[serde(default)]
     google_subject: String,
+    #[serde(default)]
     google_email: String,
     tenants: Vec<Value>,
+    /// Local installations may reach literal loopback model servers. Hosted configs
+    /// leave this off; tenant entries and Studio claims cannot widen it.
+    #[serde(default)]
+    allow_loopback_endpoints: bool,
+    /// Lower one tenant's [`Share`] for every tenant; left out, the built-in numbers hold.
+    calls_at_once: Option<usize>,
+    calls_per_minute: Option<usize>,
     /// What the rules between entries read from each entry, read once at parse.
     #[serde(skip)]
     keys: Vec<EntryKeys>,
@@ -57,6 +67,10 @@ pub(crate) struct ConnectionConfig {
     pub verified: bool,
     pub federation: Option<FederationConfig>,
     pub google: Option<crate::google::Config>,
+    pub bedrock: Option<crate::bedrock::Config>,
+    #[serde(default)]
+    pub openrouter: bool,
+    pub endpoint: Option<crate::endpoints::Config>,
     pub models: Vec<String>,
 }
 
@@ -90,9 +104,19 @@ struct BillingKeys {
 #[serde(default)]
 struct ConnectionKeys {
     #[serde(deserialize_with = "lenient")]
+    openrouter: Option<bool>,
+    #[serde(deserialize_with = "lenient")]
     verified: Option<bool>,
     #[serde(deserialize_with = "lenient")]
     federation: Option<FederationKeys>,
+    #[serde(deserialize_with = "lenient")]
+    endpoint: Option<EndpointKeys>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct EndpointKeys {
+    #[serde(deserialize_with = "lenient")]
+    api_key_file: Option<PathBuf>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -117,6 +141,10 @@ fn lenient_list<'de, D: Deserializer<'de>, T: DeserializeOwned>(
             .collect(),
         _ => Vec::new(),
     })
+}
+fn inference_directory(tenant: &str, root: &Path) -> PathBuf {
+    root.join("inference")
+        .join(format!("{:x}", Sha256::digest(tenant.as_bytes())))
 }
 impl EntryKeys {
     fn of(entry: &Value) -> Self {
@@ -151,7 +179,16 @@ impl EntryKeys {
             .tenant_id
             .as_deref()
             .and_then(|id| crate::decisions::directory(id, billing, root));
+        let shared = self
+            .tenant_id
+            .as_deref()
+            .zip(root)
+            .filter(|_| {
+                billing.is_none() && self.connections.iter().any(|c| c.openrouter == Some(true))
+            })
+            .map(|(id, root)| inference_directory(id, root));
         billing
+            .or(shared.as_deref())
             .map(|dir| (normal_form(dir), Settled::Archive))
             .into_iter()
             .chain(completions.map(|dir| (normal_form(&dir), Settled::Remove)))
@@ -229,7 +266,10 @@ pub(crate) struct Binding {
     pub ingress_hash: String,
     pub studio: crate::authority::Binding,
     pub connections: Vec<ConnectionBinding>,
+    pub allow_loopback_endpoints: bool,
+    pub share: Share,
     pub billing: Option<crate::billing::Binding>,
+    pub shared_billing_dir: Option<PathBuf>,
     pub completions: Option<PathBuf>,
     /// Where decision-call billing receipts wait (`decisions::directory`).
     pub decisions: Option<PathBuf>,
@@ -239,13 +279,18 @@ pub(crate) struct ConnectionBinding {
     pub platform_funded: bool,
     pub id: Uuid,
     pub revision: u64,
-    pub route: &'static str,
+    pub route: Route,
     pub models: Vec<String>,
     pub endpoint: String,
     pub source: SourceBinding,
 }
 #[derive(PartialEq)]
 pub(crate) enum SourceBinding {
+    OpenRouter,
+    Endpoint {
+        key: Zeroizing<String>,
+        allow_loopback: bool,
+    },
     /// Exchanges a Google identity; `impersonate` names a customer's own identity.
     Federated {
         config: FederationConfig,
@@ -254,6 +299,7 @@ pub(crate) enum SourceBinding {
     Google {
         email: String,
     },
+    Bedrock(crate::bedrock::Config),
     #[cfg(test)]
     Fixed,
 }
@@ -299,6 +345,13 @@ impl Config {
                         .as_ref()
                         .and_then(|billing| billing.authority_file.clone()),
                 ]
+                .into_iter()
+                .chain(keys.connections.iter().map(|connection| {
+                    connection
+                        .endpoint
+                        .as_ref()
+                        .and_then(|endpoint| endpoint.api_key_file.clone())
+                }))
             })
             .flatten()
             .collect()
@@ -315,11 +368,13 @@ impl Config {
     ) -> anyhow::Result<Validated> {
         ensure!(self.tenants.len() <= 1000, "invalid tenant capacity");
         ensure!(
-            (15..=30).contains(&self.google_subject.len())
-                && self.google_subject.bytes().all(|c| c.is_ascii_digit())
-                && self.google_email.ends_with(".iam.gserviceaccount.com"),
+            (self.google_subject.is_empty() && self.google_email.is_empty())
+                || ((15..=30).contains(&self.google_subject.len())
+                    && self.google_subject.bytes().all(|c| c.is_ascii_digit())
+                    && self.google_email.ends_with(".iam.gserviceaccount.com")),
             "invalid platform identity"
         );
+        self.share()?;
         let conflicts = conflicts(&self.keys, authorities, root);
         let mut validated = Validated {
             bindings: Vec::new(),
@@ -350,6 +405,20 @@ impl Config {
             }
         }
         Ok(validated)
+    }
+    /// The share of each tenant. The file may lower the built-in numbers, not raise them:
+    /// they are what a broker was measured to carry.
+    fn share(&self) -> anyhow::Result<Share> {
+        let share = Share {
+            at_once: self.calls_at_once.unwrap_or(CALLS_AT_ONCE),
+            per_minute: self.calls_per_minute.unwrap_or(CALLS_PER_MINUTE),
+        };
+        ensure!(
+            (1..=CALLS_AT_ONCE).contains(&share.at_once)
+                && (1..=CALLS_PER_MINUTE).contains(&share.per_minute),
+            "invalid share of a tenant"
+        );
+        Ok(share)
     }
     /// The rules of one entry on its own, and against the header.
     fn tenant(
@@ -390,13 +459,43 @@ impl Config {
                         .all(|m| !m.is_empty() && m.len() <= 256),
                 "invalid model allowlist"
             );
-            let platform_funded = connection.google.is_some()
-                || connection
-                    .federation
-                    .as_ref()
-                    .is_some_and(|f| matches!(f.owner, Owner::Platform));
-            let (route, endpoint, source) = match (connection.federation, connection.google) {
-                (Some(federation), None) => {
+            if connection.openrouter {
+                ensure!(
+                    connection.federation.is_none()
+                        && connection.google.is_none()
+                        && connection.bedrock.is_none()
+                        && connection.endpoint.is_none()
+                        && connection.models == ["particle-ai/particle-1"],
+                    "invalid platform OpenRouter binding"
+                );
+            }
+            // Each source says here who pays for its calls: `true` is the platform.
+            let (route, endpoint, platform_funded, source) = match (
+                connection.federation,
+                connection.google,
+                connection.bedrock,
+                connection.endpoint,
+            ) {
+                (None, None, None, None) if connection.openrouter => (
+                    Route::OpenRouter,
+                    crate::proxy::OPENROUTER.to_owned(),
+                    true,
+                    SourceBinding::OpenRouter,
+                ),
+                (None, None, Some(bedrock), None) => {
+                    let endpoint = bedrock.endpoint()?;
+                    (
+                        Route::Anthropic,
+                        endpoint,
+                        true,
+                        SourceBinding::Bedrock(bedrock),
+                    )
+                }
+                (Some(federation), None, None, None) => {
+                    ensure!(
+                        !self.google_subject.is_empty(),
+                        "Google platform identity required for federation"
+                    );
                     federation.validate_for(&tenant.tenant_id)?;
                     let same_identity = federation.google_subject == self.google_subject
                         && federation.google_email == self.google_email;
@@ -408,34 +507,68 @@ impl Config {
                         ),
                     }
                     let (route, endpoint) = match federation.provider {
-                        system_model_federation::Provider::OpenAi { .. } => {
-                            ("openai.responses", "https://api.openai.com/v1/responses")
-                        }
-                        system_model_federation::Provider::Anthropic { .. } => (
-                            "anthropic.messages",
-                            "https://api.anthropic.com/v1/messages",
+                        system_model_federation::Provider::OpenAi { .. } => (
+                            Route::OpenAiResponses,
+                            "https://api.openai.com/v1/responses",
                         ),
+                        system_model_federation::Provider::Anthropic { .. } => {
+                            (Route::Anthropic, "https://api.anthropic.com/v1/messages")
+                        }
+                    };
+                    let platform_funded = match federation.owner {
+                        Owner::Platform => true,
+                        Owner::Tenant(_) => false,
                     };
                     let impersonate = (!same_identity).then(|| federation.google_email.clone());
                     (
                         route,
                         endpoint.to_owned(),
+                        platform_funded,
                         SourceBinding::Federated {
                             config: federation,
                             impersonate,
                         },
                     )
                 }
-                (None, Some(google)) => {
+                (None, Some(google), None, None) => {
+                    ensure!(
+                        !self.google_email.is_empty(),
+                        "Google platform identity required for Vertex"
+                    );
                     let endpoint = google.endpoint(&self.google_email)?;
                     for model in &connection.models {
                         crate::google::validate_model(model)?;
                     }
                     (
-                        crate::google::ROUTE,
+                        Route::Google,
                         endpoint,
+                        true,
                         SourceBinding::Google {
                             email: self.google_email.clone(),
+                        },
+                    )
+                }
+                (None, None, None, Some(endpoint)) => {
+                    let route = endpoint.transport.route();
+                    let target = crate::endpoints::target(
+                        &endpoint.base_url,
+                        route.as_str(),
+                        self.allow_loopback_endpoints,
+                    )?;
+                    let key = authority(authorities, &endpoint.api_key_file)?.trim();
+                    ensure!(
+                        !key.is_empty()
+                            && key.len() <= 8192
+                            && key.bytes().all(|b| b.is_ascii_graphic()),
+                        "invalid endpoint credential"
+                    );
+                    (
+                        route,
+                        target,
+                        false,
+                        SourceBinding::Endpoint {
+                            key: Zeroizing::new(key.to_owned()),
+                            allow_loopback: self.allow_loopback_endpoints,
                         },
                     )
                 }
@@ -460,6 +593,23 @@ impl Config {
             .billing
             .map(|billing| billing.validate(authorities))
             .transpose()?;
+        let shared_billing_dir = if billing.is_none()
+            && connections
+                .iter()
+                .any(|c| matches!(c.source, SourceBinding::OpenRouter))
+        {
+            let directory = inference_directory(
+                &tenant.tenant_id,
+                root.ok_or_else(|| anyhow::anyhow!("inference receipts need a durable outbox"))?,
+            );
+            ensure!(
+                is_normal_directory(&directory),
+                "invalid inference directory"
+            );
+            Some(directory)
+        } else {
+            None
+        };
         let completions = crate::completions::directory(
             &tenant.tenant_id,
             billing.as_ref().map(|billing| &*billing.outbox_dir),
@@ -480,7 +630,10 @@ impl Config {
             ingress_hash: tenant.ingress_token_sha256,
             studio,
             connections,
+            allow_loopback_endpoints: self.allow_loopback_endpoints,
+            share: self.share()?,
             billing,
+            shared_billing_dir,
             completions,
             decisions,
         })
@@ -592,18 +745,86 @@ pub(crate) struct Table {
     pub skipped: Vec<Skipped>,
 }
 
-/// A tenant's concurrency and rate window. They belong to the tenant id for the life of
-/// the broker, whatever its binding.
-pub(crate) struct Limits {
-    pub capacity: Arc<tokio::sync::Semaphore>,
-    pub rate: tokio::sync::Mutex<Vec<tokio::time::Instant>>,
+/// How many calls one tenant may run at once, unless the configuration says less.
+pub(crate) const CALLS_AT_ONCE: usize = 50;
+/// How many calls one tenant may start in a minute, unless the configuration says less.
+pub(crate) const CALLS_PER_MINUTE: usize = 1_000;
+
+/// How much of the broker one tenant may use, across routes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Share {
+    pub at_once: usize,
+    pub per_minute: usize,
 }
-impl Default for Limits {
+impl Default for Share {
     fn default() -> Self {
         Self {
-            capacity: Arc::new(tokio::sync::Semaphore::new(4)),
-            rate: Default::default(),
+            at_once: CALLS_AT_ONCE,
+            per_minute: CALLS_PER_MINUTE,
         }
+    }
+}
+
+/// What a tenant uses of its [`Share`]. It belongs to the tenant id for the life of the
+/// broker, whatever its binding, so a lowered share also counts the calls already running.
+#[derive(Debug, Default)]
+pub(crate) struct Limits(Mutex<Usage>);
+#[derive(Debug, Default)]
+struct Usage {
+    running: usize,
+    /// How many of them hold credit.
+    holding: usize,
+    started: Vec<tokio::time::Instant>,
+}
+impl Limits {
+    /// Takes a place for one call, or names the part of the share that is used up.
+    pub(crate) fn enter(self: &Arc<Self>, share: Share) -> Result<Place, &'static str> {
+        let now = tokio::time::Instant::now();
+        let mut usage = self.usage();
+        if usage.running >= share.at_once {
+            return Err("concurrent");
+        }
+        usage
+            .started
+            .retain(|at| now.duration_since(*at) < std::time::Duration::from_secs(60));
+        if usage.started.len() >= share.per_minute {
+            return Err("per_minute");
+        }
+        usage.started.push(now);
+        usage.running += 1;
+        Ok(Place {
+            limits: self.clone(),
+            holds: false,
+        })
+    }
+    /// Whether a running call holds credit.
+    pub(crate) fn holding(&self) -> bool {
+        self.usage().holding > 0
+    }
+    fn usage(&self) -> MutexGuard<'_, Usage> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+/// The place of one running call; dropped, it is free again.
+#[derive(Debug)]
+pub(crate) struct Place {
+    limits: Arc<Limits>,
+    holds: bool,
+}
+impl Place {
+    /// The call now holds credit until it ends.
+    pub(crate) fn hold(&mut self) {
+        if !self.holds {
+            self.holds = true;
+            self.limits.usage().holding += 1;
+        }
+    }
+}
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut usage = self.limits.usage();
+        usage.running -= 1;
+        usage.holding -= usize::from(self.holds);
     }
 }
 
@@ -621,17 +842,36 @@ pub(crate) struct Tenant {
     pub limits: Arc<Limits>,
 }
 impl Tenant {
+    /// Sharing the session authority for OpenRouter must not change legacy Bedrock billing.
+    pub fn billing_enabled(&self, route: Route) -> bool {
+        match route {
+            Route::OpenRouter => true,
+            Route::Tuara
+            | Route::OpenAiChat
+            | Route::OpenAiResponses
+            | Route::Anthropic
+            | Route::Google => self.binding.shared_billing_dir.is_none(),
+        }
+    }
     /// Runs `binding`: new clients and credential sources, with the limits and outboxes
     /// the broker holds for its id and directories.
     pub(crate) fn start(binding: Binding, runtime: &Runtime) -> anyhow::Result<Self> {
         Ok(Self {
-            billing: binding
-                .billing
-                .as_ref()
-                .map(|billing| {
-                    crate::billing::Billing::start(billing, &binding.id, &runtime.outboxes)
-                })
-                .transpose()?,
+            billing: if let Some(dir) = &binding.shared_billing_dir {
+                Some(crate::billing::Billing::shared(
+                    dir,
+                    &binding.id,
+                    &runtime.outboxes,
+                )?)
+            } else {
+                binding
+                    .billing
+                    .as_ref()
+                    .map(|billing| {
+                        crate::billing::Billing::start(billing, &binding.id, &runtime.outboxes)
+                    })
+                    .transpose()?
+            },
             completions: binding
                 .completions
                 .as_deref()
@@ -657,7 +897,7 @@ impl Tenant {
         &self,
         connection_id: Uuid,
         revision: u64,
-        route: &str,
+        route: Route,
         model: &str,
     ) -> Option<Connection> {
         self.binding
@@ -693,7 +933,10 @@ impl Tenant {
                     token: token.clone(),
                 },
                 connections: Vec::new(),
+                allow_loopback_endpoints: false,
+                share: Share::default(),
                 billing: None,
+                shared_billing_dir: None,
                 completions: None,
                 decisions: None,
             },
@@ -713,6 +956,14 @@ impl Tenant {
 impl SourceBinding {
     fn start(&self, tenant_id: &str) -> anyhow::Result<CredentialSource> {
         Ok(match self {
+            Self::OpenRouter => CredentialSource::OpenRouter(crate::decisions::platform_key()?),
+            Self::Endpoint {
+                key,
+                allow_loopback,
+            } => CredentialSource::Endpoint {
+                key: crate::contract::ProviderCredential(key.to_string()),
+                allow_loopback: *allow_loopback,
+            },
             Self::Federated {
                 config,
                 impersonate,
@@ -723,6 +974,9 @@ impl SourceBinding {
             )?)),
             Self::Google { email } => {
                 CredentialSource::Google(Arc::new(crate::google::Source::new(email.clone())?))
+            }
+            Self::Bedrock(config) => {
+                CredentialSource::Bedrock(Arc::new(crate::bedrock::Source::new(config.clone())?))
             }
             #[cfg(test)]
             Self::Fixed => CredentialSource::Fixed,
@@ -779,8 +1033,14 @@ pub(crate) fn private_text(path: &Path, max: u64) -> anyhow::Result<Zeroizing<St
 }
 
 pub(crate) enum CredentialSource {
+    Endpoint {
+        key: crate::contract::ProviderCredential,
+        allow_loopback: bool,
+    },
     Federated(Arc<Federation>),
     Google(Arc<crate::google::Source>),
+    Bedrock(Arc<crate::bedrock::Source>),
+    OpenRouter(crate::contract::ProviderCredential),
     Selected(crate::contract::ProviderCredential),
     #[cfg(test)]
     Fixed,
@@ -792,11 +1052,12 @@ impl CredentialSource {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Zeroizing<String>> {
         match self {
-            Self::Selected(value) => {
+            Self::OpenRouter(value) | Self::Selected(value) | Self::Endpoint { key: value, .. } => {
                 ensure!(rejected.is_none(), "selected provider rejected credential");
                 Ok(Zeroizing::new(value.0.clone()))
             }
             Self::Google(source) => source.resolve(cancel).await,
+            Self::Bedrock(_) => anyhow::bail!("Bedrock requests require workload signing"),
             Self::Federated(source) => Ok(Zeroizing::new(
                 source.resolve(rejected, cancel).await?.bearer().to_owned(),
             )),

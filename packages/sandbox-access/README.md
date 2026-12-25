@@ -7,6 +7,25 @@ System owns its current resource authorization.
 
 ## Deployment
 
+Hosted installations may use a dedicated private provisioner token instead of
+Google service-account tokens. Set `provisioner_token_file` in the Access
+configuration, or `PLATFORM_ACCESS_TOKEN_FILE` in its environment, and leave
+`google_audience` and `provisioner_emails` empty. The two file settings must
+agree when both are supplied. `--capabilities` reports
+`hosted-provisioner-token` when this configuration is supported.
+
+The token file must be an absolute, regular, owner-only file containing 32 to
+4096 printable ASCII bytes. Copy a projected Kubernetes Secret into a private
+in-memory file before starting Access. Use a separate secret from model,
+tenant, and service-identity credentials. The tenant manager reads the same
+dedicated token through `TENANT_ACCESS_TOKEN_FILE` and still verifies Access's
+TLS certificate. Keep Access behind its private TLS boundary.
+
+This credential authenticates only the existing platform provisioning
+operations. It does not authenticate a tenant, bypass Studio authorization,
+or replace OpenShell's mTLS and workload identities. A configured token disables
+the Google provisioner path; a wrong or missing token is refused.
+
 Run one replica on a dedicated, encrypted persistent volume mounted at `/data`;
 use `/data/state` as the owned state subdirectory. The process must run as an
 unprivileged user.
@@ -175,6 +194,22 @@ must match; arbitrary namespaces and destinations are rejected. Workspace IDs
 retain the full valid tenant ID. IDs over 55 characters use the first 24 hex
 characters of SHA-256 only for the namespace suffix. Certificate pins cannot be
 changed through an idempotent retry.
+
+The same authenticated provisioner can rotate Studio trust with
+`PUT /v1/tenants/{id}/workspace/studio-trust`. Its body contains
+`expected_sha256` (the current exact PEM bytes' SHA256) and `studio_ca_pem`
+(one to sixteen certificate blocks, at most 64 KiB). The operation changes only
+the trust bundle, preserves placement, principals and admission state, and returns
+`tenant_id` and `studio_ca_sha256`. A stale fingerprint returns 409; an identical
+retry returns the current result. Ordinary enrollment still cannot replace trust.
+
+First publish a bundle containing both current and replacement certificates,
+then reload other Studio clients with that bundle. Replace the Studio serving
+certificate and verify its hostname, private identity requests and sandbox
+authorization before replacing the trust bundle with the new certificate alone.
+The snapshot hashes the exact bundle bytes, so its hash matches a single serving
+certificate again after this final step. This route requires a sandbox-access
+release serving `sandbox-access-studio-trust` level 1.
 
 The service creates an owned OpenShell workspace and grants the registered
 runtime principal **Workspace User** membership. A separately registered sandbox
@@ -616,6 +651,12 @@ workload templates beside `system-agent`: `thread-minion` (one per thread) and
 "owner_installation_providers": ["vertex"]
 ```
 
+On the hosted normal runtime a placement can instead name
+`owner-4cpu-8gib-reserve-1cpu-4gib`. The sandbox keeps the same limits but reserves
+1 vCPU and 4 GiB, so that more sandboxes fit on one server. It applies to sandboxes
+created afterwards; existing ones keep the reservation they were created with. Sizes
+declared beside it (Small, Large, Extra large) still reserve their whole limit.
+
 An owner CreateSandbox must name one of these templates and carry exactly its
 native policy; the owner never chooses an image or resources. Policy files use the
 OpenShell policy format and are encoded with `system-sandbox-placement-policy`,
@@ -638,9 +679,14 @@ dependencies before startup.
 uses these installation-controlled inputs when requesting automatic preparation.
 
 `GET /v1/owner/thread-image?runtime=<runtime>` exports only that runtime's pinned
-thread image as a verified OCI archive. Set `image_read` to `google_metadata` for
-the service's own read-only registry identity, or `none` for a local development
-registry. The exporter checks every document and blob against its digest and
+thread image as a verified OCI archive. Set `image_read` to `aws_ecr` for a private
+ECR image, `google_metadata` for the service's Google registry identity, or `none`
+for a local development registry. ECR access uses the service's AWS workload role
+and a fresh `GetAuthorizationToken` exchange for each export; the account and
+region come from the pinned private registry address. Give the role
+`ecr:GetAuthorizationToken` plus repository-scoped `ecr:BatchGetImage` and
+`ecr:GetDownloadUrlForLayer`. No AWS command-line executable or saved registry
+password is needed. The exporter checks every document and blob against its digest and
 keeps registry credentials outside builders and threads. Dependency preparation
 workers can import this archive without registry access.
 
@@ -668,7 +714,9 @@ with no GitHub setting of its own learns the App from `GET /v1/github/app`:
 `slug` is the App's URL name, which Studio links to for installing it.
 `callback_url` is optional: the one `https://<host>/api/v1/github/callback`
 every Studio's GitHub authorization returns through, for an App shared by Studios
-at `<label>.<host>`; without it each Studio uses its own callback. Both files must
+at `<label>.<host>`; without it each Studio uses its own callback. When the App
+enables "Request user authorization (OAuth) during installation", the shared
+callback must be the App's first callback URL. Both files must
 be absolute, owner-only regular files; the App loads once at startup, so a
 rotation replaces the files and restarts this service. `api_url` and `web_url`
 default to GitHub's, and must equal each tenant Studio's `STUDIO_GITHUB_API_URL`
@@ -795,6 +843,16 @@ as proof of a link.
   connected for the tenant; `DELETE` on it drops it from every member's reach.
   `GET /v1/github/links/{member}/installations/{id}/repositories` lists what that
   member reaches there, current names from GitHub.
+- `POST /v1/github/pulls` opens a pull request on GitHub as the named member
+  using their stored `github-user-<member>` provider token in the calling
+  tenant's gateway workspace (requested with a 60-second minimum remaining
+  lifetime so the gateway refreshes on demand). It validates all fields and
+  checks that `api` matches sandbox access's own GitHub API host before reading
+  any credential, does not require sandbox access to hold a GitHub App (so key
+  mode and access mode share one path), sends one fixed `POST /repos/{fullName}/pulls`
+  without retries or redirects, verifies both `base.repo.id` and `head.repo.id`
+  against `repositoryId`, drops the token, and never logs or returns the token
+  or GitHub's raw response body.
 
 ## Verification and limits
 

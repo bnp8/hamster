@@ -6,6 +6,9 @@
 //! running anything, so it surfaces before completion instead of being described
 //! as a pass. Studio accepts a completion only when it cites passing records.
 use crate::client::StudioClient;
+mod behavior;
+pub mod review;
+pub(crate) mod scope;
 use anyhow::{Context, bail, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -37,7 +40,7 @@ pub struct Run {
     #[serde(default)]
     pub directory: Option<PathBuf>,
     /// System-provided frozen verdict contract, when this command judges a delivery.
-    #[serde(default)]
+    #[serde(skip)]
     pub frozen_contract_path: Option<PathBuf>,
 }
 
@@ -61,6 +64,8 @@ pub struct Record {
     pub missing_toolchain: Option<String>,
     pub revisions: BTreeMap<String, Revision>,
     pub environment: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict_payload: Option<Value>,
     pub output_tail: String,
     pub started_at: u64,
     pub finished_at: u64,
@@ -340,9 +345,14 @@ impl Diagnostics {
 enum Purpose {
     Command,
     Version,
+    Verdict,
 }
 
 enum Stream {
+    Verdict {
+        text: String,
+        truncated: bool,
+    },
     Command {
         tail: Tail,
         diagnostics: Diagnostics,
@@ -356,6 +366,10 @@ enum Stream {
 impl Stream {
     fn new(purpose: Purpose) -> Self {
         match purpose {
+            Purpose::Verdict => Self::Verdict {
+                text: String::new(),
+                truncated: false,
+            },
             Purpose::Command => Self::Command {
                 tail: Tail::new(),
                 diagnostics: Diagnostics::new(),
@@ -369,6 +383,19 @@ impl Stream {
 
     fn text(&mut self, text: &str) {
         match self {
+            Self::Verdict {
+                text: retained,
+                truncated,
+            } => {
+                for ch in text.chars() {
+                    let ch = if ch == '\0' { '\u{fffd}' } else { ch };
+                    if retained.len() + ch.len_utf8() <= 1024 * 1024 {
+                        retained.push(ch);
+                    } else {
+                        *truncated = true;
+                    }
+                }
+            }
             Self::Command { tail, diagnostics } => {
                 for ch in text.chars() {
                     let ch = if ch == '\0' { '\u{fffd}' } else { ch };
@@ -684,6 +711,17 @@ pub async fn run(
     trace: &[(String, String)],
     input: &Run,
 ) -> anyhow::Result<Record> {
+    run_with_scope(root, workspace, path, trace, input, None).await
+}
+
+async fn run_with_scope(
+    root: &Path,
+    workspace: &Path,
+    path: &str,
+    trace: &[(String, String)],
+    input: &Run,
+    scope_status: Option<&Value>,
+) -> anyhow::Result<Record> {
     valid(input)?;
     let directory = input.directory.as_deref().unwrap_or(workspace);
     ensure!(
@@ -698,11 +736,28 @@ pub async fn run(
     let working_directory = directory.display().to_string();
     if let Some(prior) = load(root, &input.operation_id)? {
         ensure!(
-            prior.command == input.command
+            prior.operation_id == input.operation_id
+                && prior.command == input.command
                 && prior.environment["workingDirectory"] == working_directory,
             "This operation ID already names a different validation command or directory"
         );
+        if let Some(status) = scope_status
+            && input.command.get(1).is_some_and(|action| action == "run")
+        {
+            scope::verify_replay(&prior)?;
+            scope::verify_freeze(&prior, scope::receipt(status)?)?;
+        }
         return Ok(prior);
+    }
+    if let Some(status) = scope_status {
+        return scope::execute(root, workspace, directory, trace, input, status).await;
+    }
+    if input.command.len() == 3
+        && verdict_binary(&input.command)
+        && input.command[1] == "run"
+        && input.command[2] == "--all"
+    {
+        return run_report(root, workspace, directory, path, trace, input).await;
     }
     let revisions = revisions(workspace);
     let program = &input.command[0];
@@ -754,7 +809,250 @@ pub async fn run(
         missing_toolchain,
         revisions,
         environment,
+        verdict_payload: None,
         output_tail: output,
+        started_at,
+        finished_at: now(),
+    };
+    store(root, &record)?;
+    Ok(record)
+}
+
+fn report_tail(text: &str) -> String {
+    let mut tail = Tail::new();
+    for ch in text.chars() {
+        tail.push(ch);
+    }
+    tail.chars.iter().collect()
+}
+
+async fn read_reports(database: &Path) -> Option<Value> {
+    let mut reader = tokio::process::Command::new("/usr/bin/python3");
+    reader
+        .arg("-I")
+        .arg("-c")
+        // The accepted guard checks this manifest-relative path as well as the embedded reader.
+        .arg(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/validation/verdict_sqlite.py"
+        )))
+        .arg(database)
+        .env_clear();
+
+    match capture(&mut reader, VERSION_TIMEOUT, Purpose::Verdict).await {
+        Ok(Some(out)) if out.status.success() => match out.stdout {
+            Stream::Verdict {
+                text,
+                truncated: false,
+            } => serde_json::from_str::<Value>(&text).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// Only an absent standing file and an absent or empty change directory prove
+// there are no contracts. Treat links, unexpected entries and I/O errors as
+// indetermined so a broken setup never looks like an empty one.
+fn no_contract_roots_with(
+    directory: &Path,
+    read_changes: &impl Fn(&Path) -> std::io::Result<bool>,
+) -> bool {
+    use std::io::ErrorKind;
+    fn absent(path: &Path) -> bool {
+        matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
+    }
+    fn empty(root: &Path, read_changes: &impl Fn(&Path) -> std::io::Result<bool>) -> bool {
+        match std::fs::symlink_metadata(root) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return true,
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            _ => return false,
+        }
+        if !absent(&root.join("contract.toml")) {
+            return false;
+        }
+        let changes = root.join("changes");
+        match std::fs::symlink_metadata(&changes) {
+            Err(e) if e.kind() == ErrorKind::NotFound => true,
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                read_changes(&changes).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+    [".oss-verdict", ".verdict"]
+        .iter()
+        .all(|name| empty(&directory.join(name), read_changes))
+}
+
+fn no_contract_roots(directory: &Path) -> bool {
+    no_contract_roots_with(directory, &|path| {
+        Ok(std::fs::read_dir(path)?.next().is_none())
+    })
+}
+
+/// Run a report against a disposable local store. The recorded argv remains stable.
+async fn run_report(
+    root: &Path,
+    workspace: &Path,
+    directory: &Path,
+    path: &str,
+    trace: &[(String, String)],
+    input: &Run,
+) -> anyhow::Result<Record> {
+    let started_at = now();
+    let before = scope::observed(workspace, directory);
+    let checkout = directory.display().to_string();
+    let mut environment =
+        json!({"os":os(), "workingDirectory":directory.display().to_string(), "path":path});
+    let mut exit_code = None;
+    let mut missing_toolchain = None;
+    let mut output_tail = String::new();
+    let mut verdict_payload = None;
+    if let Some(executable) = resolve(&input.command[0], path) {
+        if before.get(&checkout).is_none_or(|revision| revision.dirty) {
+            let record = Record {
+                operation_id: input.operation_id.clone(),
+                command: input.command.clone(),
+                exit_code: None,
+                missing_toolchain: None,
+                revisions: before,
+                environment,
+                verdict_payload: None,
+                output_tail: "Verdict did not run because the checkout is not clean.".into(),
+                started_at,
+                finished_at: now(),
+            };
+            store(root, &record)?;
+            return Ok(record);
+        }
+        let temp = tempfile::tempdir()?;
+        let store_url = format!("sqlite://{}", temp.path().join("verdict.db").display());
+        let command = |args: &[&str]| {
+            let mut c = tokio::process::Command::new(&executable);
+            c.args(args)
+                .current_dir(directory)
+                .env_clear()
+                .envs(crate::sandbox_env::command_env(
+                    Some(&root.join("home")),
+                    std::env::vars(),
+                ))
+                .envs(trace.iter().cloned())
+                .env("PATH", path)
+                .env("CI", "1")
+                .env("OSS_VERDICT_STORE", &store_url)
+                .env("XDG_CACHE_HOME", temp.path())
+                .env_remove("OSS_VERDICT_SERVER")
+                .env_remove("OSS_VERDICT_TOKEN")
+                .kill_on_drop(true);
+            c
+        };
+        let freeze = capture(
+            &mut command(&["freeze", "--all"]),
+            TIMEOUT,
+            Purpose::Verdict,
+        )
+        .await;
+        match freeze {
+            Ok(Some(frozen)) if frozen.status.success() => {
+                let mut judge = command(&["run", "--all", "--format", "json"]);
+                let comparison = behavior::prepare(&mut judge);
+                match capture(&mut judge, TIMEOUT, Purpose::Verdict).await {
+                    Ok(Some(out)) => {
+                        exit_code = out.status.code();
+                        let Stream::Verdict {
+                            text: stderr,
+                            truncated,
+                        } = out.stderr
+                        else {
+                            unreachable!()
+                        };
+                        let mut payload = Vec::<Value>::new();
+                        // Progress and check output share stderr with JSON verdict objects.
+                        let mut offset = 0;
+                        while let Some(relative) = stderr[offset..].find('{') {
+                            let start = offset + relative;
+                            let mut stream = serde_json::Deserializer::from_str(&stderr[start..])
+                                .into_iter::<Value>();
+                            match stream.next() {
+                                Some(Ok(value)) => {
+                                    offset = start + stream.byte_offset();
+                                    if value.get("decision").is_some()
+                                        && value.get("obligations").is_some()
+                                    {
+                                        payload.push(value);
+                                    }
+                                }
+                                _ => offset = start + 1,
+                            }
+                        }
+                        let reports = read_reports(&temp.path().join("verdict.db")).await;
+                        output_tail = report_tail(&stderr);
+                        let consistent =
+                            reports
+                                .as_ref()
+                                .and_then(Value::as_array)
+                                .is_some_and(|reports| {
+                                    !payload.is_empty() && reports.len() == payload.len()
+                                });
+                        if !truncated && consistent {
+                            let mut complete = json!({"verdicts":payload, "reports":reports});
+                            behavior::attach(comparison, &mut complete);
+                            if complete.to_string().len() <= 900_000 {
+                                verdict_payload = Some(complete);
+                            } else {
+                                output_tail = "Verdict evidence is too large to record.".into();
+                            }
+                        } else if !payload.is_empty() {
+                            output_tail = "Verdict evidence could not be collected.".into();
+                        }
+                    }
+                    Err(e) => {
+                        output_tail = format!("Verdict could not run: {e}");
+                    }
+                    Ok(None) => {
+                        output_tail = "Verdict timed out.".into();
+                    }
+                }
+            }
+            Ok(Some(out)) => {
+                exit_code = out.status.code();
+                let Stream::Verdict { text: stderr, .. } = out.stderr else {
+                    unreachable!()
+                };
+                output_tail = report_tail(&stderr);
+                if exit_code == Some(3)
+                    && input.frozen_contract_path.is_none()
+                    && no_contract_roots(directory)
+                {
+                    environment["verdictStatus"] = json!("no_contract");
+                }
+            }
+            Err(e) => {
+                output_tail = format!("Verdict freeze could not run: {e}");
+            }
+            Ok(None) => {
+                output_tail = "Verdict freeze timed out.".into();
+            }
+        }
+    } else {
+        missing_toolchain = Some("oss-verdict".into());
+    }
+    let after = scope::observed(workspace, directory);
+    let revisions = if before == after {
+        before
+    } else {
+        BTreeMap::new()
+    };
+    let record = Record {
+        operation_id: input.operation_id.clone(),
+        command: input.command.clone(),
+        exit_code,
+        missing_toolchain,
+        revisions,
+        environment,
+        verdict_payload,
+        output_tail,
         started_at,
         finished_at: now(),
     };
@@ -802,6 +1100,17 @@ pub fn ensure_current(root: &Path, workspace: &Path, ids: &[String]) -> anyhow::
     Ok(())
 }
 
+fn verdict_binary(command: &[String]) -> bool {
+    command.first().is_some_and(|program| {
+        program == "/sandbox/.system-agent/bin/oss-verdict"
+            || program.rsplit('/').next() == Some("oss-verdict")
+    })
+}
+
+fn verdict_enabled(status: &Value) -> bool {
+    matches!(status["verdictMode"].as_str(), Some("report" | "enforce"))
+}
+
 fn verdict_command(command: &[String]) -> bool {
     command
         .first()
@@ -811,11 +1120,16 @@ fn verdict_command(command: &[String]) -> bool {
             .is_some_and(|subcommand| matches!(subcommand.as_str(), "freeze" | "run"))
 }
 
+fn verdict_contract_source(line: &str) -> Option<&str> {
+    line.strip_prefix("verdict: contract source: ")
+        .or_else(|| line.strip_prefix("oss-verdict: contract source: "))
+}
+
 fn verdict_hash_matches(output: &str, pin: Option<&str>) -> bool {
     let hashes: Vec<&str> = output
         .lines()
         .filter_map(|line| {
-            line.strip_prefix("oss-verdict: contract source: ")
+            verdict_contract_source(line)
                 .and_then(|line| line.rsplit_once(" sha256:").map(|(_, hash)| hash))
         })
         .collect();
@@ -834,7 +1148,8 @@ fn missing_contract_record(input: &Run, workspace: &Path) -> Record {
         exit_code: None,
         missing_toolchain: None,
         revisions: revisions(workspace),
-        environment: json!({"workingDirectory":input.directory.as_deref().unwrap_or(workspace).display().to_string(),"verdictTrusted":false,"outcome":"untrusted"}),
+        environment: json!({"workingDirectory":input.directory.as_deref().unwrap_or(workspace).display().to_string(),"verdictTrusted":false,"outcome":"untrusted","verdictStatus":"no_contract"}),
+        verdict_payload: None,
         output_tail: "no frozen contract supplied".into(),
         started_at: started,
         finished_at: now(),
@@ -848,15 +1163,37 @@ pub async fn execute(client: StudioClient, input: Run) -> anyhow::Result<Value> 
         .context("Validation runs only inside a thread environment")?;
     let mut input = input;
     valid(&input)?;
+    let mut scope_status = None;
     let mut verdict_pin = None;
-    if verdict_command(&input.command) {
+    let mut verdict_context = None;
+    if verdict_binary(&input.command) {
         let status = client.execute("team.get", json!({})).await?;
-        if status["verdictMode"] == "off" {
+        verdict_context =
+            Some(json!({"model":status["codingModel"],"harness":status["codingAgent"]}));
+        if !verdict_enabled(&status) {
             return Ok(
                 json!({"skipped":true,"passed":false,"note":"Verdict is off for this project."}),
             );
         }
-        if status["verdictMode"] == "enforce" && input.command.get(1).is_some_and(|s| s == "run") {
+        if scope::required(&status) && verdict_command(&input.command) {
+            if input.frozen_contract_path.is_some() {
+                if input.command[1] == "freeze"
+                    && let Ok(saved) = scope::receipt(&status)
+                {
+                    let (root, _) = crate::coding::sandbox_dirs();
+                    return Ok(scope::reuse_freeze_result(&root, &status, saved));
+                }
+                scope_status = Some(status);
+            } else {
+                ensure!(
+                    input.command[1..] == ["run", "--all"] && status["verdictMode"] == "report",
+                    "Only delivery_run can validate the accepted task contract"
+                );
+            }
+        } else if verdict_command(&input.command)
+            && status["verdictMode"] == "enforce"
+            && input.command.get(1).is_some_and(|s| s == "run")
+        {
             verdict_pin = status["scopeBinding"]["scope"]["contentSha256"]
                 .as_str()
                 .map(str::to_owned);
@@ -890,8 +1227,24 @@ pub async fn execute(client: StudioClient, input: Run) -> anyhow::Result<Value> 
     }
     let (root, workspace) = crate::coding::sandbox_dirs();
     let trace = crate::coding::validation_trace(binding.thread_id, std::env::vars());
-    let mut record = run(&root, &workspace, SANDBOX_PATH, &trace, &input).await?;
-    if input.frozen_contract_path.is_some() && verdict_command(&input.command) {
+    let mut record = run_with_scope(
+        &root,
+        &workspace,
+        SANDBOX_PATH,
+        &trace,
+        &input,
+        scope_status.as_ref(),
+    )
+    .await?;
+    if let Some(context) = verdict_context {
+        record.environment["model"] = context["model"].clone();
+        record.environment["harness"] = context["harness"].clone();
+        store(&root, &record)?;
+    }
+    if scope_status.is_none()
+        && input.frozen_contract_path.is_some()
+        && verdict_command(&input.command)
+    {
         let trusted = verdict_hash_matches(&record.output_tail, verdict_pin.as_deref());
         record.environment["verdictTrusted"] = json!(trusted);
         if !trusted {
@@ -904,6 +1257,16 @@ pub async fn execute(client: StudioClient, input: Run) -> anyhow::Result<Value> 
     let mut report = serde_json::to_value(&record)?;
     report["generation"] = json!(binding.generation);
     client.execute("team.validation", report).await?;
+    if scope_status.is_some() && record.command[1] == "freeze" && record.passed() {
+        // Studio must have attributed the receipt to this scope before Start.
+        let status = client.execute("team.get", json!({})).await?;
+        let saved = scope::receipt(&status)?;
+        ensure!(
+            saved["environment"]["verdictStoreSha256"] == record.environment["verdictStoreSha256"],
+            "The recorded freeze differs from this sandbox's snapshot"
+        );
+        scope::remember_freeze(&root, &status, saved);
+    }
     let mut result = serde_json::to_value(&record)?;
     result["passed"] = json!(record.passed());
     result["note"] = json!(match &record.missing_toolchain {
@@ -922,6 +1285,223 @@ pub async fn execute(client: StudioClient, input: Run) -> anyhow::Result<Value> 
 mod tests {
     use super::*;
 
+    fn no_contract_checkout(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        for (path, content) in files {
+            let file = temp.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "--all"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(temp.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        temp
+    }
+
+    async fn no_contract_run_with_scope(
+        temp: &tempfile::TempDir,
+        frozen_contract_path: Option<PathBuf>,
+    ) -> Record {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let executable = bin.path().join("oss-verdict");
+        std::fs::write(&executable, "#!/bin/sh\nexit 3\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let input = Run {
+            operation_id: "report".into(),
+            command: vec![
+                executable.to_string_lossy().into_owned(),
+                "run".into(),
+                "--all".into(),
+            ],
+            directory: None,
+            frozen_contract_path,
+        };
+        run_report(
+            temp.path(),
+            temp.path(),
+            temp.path(),
+            SANDBOX_PATH,
+            &[],
+            &input,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn no_contract_run(temp: &tempfile::TempDir) -> Record {
+        no_contract_run_with_scope(temp, None).await
+    }
+
+    #[tokio::test]
+    async fn no_contract_frozen_path_cannot_be_labelled_absent() {
+        let temp = no_contract_checkout(&[]);
+        let record =
+            no_contract_run_with_scope(&temp, Some(temp.path().join("missing-scope.md"))).await;
+        assert_eq!(record.exit_code, Some(3));
+        assert_ne!(record.environment["verdictStatus"], "no_contract");
+    }
+
+    const TEST_CONTRACT: &str = r#"project="sample"
+thread="fixture"
+version=1
+[[check]]
+id="check"
+run="true"
+[[obligation]]
+id="works"
+claim="works"
+falsifier="fails"
+check="check"
+"#;
+
+    #[tokio::test]
+    async fn no_contract_scoped_failure_never_uses_report_label() {
+        let temp = no_contract_checkout(&[]);
+        let state = tempfile::tempdir().unwrap();
+        let input = Run {
+            operation_id: "scoped-failure".into(),
+            command: vec![
+                "/sandbox/.system-agent/bin/oss-verdict".into(),
+                "run".into(),
+                "--contract".into(),
+                "/sandbox/knowledge/missing.md".into(),
+            ],
+            directory: None,
+            frozen_contract_path: None,
+        };
+        let status =
+            json!({"scopeBinding":{"scope":{"path":"missing.md","contentSha256":"a".repeat(64)}}});
+        let record = run_with_scope(
+            state.path(),
+            temp.path(),
+            SANDBOX_PATH,
+            &[],
+            &input,
+            Some(&status),
+        )
+        .await
+        .unwrap();
+        assert!(!record.passed());
+        assert_ne!(record.environment["verdictStatus"], "no_contract");
+        assert!(record.output_tail.contains("accepted scope"));
+    }
+
+    #[tokio::test]
+    async fn no_contract_clean_checkout_without_roots() {
+        let temp = no_contract_checkout(&[]);
+        let record = no_contract_run(&temp).await;
+        assert_eq!(record.exit_code, Some(3), "{}", record.output_tail);
+        assert_eq!(record.environment["verdictStatus"], "no_contract");
+    }
+
+    #[tokio::test]
+    async fn no_contract_clean_checkout_with_contracts() {
+        for root in [".oss-verdict", ".verdict"] {
+            for (standing, change) in [(true, false), (false, true), (true, true)] {
+                let standing_path = format!("{root}/contract.toml");
+                let change_path = format!("{root}/changes/example/contract.toml");
+                let mut files = Vec::new();
+                if standing {
+                    files.push((standing_path.as_str(), TEST_CONTRACT));
+                }
+                if change {
+                    files.push((change_path.as_str(), TEST_CONTRACT));
+                }
+                let temp = no_contract_checkout(&files);
+                let record = no_contract_run(&temp).await;
+                assert_ne!(
+                    record.environment["verdictStatus"], "no_contract",
+                    "{root}: {}",
+                    record.output_tail
+                );
+                assert_eq!(record.exit_code, Some(3));
+            }
+        }
+        for root in [".oss-verdict", ".verdict"] {
+            let standing = format!("{root}/contract.toml");
+            let change = format!("{root}/changes/duplicate/contract.toml");
+            let temp =
+                no_contract_checkout(&[(&standing, TEST_CONTRACT), (&change, TEST_CONTRACT)]);
+            assert_ne!(
+                no_contract_run(&temp).await.environment["verdictStatus"],
+                "no_contract"
+            );
+        }
+        let temp = no_contract_checkout(&[
+            (".oss-verdict/contract.toml", TEST_CONTRACT),
+            (".verdict/contract.toml", TEST_CONTRACT),
+        ]);
+        assert_ne!(
+            no_contract_run(&temp).await.environment["verdictStatus"],
+            "no_contract"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_contract_broken_roots_remain_errors() {
+        for root in [".oss-verdict", ".verdict"] {
+            for (suffix, body) in [
+                ("contract.toml", "bad = ["),
+                ("changes/example/contract.toml", "bad = ["),
+                ("changes/example/other", "incomplete"),
+                ("changes/.gitkeep", ""),
+                ("changes", "not a directory"),
+            ] {
+                let path = format!("{root}/{suffix}");
+                let temp = no_contract_checkout(&[(&path, body)]);
+                let record = no_contract_run(&temp).await;
+                assert_ne!(record.environment["verdictStatus"], "no_contract", "{path}");
+                assert_eq!(record.exit_code, Some(3));
+            }
+        }
+    }
+
+    #[test]
+    fn no_contract_rejects_broken_links_and_unreadable_roots() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for name in [".oss-verdict", ".verdict"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            symlink("missing", root.join("contract.toml")).unwrap();
+            assert!(!no_contract_roots(temp.path()));
+            std::fs::remove_file(root.join("contract.toml")).unwrap();
+            std::fs::create_dir(root.join("changes")).unwrap();
+            std::fs::set_permissions(root.join("changes"), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let probe = std::fs::read_dir(root.join("changes"));
+            if probe.is_err() {
+                assert!(!no_contract_roots(temp.path()));
+            }
+            assert!(!no_contract_roots_with(temp.path(), &|_| Err(
+                std::io::ErrorKind::PermissionDenied.into()
+            )));
+            std::fs::set_permissions(root.join("changes"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn verdict_stub_reports_matching_missing_and_mismatched_hashes() {
         use std::os::unix::fs::PermissionsExt;
@@ -935,6 +1515,26 @@ mod tests {
                 "match",
                 format!("oss-verdict: contract source: scope.md sha256:{pin}"),
                 true,
+            ),
+            (
+                "public",
+                format!("verdict: contract source: scope.md sha256:{pin}"),
+                true,
+            ),
+            (
+                "duplicate",
+                format!(
+                    "verdict: contract source: scope.md sha256:{pin}\noss-verdict: contract source: scope.md sha256:{pin}"
+                ),
+                false,
+            ),
+            (
+                "wrong_scope",
+                format!(
+                    "verdict: contract source: scope.md sha256:{}",
+                    "b".repeat(64)
+                ),
+                false,
             ),
             ("missing", String::new(), false),
             (
@@ -960,6 +1560,123 @@ mod tests {
             store(temp.path(), &record).unwrap();
             assert_eq!(load(temp.path(), id).unwrap().unwrap().passed(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn report_freezes_and_captures_json_from_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("oss-verdict");
+        let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> calls
+printf '%s\n' "$OSS_VERDICT_STORE" >> stores
+if [ "$1" = freeze ]; then
+python3 - <<'PYSQL'
+import os, sqlite3
+c=sqlite3.connect(os.environ['OSS_VERDICT_STORE'].removeprefix('sqlite://'))
+c.executescript("""
+CREATE TABLE eval_contracts(id INTEGER, digest TEXT, obligations TEXT);
+CREATE TABLE verdicts(id INTEGER, contract_id INTEGER, artifact_digest TEXT, decision TEXT);
+CREATE TABLE verdict_obligations(id INTEGER, verdict_id INTEGER, obligation_id TEXT, state TEXT, evidence_ids TEXT, reason TEXT);
+CREATE TABLE evidence(id INTEGER, contract_id INTEGER, artifact_digest TEXT, observation TEXT, limitations TEXT);
+INSERT INTO eval_contracts VALUES(1,'contract-hash','[{"id":"o1","claim":"works","falsifier":"breaks"}]');
+INSERT INTO verdicts VALUES(1,1,'artifact-hash','reject');
+INSERT INTO verdict_obligations VALUES(1,1,'o1','contradicted','[1]',NULL);
+INSERT INTO evidence VALUES(1,1,'artifact-hash','{"result":"fail","exit_code":1,"output_tail":"failed"}','[]');
+""")
+c.commit()
+PYSQL
+fi
+if [ "$1" = run ]; then
+  printf '%s' '{"subjects":["old","new"],"compared":1,"changed":1,"unchanged":0,"differences":[{"input":"cart","before":{"label":"Passed"},"after":{"label":"Unbound"}}],"unresolved":[]}' > "$HAMSTER_BEHAVIOR_REPORT"
+  echo '{"decision":"reject","obligations":[]}' >&2
+  exit 1
+fi
+"#;
+        std::fs::write(&executable, script).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "oss-verdict"][..],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "fixture",
+            ][..],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(temp.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let input = Run {
+            operation_id: "report".into(),
+            command: vec![
+                executable.display().to_string(),
+                "run".into(),
+                "--all".into(),
+            ],
+            directory: None,
+            frozen_contract_path: None,
+        };
+        let record = run(temp.path(), temp.path(), SANDBOX_PATH, &[], &input)
+            .await
+            .unwrap();
+        assert_eq!(record.exit_code, Some(1));
+        let payload = record.verdict_payload.unwrap();
+        assert_eq!(
+            payload["behavior"]["differences"][0]["after"]["label"],
+            "Unbound"
+        );
+        assert_eq!(payload["verdicts"][0]["decision"], "reject");
+        assert_eq!(
+            payload["reports"][0]["contract"]["obligations"][0]["claim"],
+            "works"
+        );
+        assert_eq!(
+            payload["reports"][0]["evidence"][0]["observation"]["output_tail"],
+            "failed"
+        );
+        assert!(record.output_tail.contains("reject"));
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("calls")).unwrap(),
+            "freeze --all\nrun --all --format json\n"
+        );
+        let stores = std::fs::read_to_string(temp.path().join("stores")).unwrap();
+        let stores: Vec<_> = stores.lines().collect();
+        assert_eq!(stores[0], stores[1]);
+        assert!(!std::path::Path::new(stores[0].strip_prefix("sqlite://").unwrap()).exists());
+    }
+
+    #[tokio::test]
+    async fn report_without_binary_is_recorded_as_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = Run {
+            operation_id: "report-missing".into(),
+            command: vec!["/missing/oss-verdict".into(), "run".into(), "--all".into()],
+            directory: None,
+            frozen_contract_path: None,
+        };
+        let record = run(temp.path(), temp.path(), SANDBOX_PATH, &[], &input)
+            .await
+            .unwrap();
+        assert_eq!(record.exit_code, None);
+        assert_eq!(record.missing_toolchain.as_deref(), Some("oss-verdict"));
+        assert_eq!(
+            load(temp.path(), "report-missing")
+                .unwrap()
+                .unwrap()
+                .missing_toolchain,
+            record.missing_toolchain
+        );
     }
 
     #[test]
@@ -991,6 +1708,26 @@ mod tests {
         assert!(verdict_command(&command("run")));
         assert!(!verdict_command(&command("show")));
         assert!(!verdict_command(&["cargo".into(), "test".into()]));
+    }
+
+    #[test]
+    fn verdict_binary_and_mode_default_off() {
+        assert!(verdict_binary(&[
+            "/sandbox/.system-agent/bin/oss-verdict".into(),
+            "run".into()
+        ]));
+        assert!(verdict_binary(&[
+            "/sandbox/.system-agent/bin/oss-verdict".into(),
+            "show".into()
+        ]));
+        assert!(verdict_binary(&["oss-verdict".into(), "freeze".into()]));
+        assert!(!verdict_binary(&["cargo".into(), "test".into()]));
+        assert!(!verdict_enabled(&json!({})));
+        assert!(!verdict_enabled(&json!({"verdictMode": null})));
+        assert!(!verdict_enabled(&json!({"verdictMode": "off"})));
+        assert!(!verdict_enabled(&json!({"verdictMode": "invalid"})));
+        assert!(verdict_enabled(&json!({"verdictMode": "report"})));
+        assert!(verdict_enabled(&json!({"verdictMode": "enforce"})));
     }
 
     #[tokio::test]

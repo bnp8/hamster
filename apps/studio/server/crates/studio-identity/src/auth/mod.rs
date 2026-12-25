@@ -6,6 +6,7 @@ pub mod email_verification;
 pub mod federation;
 mod git;
 pub use git::bump_refs as bump_our_git_refs;
+pub use git::git_token_reader as our_git_token_reader;
 pub use git::member_token as our_git_member_token;
 mod google;
 pub mod identity;
@@ -14,6 +15,7 @@ mod identity_connections;
 mod identity_sessions;
 mod invitation_mail;
 pub(crate) mod limits;
+pub use limits::registration as registration_limit;
 pub mod local;
 mod local_link;
 pub(crate) mod tenant_roles;
@@ -44,9 +46,35 @@ pub struct CurrentUser {
     pub user_id: Uuid,
     pub session_id: Uuid,
 }
+/// The person an agent connection acts as, set on a request the agent settings door sends
+/// in-process to a Settings page's own route. Only `Caller::person` makes one, after it
+/// re-reads the connection, and no client can put a request extension on the wire.
+#[derive(Clone, Copy)]
+pub struct AgentPerson(Uuid);
+
+impl AgentPerson {
+    pub(crate) fn of(user_id: Uuid) -> Self {
+        Self(user_id)
+    }
+}
+
 impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = AppError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> AppResult<Self> {
+        if let Some(AgentPerson(user_id)) = parts.extensions.get::<AgentPerson>().copied() {
+            let active: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND active)")
+                    .bind(user_id)
+                    .fetch_one(&state.pool)
+                    .await?;
+            if !active {
+                return Err(AppError::Unauthorized);
+            }
+            return Ok(CurrentUser {
+                user_id,
+                session_id: Uuid::nil(),
+            });
+        }
         let user = authenticated(state, &parts.headers, &parts.method).await?;
         studio_core::onboarding::record_actor(Some(user.user_id), None);
         Ok(user)
@@ -171,20 +199,86 @@ fn reject_legacy_login() -> AppResult<()> {
     }
     Ok(())
 }
-async fn authenticated(
+pub(super) async fn profile<'db>(
+    db: impl sqlx::PgExecutor<'db>,
+    user: Uuid,
+    lock: bool,
+) -> AppResult<(String, Option<String>)> {
+    let mut query = sqlx::QueryBuilder::new("SELECT name, email FROM users WHERE active AND id = ");
+    query.push_bind(user);
+    if lock {
+        query.push(" FOR UPDATE");
+    }
+    query
+        .build_query_as()
+        .fetch_optional(db)
+        .await?
+        .ok_or(AppError::Unauthorized)
+}
+
+pub(super) struct AuthenticatedSession {
+    pub user: CurrentUser,
+    pub csrf_token: String,
+    pub login_kind: String,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub provider_session_id: Option<String>,
+    pub identity_subject: Option<String>,
+    pub identity_issuer: Option<String>,
+    pub has_active_membership: bool,
+    pub is_installation_admin: bool,
+}
+
+pub(super) async fn authenticated_session(
     state: &AppState,
     headers: &HeaderMap,
     method: &Method,
-) -> AppResult<CurrentUser> {
+) -> AppResult<AuthenticatedSession> {
     let token = cookie(headers, &cookie_name(state, "session"))?;
-    let row = sqlx::query("SELECT s.id,s.user_id,s.csrf_token,s.login_kind,u.google_subject FROM browser_sessions s JOIN users u ON u.id=s.user_id WHERE s.session_hash=$1 AND s.expires_at>now() AND u.active")
-        .bind(hash(&token)).fetch_optional(&state.pool).await?.ok_or(AppError::Unauthorized)?;
+    let configured_issuer = identity::IdentityConfig::from_env()?.map(|c| c.issuer);
+    let row = sqlx::query(
+        "SELECT s.id, s.user_id, s.csrf_token, s.login_kind, s.expires_at, \
+                u.google_subject, s.provider_session_id, s.provider_verified_at, \
+                e.subject AS identity_subject, e.issuer AS identity_issuer, \
+                CASE WHEN s.login_kind IN ('oidc','recovery') \
+                     THEN EXISTS(SELECT 1 FROM memberships WHERE user_id=u.id AND active) \
+                     ELSE false END AS has_active_membership, \
+                CASE WHEN $2::text IS NOT NULL AND s.login_kind IN ('oidc','recovery') AND e.issuer = $2 \
+                     THEN EXISTS(SELECT 1 FROM identity_administrators a WHERE a.identity_id = e.id) \
+                     ELSE false END AS is_installation_admin \
+         FROM browser_sessions s \
+         JOIN users u ON u.id = s.user_id \
+         LEFT JOIN external_identities e ON e.id = s.identity_id AND e.user_id = u.id \
+         WHERE s.session_hash = $1 AND s.expires_at > now() AND u.active",
+    )
+    .bind(hash(&token))
+    .bind(configured_issuer.as_deref())
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(AppError::Unauthorized)?;
     let kind: String = row.get("login_kind");
     if !session_kind_allowed(&kind)? {
         return Err(AppError::Unauthorized);
     }
+    let session_id: Uuid = row.get("id");
+    let user_id: Uuid = row.get("user_id");
+    let provider_session_id: Option<String> = row.get("provider_session_id");
+    let identity_subject: Option<String> = row.get("identity_subject");
+    let identity_issuer: Option<String> = row.get("identity_issuer");
+    let has_active_membership: bool = row.get("has_active_membership");
     if matches!(kind.as_str(), "oidc" | "recovery")
-        && !identity::active(state, row.get("id"), row.get("user_id")).await?
+        && !identity::active_with_session(
+            state,
+            identity::ActiveSessionRow {
+                id: session_id,
+                user_id,
+                provider_session_id: provider_session_id.clone(),
+                provider_verified_at: row.get("provider_verified_at"),
+                subject: identity_subject.clone(),
+                issuer: identity_issuer.clone(),
+                has_active_membership,
+            },
+        )
+        .await?
     {
         return Err(AppError::Unauthorized);
     }
@@ -192,33 +286,50 @@ async fn authenticated(
         return Err(AppError::Unauthorized);
     }
     if kind == "federation"
-        && !federation::identity_session_active(state, row.get("id"), row.get("user_id")).await?
+        && !federation::identity_session_active(state, session_id, user_id).await?
     {
         return Err(AppError::Unauthorized);
     }
-    if kind == "tenant"
-        && !federation::tenant_session_active(state, row.get("id"), row.get("user_id")).await?
-    {
+    if kind == "tenant" && !federation::tenant_session_active(state, session_id, user_id).await? {
         return Err(AppError::Unauthorized);
     }
-    if kind == "local" && !local::session_active(state, row.get("user_id")).await? {
+    if kind == "local" && !local::session_active(state, user_id).await? {
         return Err(AppError::Unauthorized);
     }
     if kind == "google" {
         let subject: String = row.get("google_subject");
         if state.config.bootstrap_subject.as_deref() != Some(subject.as_str()) {
             let invited: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM browser_invitations i JOIN memberships m ON m.org_id=i.org_id WHERE i.google_subject=$1 AND m.user_id=$2 AND m.active AND i.revoked_at IS NULL AND (i.expires_at IS NULL OR i.expires_at>now()))")
-                .bind(&subject).bind(row.get::<Uuid,_>("user_id")).fetch_one(&state.pool).await?;
+                .bind(&subject).bind(user_id).fetch_one(&state.pool).await?;
             if !invited {
                 return Err(AppError::Unauthorized);
             }
         }
     }
-    origin_check(state, headers, method, &row.get::<String, _>("csrf_token"))?;
-    Ok(CurrentUser {
-        user_id: row.get("user_id"),
-        session_id: row.get("id"),
+    let csrf_token: String = row.get("csrf_token");
+    origin_check(state, headers, method, &csrf_token)?;
+    Ok(AuthenticatedSession {
+        user: CurrentUser {
+            user_id,
+            session_id,
+        },
+        csrf_token,
+        login_kind: kind,
+        expires_at: row.get("expires_at"),
+        provider_session_id,
+        identity_subject,
+        identity_issuer,
+        has_active_membership,
+        is_installation_admin: row.get("is_installation_admin"),
     })
+}
+
+async fn authenticated(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+) -> AppResult<CurrentUser> {
+    Ok(authenticated_session(state, headers, method).await?.user)
 }
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -247,10 +358,82 @@ async fn no_store(request: axum::extract::Request, next: axum::middleware::Next)
 }
 /// The only pages a sign-in started at `/auth/login` may return to on this origin, checked
 /// when it starts; completion checks the stored page with `signin::return_path` only.
-pub(crate) fn sign_in_return(path: &str) -> Option<&str> {
+pub fn sign_in_return(path: &str) -> Option<&str> {
+    if let Some(request) = path.strip_prefix("/build-runner?request=") {
+        return Uuid::try_parse(request)
+            .is_ok_and(|id| id.to_string() == request)
+            .then_some(path);
+    }
     consent_return(path)
         .or_else(|| preview_return(path))
         .or_else(|| device_return(path))
+        .or_else(|| canonical_studio_return(path))
+        .or_else(|| media_return(path))
+}
+/// Canonical path-based Studio deep links (`/threads/<uuid>`, `/projects/<uuid>/changes/<id>`,
+/// `/projects/<uuid>/knowledge/<uuid>`, `/projects/<uuid>/incidents/<uuid>`) with optional query.
+fn canonical_studio_return(path: &str) -> Option<&str> {
+    let printable = path.bytes().all(|b| b.is_ascii_graphic() && b != b'\\');
+    if path.len() > 4096
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || !printable
+        || path.contains('#')
+    {
+        return None;
+    }
+    let pathname = path
+        .split_once('?')
+        .map_or(path, |(p, _)| p)
+        .trim_end_matches('/');
+    let segments: Vec<&str> = pathname.split('/').filter(|s| !s.is_empty()).collect();
+    let valid = match segments.as_slice() {
+        ["threads", id] => Uuid::try_parse(id).is_ok(),
+        ["projects", project, "changes", change] => {
+            if Uuid::try_parse(project).is_err() {
+                false
+            } else {
+                let decoded = change.replace("%3A", ":").replace("%3a", ":");
+                if let Some((kind, rest)) = decoded.split_once(':') {
+                    match kind {
+                        "submission" => Uuid::try_parse(rest).is_ok(),
+                        "thread" => match rest.split_once(':') {
+                            Some((t, r)) => {
+                                Uuid::try_parse(t).is_ok() && Uuid::try_parse(r).is_ok()
+                            }
+                            None => Uuid::try_parse(rest).is_ok(),
+                        },
+                        "github" => rest.split_once(':').is_some_and(|(repo, num)| {
+                            repo.parse::<i64>().is_ok_and(|id| id > 0)
+                                && num.parse::<u64>().is_ok_and(|n| n > 0)
+                        }),
+                        _ => false,
+                    }
+                } else {
+                    Uuid::try_parse(&decoded).is_ok()
+                }
+            }
+        }
+        ["projects", project, "knowledge", doc] => {
+            Uuid::try_parse(project).is_ok() && Uuid::try_parse(doc).is_ok()
+        }
+        ["projects", project, "incidents", id] => {
+            Uuid::try_parse(project).is_ok() && Uuid::try_parse(id).is_ok()
+        }
+        _ => false,
+    };
+    valid.then_some(path)
+}
+/// A canonical media item page, `/api/v1/media/<uuid>` with optional `?theme=light|dark`.
+fn media_return(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/api/v1/media/")?;
+    let (id, query) = match rest.split_once('?') {
+        Some((id, query)) => (id, Some(query)),
+        None => (rest, None),
+    };
+    let valid_id = Uuid::try_parse(id).is_ok_and(|u| u.to_string() == id);
+    let valid_query = matches!(query, None | Some("theme=light") | Some("theme=dark"));
+    (valid_id && valid_query).then_some(path)
 }
 /// The Git device sign-in page, with or without the code the machine printed.
 fn device_return(path: &str) -> Option<&str> {
@@ -572,15 +755,55 @@ async fn issue_session_in_tx(
     )?;
     Ok(result)
 }
-async fn session(
-    State(state): State<AppState>,
-    user: CurrentUser,
+/// Validates a configured account site origin (HTTPS or loopback HTTP, no path/query/fragment)
+/// and returns its canonical ASCII origin serialization.
+fn safe_account_site_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || identity::validate_origin(trimmed, false).is_err() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.path() != "/" {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+/// Whether the current session signs in through a hosted account site (rather than a local
+/// installation or local recovery account) and, when configured with a safe origin, the
+/// account site's profile settings URL (`<origin>/settings/profile`).
+pub(crate) fn hosted_account_profile_url(
+    federation: &federation::config::FederationConfig,
+    hosted_identity: bool,
+    login_kind: &str,
+    env_dashboard_origin: Option<&str>,
+) -> (bool, Option<String>) {
+    let hosted_instance = hosted_identity || federation.mode == federation::config::Mode::Tenant;
+    if !hosted_instance || login_kind == "recovery" {
+        return (false, None);
+    }
+    let origin = federation
+        .dashboard_origin
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or(env_dashboard_origin)
+        .and_then(safe_account_site_origin);
+    (
+        true,
+        origin.map(|origin| format!("{origin}/settings/profile")),
+    )
+}
+
+pub(super) async fn session_with_auth(
+    state: &AppState,
+    auth: &AuthenticatedSession,
     headers: &HeaderMap,
 ) -> AppResult<Response> {
-    let row=sqlx::query("SELECT u.id,u.name,u.email,s.csrf_token FROM users u JOIN browser_sessions s ON s.user_id=u.id WHERE s.id=$1 AND u.id=$2")
-        .bind(user.session_id).bind(user.user_id).fetch_one(&state.pool).await?;
-    let organizations = state.authz.accessible_organizations(user.user_id).await?;
-    let mut projects = state.authz.accessible_projects(user.user_id).await?;
+    let (organizations, mut projects, (name, email)) = tokio::try_join!(
+        state.authz.accessible_organizations(auth.user.user_id),
+        state.authz.accessible_projects(auth.user.user_id),
+        profile(&state.pool, auth.user.user_id, false),
+    )?;
     if let Some(maintenance) = crate::config::feedback_maintenance_project() {
         let id = maintenance.to_string();
         if let Some(project) = projects.iter_mut().find(|project| {
@@ -589,12 +812,25 @@ async fn session(
             project["maintenanceFeedback"] = json!(true);
         }
     }
-    let manages_instance = match identity::IdentityConfig::from_env()? {
-        Some(config) => identity::installation_admin(&state.pool, &user, &config.issuer).await?,
-        None => false,
-    };
-    let mut value = json!({"user":{"id":row.get::<Uuid,_>("id"),"name":row.get::<String,_>("name"),"email":row.get::<Option<String>,_>("email")},"csrfToken":row.get::<String,_>("csrf_token"),"organizations":organizations,"projects":projects,"canManageInstance":manages_instance,"federationMode":state.config.federation.mode});
-    if let Some(binding) = desktop::pending(&state, headers).await? {
+    let hosted_identity = identity::IdentityConfig::from_env()
+        .ok()
+        .flatten()
+        .is_some_and(|config| config.hosted);
+    let env_dashboard_origin = studio_core::env::var("STUDIO_FEDERATION_DASHBOARD_ORIGIN").ok();
+    let (hosted_account, account_site_profile_url) = hosted_account_profile_url(
+        &state.config.federation,
+        hosted_identity,
+        &auth.login_kind,
+        env_dashboard_origin.as_deref(),
+    );
+    let mut value = json!({"user":{"id":auth.user.user_id,"name":name,"email":email},"csrfToken":auth.csrf_token,"organizations":organizations,"projects":projects,"canManageInstance":auth.is_installation_admin,"federationMode":state.config.federation.mode});
+    if hosted_account {
+        value["hostedAccount"] = json!(true);
+        if let Some(url) = account_site_profile_url {
+            value["accountSiteProfileUrl"] = json!(url);
+        }
+    }
+    if let Some(binding) = desktop::pending(state, headers).await? {
         value["desktopAuthorization"] = json!(binding);
     }
     Ok(response(StatusCode::OK, value))
@@ -671,8 +907,22 @@ async fn smoke(
 
 /// For upgraded connections: revocation and user suspension still apply after handshake.
 pub async fn session_active(state: &AppState, session_id: Uuid, user_id: Uuid) -> AppResult<bool> {
-    let row=sqlx::query("SELECT s.login_kind,u.google_subject FROM browser_sessions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.user_id=$2 AND s.expires_at>now() AND u.active")
-        .bind(session_id).bind(user_id).fetch_optional(&state.pool).await?;
+    let row = sqlx::query(
+        "SELECT s.login_kind, u.google_subject, \
+                s.provider_session_id, s.provider_verified_at, \
+                e.subject AS identity_subject, e.issuer AS identity_issuer, \
+                CASE WHEN s.login_kind IN ('oidc','recovery') \
+                     THEN EXISTS(SELECT 1 FROM memberships WHERE user_id=u.id AND active) \
+                     ELSE false END AS has_active_membership \
+         FROM browser_sessions s \
+         JOIN users u ON u.id = s.user_id \
+         LEFT JOIN external_identities e ON e.id = s.identity_id AND e.user_id = u.id \
+         WHERE s.id = $1 AND s.user_id = $2 AND s.expires_at > now() AND u.active",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .fetch_optional(&state.pool)
+    .await?;
     let Some(row) = row else { return Ok(false) };
     let kind: String = row.get("login_kind");
     if !session_kind_allowed(&kind)? {
@@ -685,7 +935,19 @@ pub async fn session_active(state: &AppState, session_id: Uuid, user_id: Uuid) -
         return local::session_active(state, user_id).await;
     }
     if matches!(kind.as_str(), "oidc" | "recovery") {
-        return identity::active(state, session_id, user_id).await;
+        return identity::active_with_session(
+            state,
+            identity::ActiveSessionRow {
+                id: session_id,
+                user_id,
+                provider_session_id: row.get("provider_session_id"),
+                provider_verified_at: row.get("provider_verified_at"),
+                subject: row.get("identity_subject"),
+                issuer: row.get("identity_issuer"),
+                has_active_membership: row.get("has_active_membership"),
+            },
+        )
+        .await;
     }
     if kind == "federation" {
         return federation::identity_session_active(state, session_id, user_id).await;
@@ -760,6 +1022,27 @@ mod tests {
     }
 
     #[test]
+    fn sign_in_return_accepts_canonical_studio_paths_and_rejects_arbitrary_paths() {
+        let ok = |path: &str| super::sign_in_return(path).is_some();
+        let proj = "6347876f-a50f-4660-8610-786d3694b582";
+        let id = "63e03a8d-3ed2-4079-8e34-f91df3b53f2b";
+        assert!(ok(&format!("/threads/{id}")));
+        assert!(ok(&format!("/threads/{id}?doc={proj}")));
+        assert!(ok(&format!("/projects/{proj}/changes/submission:{id}")));
+        assert!(ok(&format!(
+            "/projects/{proj}/changes/submission%3A{id}?file=src/lib.rs"
+        )));
+        assert!(ok(&format!("/projects/{proj}/changes/github:9:42")));
+        assert!(ok(&format!("/projects/{proj}/knowledge/{id}")));
+        assert!(ok(&format!("/projects/{proj}/incidents/{id}")));
+        assert!(!ok("/threads/not-a-uuid"));
+        assert!(!ok(&format!("/projects/{proj}/changes/not-a-uuid")));
+        assert!(!ok(&format!("//evil.example/threads/{id}")));
+        assert!(!ok("/api/v1/threads"));
+        assert!(!ok("/"));
+    }
+
+    #[test]
     fn consent_returns_only_to_authorize_on_this_origin() {
         let ok = |path: &str| super::consent_return(path).is_some();
         assert!(ok("/oauth/authorize?client_id=dcr_x&state=a%20b"));
@@ -813,6 +1096,32 @@ mod tests {
             format!("//evil.example/sandbox-previews/open/{thread}/5173"),
             format!("https://evil.example/sandbox-previews/open/{thread}/5173"),
             "/oauth/authorize?client_id=dcr_x".to_owned(),
+        ] {
+            assert!(!ok(&rejected), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn media_sign_in_return_accepts_only_canonical_media_paths() {
+        let ok = |path: &str| super::sign_in_return(path).is_some();
+        let id = "63e03a8d-3ed2-4079-8e34-f91df3b53f2b";
+        assert!(ok(&format!("/api/v1/media/{id}")));
+        assert!(ok(&format!("/api/v1/media/{id}?theme=light")));
+        assert!(ok(&format!("/api/v1/media/{id}?theme=dark")));
+        for rejected in [
+            format!("/api/v1/media/{id}/preview"),
+            format!("/api/v1/media/{id}/"),
+            format!("/api/v1/media/{}", id.to_uppercase()),
+            format!("/api/v1/media/{}", id.replace('-', "")),
+            "/api/v1/media/not-a-uuid".to_owned(),
+            format!("/api/v1/media/{id}?"),
+            format!("/api/v1/media/{id}?theme=blue"),
+            format!("/api/v1/media/{id}?theme=dark&extra=1"),
+            format!("/api/v1/media/{id}?identityError=accessDenied"),
+            format!("/api/v1/media/{id}#frag"),
+            format!("/api/v1/media/{id}?theme=dark#frag"),
+            format!("//evil.example/api/v1/media/{id}"),
+            format!("https://evil.example/api/v1/media/{id}"),
         ] {
             assert!(!ok(&rejected), "{rejected}");
         }

@@ -3,28 +3,21 @@ use axum::{extract::Request, middleware::Next, response::Response};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
-    io::Read,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     sync::OnceLock,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use system_otlp_export::Exporter;
 use uuid::Uuid;
 mod agent;
+pub(crate) mod own;
 #[cfg(test)]
 mod scope_tests;
 pub(crate) use agent::native_agent;
 
-static EXPORT: OnceLock<Option<Exporter>> = OnceLock::new();
 static INFERENCE_EXPORT: OnceLock<Option<Exporter>> = OnceLock::new();
 
 fn exporter() -> Option<&'static Exporter> {
-    EXPORT
-        .get_or_init(|| {
-            let path = std::env::var_os("SYSTEM_TELEMETRY_TOKEN_FILE")?;
-            start_exporter(path).ok()
-        })
-        .as_ref()
+    own::get().map(|own| &own.traces)
 }
 
 fn inference_exporter() -> Option<&'static Exporter> {
@@ -60,19 +53,7 @@ fn start_exporter(path: OsString) -> anyhow::Result<Exporter> {
             && url.fragment().is_none(),
         "invalid telemetry origin"
     );
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    anyhow::ensure!(
-        metadata.is_file() && metadata.permissions().mode() & 0o777 == 0o600,
-        "telemetry credential must be private"
-    );
-    let mut token = String::new();
-    file.take(512).read_to_string(&mut token)?;
-    let token = token.trim().to_string();
-    anyhow::ensure!(token.len() == 43, "invalid telemetry token");
+    let token = own::read_token_file(&path.to_string_lossy())?;
     let client = system_otlp_export::client_from_env()?;
     let endpoint = format!("{}/v1/traces", origin.trim_end_matches('/'));
     let send = system_otlp_export::spawn(client, endpoint, token, "studio");
@@ -108,6 +89,7 @@ pub async fn observe(request: Request, next: Next) -> Response {
         .unwrap_or_else(|| "unmatched".into());
     let mut response = context.scope(next.run(request)).await;
     let elapsed = started.elapsed();
+    own::count_request(response.status().is_server_error());
     if counted {
         crate::platform_telemetry::request(response.status(), elapsed);
     }
@@ -118,8 +100,8 @@ pub async fn observe(request: Request, next: Next) -> Response {
     if let Ok(value) = format!("00-{trace}-{span}-01").parse() {
         response.headers_mut().insert("traceparent", value);
     }
-    if let Some(exporter) = exporter {
-        let body = json!({"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"studio"}}]},"scopeSpans":[{"scope":{"name":"system.studio"},"spans":[{"traceId":trace,"spanId":span,"parentSpanId":parent.unwrap_or_default(),"name":"studio.http.request","kind":2,"startTimeUnixNano":timestamp.to_string(),"endTimeUnixNano":(timestamp+elapsed.as_nanos()).to_string(),"attributes":[{"key":"http.request.method","value":{"stringValue":method}},{"key":"http.route","value":{"stringValue":route}},{"key":"http.response.status_code","value":{"intValue":response.status().as_u16().to_string()}}],"status":{"code":if response.status().is_server_error(){2}else{1}}}]}]}]});
+    if let (Some(exporter), Some(own)) = (exporter, own::get()) {
+        let body = json!({"resourceSpans":[{"resource":own::resource(&own.service),"scopeSpans":[{"scope":{"name":"system.studio"},"spans":[{"traceId":trace,"spanId":span,"parentSpanId":parent.unwrap_or_default(),"name":"studio.http.request","kind":2,"startTimeUnixNano":timestamp.to_string(),"endTimeUnixNano":(timestamp+elapsed.as_nanos()).to_string(),"attributes":[{"key":"http.request.method","value":{"stringValue":method}},{"key":"http.route","value":{"stringValue":route}},{"key":"http.response.status_code","value":{"intValue":response.status().as_u16().to_string()}}],"status":{"code":if response.status().is_server_error(){2}else{1}}}]}]}]});
         // A full queue drops the sample; the exporter counts and reports drops.
         let _ = exporter.try_send(body);
     }
@@ -145,10 +127,20 @@ fn record_inference(
         .into_iter()
         .map(|(key, value)| json!({"key":key,"value":{"stringValue":value}}))
         .collect::<Vec<_>>();
-    let body = json!({"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"studio"}}]},"scopeSpans":[{"scope":{"name":"system.studio"},"spans":[{"traceId":trace,"spanId":&span[..16],"name":name,"startTimeUnixNano":start.to_string(),"endTimeUnixNano":end.max(start).to_string(),"attributes":attributes,"status":{"code":if failed{2}else{1}}}]}]}]});
+    let span = json!({"traceId":trace,"spanId":&span[..16],"name":name,"startTimeUnixNano":start.to_string(),"endTimeUnixNano":end.max(start).to_string(),"attributes":attributes,"status":{"code":if failed{2}else{1}}});
+    let revision = crate::platform_telemetry::source_revision();
     // A full queue drops the sample; the exporter counts and reports drops.
-    let _ = exporter.try_send(body);
+    let _ = exporter.try_send(inference_request(revision.as_deref(), span));
 }
+
+/// The export of one span Studio itself records about a model call.
+fn inference_request(revision: Option<&str>, span: Value) -> Value {
+    json!({"resourceSpans":[{
+        "resource": own::resource_at("studio", revision),
+        "scopeSpans":[{"scope":{"name":"system.studio"},"spans":[span]}]
+    }]})
+}
+
 pub(crate) fn model_call(row: &sqlx::postgres::PgRow, outcome: &str) {
     use sqlx::Row;
     let created: chrono::DateTime<chrono::Utc> = row.get("created_at");
@@ -376,6 +368,90 @@ pub(crate) fn native_inference(
     Ok(())
 }
 
+/// One attribute of a span the model broker relays: the accepted copy, `None` for an
+/// attribute Studio sets itself from the permit, or a refusal for anything else. The
+/// provider's generation id is copied only in a plain form; another form is left out.
+fn broker_attribute(key: &str, value: &Value) -> crate::error::AppResult<Option<Value>> {
+    use crate::error::AppError;
+    Ok(match key {
+        "model.admission.duration_ms"
+        | "model.credentials.duration_ms"
+        | "model.configuration.duration_ms"
+        | "model.upstream_headers.duration_ms"
+        | "inference.first_byte_ms"
+        | "inference.first_token_ms"
+        | "inference.waiting_first_token_ms"
+        | "inference.max_chunk_gap_ms"
+        | "inference.downstream_wait_ms"
+        | "inference.output_bytes"
+        | "gen_ai.usage.input_tokens"
+        | "gen_ai.usage.output_tokens"
+        | "gen_ai.usage.cache_read_tokens"
+        | "gen_ai.usage.cache_write_tokens"
+        | "gen_ai.usage.reasoning_tokens"
+        | "gen_ai.usage.cost_usd"
+        | "http.response.status_code"
+        | "http.response.retry_after_ms" => {
+            let number = value["doubleValue"]
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .ok_or(AppError::Forbidden)?;
+            Some(json!({"key":key,"value":{"doubleValue":number}}))
+        }
+        "inference.outcome" => {
+            let outcome = value["stringValue"].as_str().ok_or(AppError::Forbidden)?;
+            if !matches!(
+                outcome,
+                "completed" | "failed" | "cancelled" | "timed_out" | "unknown" | "rejected"
+            ) {
+                return Err(AppError::Forbidden);
+            }
+            Some(json!({"key":key,"value":{"stringValue":outcome}}))
+        }
+        "error.type" => {
+            let code = value["stringValue"].as_str().ok_or(AppError::Forbidden)?;
+            if !matches!(
+                code,
+                "provider_error"
+                    | "incomplete_stream"
+                    | "timeout"
+                    | "upstream_outcome_unknown"
+                    | "upstream_unavailable"
+                    | "invalid_stream"
+                    | "stream_decode"
+                    | "output_budget_exceeded"
+                    | "authorization"
+                    | "billing_rejected"
+                    | "billing_unavailable"
+                    | "provider_rate_limited"
+            ) {
+                return Err(AppError::Forbidden);
+            }
+            Some(json!({"key":key,"value":{"stringValue":code}}))
+        }
+        // These are authenticated below, rather than copied from a shared process.
+        "app.tenant_id"
+        | "app.organization_id"
+        | "conversation.id"
+        | "model.call_id"
+        | "model.connection_id"
+        | "agent.session.id"
+        | "agent.invocation.id"
+        | "gen_ai.provider.name"
+        | "gen_ai.request.model" => None,
+        "gen_ai.response.id" => value["stringValue"]
+            .as_str()
+            .filter(|id| {
+                (1..=128).contains(&id.len())
+                    && id.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                    })
+            })
+            .map(|id| json!({"key":key,"value":{"stringValue":id}})),
+        _ => return Err(AppError::Forbidden),
+    })
+}
+
 /// The broker uses its existing lease authority. Ownership is taken from the
 /// committed call, so its shared process never selects a tenant's OTLP token.
 pub(crate) fn broker_inference(
@@ -395,6 +471,7 @@ pub(crate) fn broker_inference(
             "gen_ai.client.inference"
                 | "model.admission"
                 | "model.credentials"
+                | "model.configuration"
                 | "model.upstream_headers"
         ) {
             return Err(AppError::Forbidden);
@@ -429,71 +506,8 @@ pub(crate) fn broker_inference(
         let mut attributes = Vec::new();
         for attr in span["attributes"].as_array().into_iter().flatten() {
             let key = attr["key"].as_str().ok_or(AppError::Forbidden)?;
-            let value = &attr["value"];
-            match key {
-                "model.admission.duration_ms"
-                | "model.credentials.duration_ms"
-                | "model.upstream_headers.duration_ms"
-                | "inference.first_byte_ms"
-                | "inference.first_token_ms"
-                | "inference.waiting_first_token_ms"
-                | "inference.max_chunk_gap_ms"
-                | "inference.downstream_wait_ms"
-                | "inference.output_bytes"
-                | "gen_ai.usage.input_tokens"
-                | "gen_ai.usage.output_tokens"
-                | "gen_ai.usage.cache_read_tokens"
-                | "gen_ai.usage.cache_write_tokens"
-                | "gen_ai.usage.reasoning_tokens"
-                | "gen_ai.usage.cost_usd"
-                | "http.response.status_code" => {
-                    let number = value["doubleValue"]
-                        .as_f64()
-                        .filter(|n| n.is_finite() && *n >= 0.0)
-                        .ok_or(AppError::Forbidden)?;
-                    attributes.push(json!({"key":key,"value":{"doubleValue":number}}));
-                }
-                "inference.outcome" => {
-                    let outcome = value["stringValue"].as_str().ok_or(AppError::Forbidden)?;
-                    if !matches!(
-                        outcome,
-                        "completed" | "failed" | "cancelled" | "timed_out" | "unknown" | "rejected"
-                    ) {
-                        return Err(AppError::Forbidden);
-                    }
-                    attributes.push(json!({"key":key,"value":{"stringValue":outcome}}));
-                }
-                "error.type" => {
-                    let code = value["stringValue"].as_str().ok_or(AppError::Forbidden)?;
-                    if !matches!(
-                        code,
-                        "provider_error"
-                            | "incomplete_stream"
-                            | "timeout"
-                            | "upstream_outcome_unknown"
-                            | "upstream_unavailable"
-                            | "invalid_stream"
-                            | "stream_decode"
-                            | "output_budget_exceeded"
-                            | "authorization"
-                            | "billing_rejected"
-                            | "billing_unavailable"
-                    ) {
-                        return Err(AppError::Forbidden);
-                    }
-                    attributes.push(json!({"key":key,"value":{"stringValue":code}}));
-                }
-                // These are authenticated below, rather than copied from a shared process.
-                "app.tenant_id"
-                | "app.organization_id"
-                | "conversation.id"
-                | "model.call_id"
-                | "model.connection_id"
-                | "agent.session.id"
-                | "agent.invocation.id"
-                | "gen_ai.provider.name"
-                | "gen_ai.request.model" => {}
-                _ => return Err(AppError::Forbidden),
+            if let Some(accepted) = broker_attribute(key, &attr["value"])? {
+                attributes.push(accepted);
             }
         }
         for (key, value) in [
@@ -744,5 +758,55 @@ mod native_tests {
             .map(|_| single.clone())
             .collect();
         assert!(unpack_spans(json!({"spans": oversized})).is_err());
+    }
+
+    #[test]
+    fn broker_spans_keep_the_generation_id_retry_wait_and_rate_limit_code() {
+        // The broker has sent these since it began logging each call's generation id; Studio
+        // refused the whole sample for them, so every relayed sample was dropped.
+        let string = |v: &str| json!({ "stringValue": v });
+        let number = |v: f64| json!({ "doubleValue": v });
+        assert_eq!(
+            broker_attribute(
+                "gen_ai.response.id",
+                &string("gen-1796767474-YalkjR6hoEXiQ2sjgMu0")
+            )
+            .unwrap(),
+            Some(
+                json!({"key":"gen_ai.response.id","value":{"stringValue":"gen-1796767474-YalkjR6hoEXiQ2sjgMu0"}})
+            )
+        );
+        assert_eq!(
+            broker_attribute("http.response.retry_after_ms", &number(3000.0)).unwrap(),
+            Some(json!({"key":"http.response.retry_after_ms","value":{"doubleValue":3000.0}}))
+        );
+        assert_eq!(
+            broker_attribute("model.configuration.duration_ms", &number(42.0)).unwrap(),
+            Some(json!({"key":"model.configuration.duration_ms","value":{"doubleValue":42.0}}))
+        );
+        assert!(
+            broker_attribute("error.type", &string("provider_rate_limited"))
+                .unwrap()
+                .is_some()
+        );
+        // An id in another form is left out rather than refusing the sample.
+        for odd in ["", "has space", "line\nbreak", &"x".repeat(129)] {
+            assert_eq!(
+                broker_attribute("gen_ai.response.id", &string(odd)).unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            broker_attribute("gen_ai.response.id", &number(1.0)).unwrap(),
+            None
+        );
+        // Everything else stays as strict as before.
+        assert!(broker_attribute("http.response.retry_after_ms", &number(-1.0)).is_err());
+        assert!(broker_attribute("error.type", &string("anything_else")).is_err());
+        assert!(broker_attribute("gen_ai.input.messages", &string("hello")).is_err());
+        assert_eq!(
+            broker_attribute("model.call_id", &string("claimed")).unwrap(),
+            None
+        );
     }
 }

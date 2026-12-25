@@ -70,33 +70,95 @@ async fn list(state: &AppState, ctx: &ExecutionContext, args: Value) -> AppResul
             "Use a search of at most 200 characters.".into(),
         ));
     }
+    let allowed = if ctx.external_grant_id.is_some() {
+        Some(super::projects::AllowedProjects::load(state, ctx).await?)
+    } else {
+        None
+    };
     let mut tx = state.pool.begin().await?;
+    // Everything is read before the organization's row is taken; the check at the end decides
+    // whether any of it leaves.
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT r.id FROM resources r LEFT JOIN projects p ON p.id=r.id LEFT JOIN business_units b ON b.id=r.id WHERE r.org_id=$1 AND r.kind IN ('project','business_unit') AND position(lower($2) in lower(coalesce(p.name,b.name)))>0 ORDER BY coalesce(p.name,b.name),r.id LIMIT 500")
+        .bind(ctx.organization_id).bind(query).fetch_all(&mut *tx).await?;
+    let accessible = store::accessible_among(state, &mut tx, ctx, &ids).await?;
+    let mut items = Vec::new();
+    let mut truncated = false;
+    for id in ids {
+        let visible = if accessible.contains(&id) {
+            true
+        } else if let Some(ref allowed) = allowed
+            && allowed.contains(id)
+        {
+            let proj_state = allowed.state_for(state, id)?;
+            store::accessible(&proj_state, &mut tx, ctx, id).await?
+        } else {
+            false
+        };
+        if visible {
+            if items.len() == limit {
+                truncated = true;
+                break;
+            }
+            items.push(project(&mut tx, ctx.organization_id, id).await?);
+        }
+    }
     let scope = ctx
         .resource_id
         .or(ctx.project_id)
         .unwrap_or(ctx.organization_id);
-    store::guard(state, &mut tx, ctx, scope, "read", true).await?;
-    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT r.id FROM resources r LEFT JOIN projects p ON p.id=r.id LEFT JOIN business_units b ON b.id=r.id WHERE r.org_id=$1 AND r.kind IN ('project','business_unit') AND position(lower($2) in lower(coalesce(p.name,b.name)))>0 ORDER BY coalesce(p.name,b.name),r.id LIMIT 500")
-        .bind(ctx.organization_id).bind(query).fetch_all(&mut *tx).await?;
-    let mut items = Vec::new();
-    for id in ids {
-        if store::accessible(state, &mut tx, ctx, id).await? {
-            items.push(project(&mut tx, ctx.organization_id, id).await?);
-            if items.len() == limit {
-                break;
-            }
-        }
-    }
+    store::guard_read(state, &mut tx, ctx, scope, true).await?;
     tx.commit().await?;
-    Ok(json!({"items":items}))
+    Ok(json!({"items":items,"truncated":truncated}))
 }
 
 async fn directory(state: &AppState, ctx: &ExecutionContext) -> AppResult<Value> {
-    let mut tx = state.pool.begin().await?;
-    store::guard(state, &mut tx, ctx, ctx.organization_id, "manage_org", true).await?;
+    // Verified internal chat conversations (Slack DMs and all-linked private channels) mount
+    // `within_project(home)` on their external grant, which would otherwise block checking
+    // `manage_org` on the organization resource (`project_id IS NULL`). Widen to
+    // `across_projects()` only for verified, non-external, non-fallback chat links; ordinary
+    // single-project MCP grants, external Slack Connect channels, and fallback channels remain
+    // fenced, and `across_projects()` preserves `resource_scope` and live `manage_org` checks.
+    let dir_state = if let (Some(grant), Some(conv)) = (ctx.external_grant_id, ctx.conversation_id)
+    {
+        let is_chat = crate::agent_access::is_verified_chat_link(
+            &state.pool,
+            conv,
+            grant,
+            ctx.actor_id,
+            ctx.organization_id,
+        )
+        .await?;
+        if is_chat {
+            let flags = super::projects::load_chat_flags(state, Some(conv)).await?;
+            if !flags.external && !flags.fallback {
+                AppState {
+                    authz: std::sync::Arc::new(state.authz.across_projects()),
+                    ..state.clone()
+                }
+            } else {
+                state.clone()
+            }
+        } else {
+            state.clone()
+        }
+    } else {
+        state.clone()
+    };
+    // Only reads, so it shares the organization's row with other checks.
+    let dir_state = dir_state.sharing_revision();
+    let mut tx = dir_state.pool.begin().await?;
+    store::guard(
+        &dir_state,
+        &mut tx,
+        ctx,
+        ctx.organization_id,
+        "manage_org",
+        true,
+    )
+    .await?;
     // Administrative directory details cannot be published into a non-admin audience.
     for actor in &ctx.audience {
-        state
+        dir_state
             .authz
             .check_in_tx(
                 &mut tx,
@@ -175,9 +237,7 @@ async fn mutate(
     args: Value,
 ) -> AppResult<Value> {
     let mut tx = state.pool.begin().await?;
-    sqlx::query("SELECT auth_revision FROM organizations WHERE id=$1 FOR UPDATE")
-        .bind(ctx.organization_id)
-        .fetch_optional(&mut *tx)
+    crate::authz::lock_organization(&mut tx, ctx.organization_id)
         .await?
         .ok_or(AppError::NotFound)?;
     // This check also applies the server-mounted project and automation resource ceilings.

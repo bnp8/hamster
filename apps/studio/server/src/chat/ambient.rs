@@ -22,8 +22,10 @@
 //! (30 minutes unless set; `settings::cooldown_minutes`). A burst inside it is recorded with
 //! outcome `cooldown` and never reaches the decision model.
 //!
-//! A message that is not English (`language`) is dropped before it is stored. The first message
-//! kept in a channel posts the one-time channel notice there (`notice`).
+//! A message that is not English (`language`) is dropped before it is stored. The one-time
+//! channel notice posts when the bot first joins a channel (`notice`), never as a reply to a
+//! mention and never when the channel already has an intro. A failed join post is tried again
+//! on the next kept event when no notice row exists.
 //!
 //! Mentions, DMs and replies in a thread that holds an ask never reach here; ingress acts on
 //! those first, so a message is either answered or buffered, never both.
@@ -33,7 +35,7 @@ mod notice;
 pub(crate) mod offer;
 pub(crate) mod provider;
 mod retrieve;
-pub(super) mod settings;
+pub(crate) mod settings;
 
 use super::{Provider, channels};
 use crate::{AppState, error::AppResult};
@@ -86,8 +88,7 @@ const STATE_MAX_CHARS: usize = 24_000;
 const REACTION: &str = "eyes";
 
 /// Ingress: keeps an unaddressed message unless its channel is off or it is muted. One
-/// statement, so the provider's acknowledgement does not wait; the channel notice is posted in
-/// the background.
+/// statement, so the provider's acknowledgement does not wait.
 pub(crate) async fn buffer(
     state: &AppState,
     provider: Provider,
@@ -99,18 +100,28 @@ pub(crate) async fn buffer(
     let Some((message, ts)) = provider.ambient_message(envelope, app_user) else {
         return Ok(());
     };
-    if message.text.is_empty() {
+    if message.text.is_empty() && message.files.is_empty() {
         return Ok(());
     }
     // The thread-list channel is a projection, not a discussion. Mentions never reach here.
+    // A plain top-level post gets a private hint; a reply under a list parent was acted on.
     if super::thread_list::is_list_channel(&state.pool, install, &message.conversation).await? {
+        if !message.in_thread {
+            super::thread_list::hint_top_level(state, install, &message);
+        }
         return Ok(());
     }
     let text: String = message.text.chars().take(40_000).collect();
     if keep(&state.pool, install, event_id, &message, &ts, &text).await? {
-        notice::spawn(state, install, &message.conversation);
+        // A failed join intro left no notice row; the next kept event tries again.
+        spawn_channel_notice(state, install, &message.conversation);
     }
     Ok(())
+}
+
+/// Posts the one-time general intro after the bot joins a channel.
+pub(crate) fn spawn_channel_notice(state: &AppState, install: Uuid, conversation: &str) {
+    notice::spawn(state, install, conversation);
 }
 
 #[cfg(test)]
@@ -146,13 +157,14 @@ async fn keep(
         tracing::debug!(%install, "ambient message dropped: not English");
         return Ok(false);
     }
+    let files = serde_json::to_value(&message.files).unwrap_or_else(|_| json!([]));
     let stored = sqlx::query(
-        "INSERT INTO chat_ambient_messages(install_id,event_id,conversation_id,thread_id,message_id,external_user_id,text) \
+        "INSERT INTO chat_ambient_messages(install_id,event_id,conversation_id,thread_id,message_id,external_user_id,text,files) \
          SELECT $1,$2,$3,COALESCE(CASE WHEN $8 THEN (SELECT r.thread_id FROM chat_ambient_messages r \
                   WHERE r.install_id=$1 AND r.conversation_id=$3 AND r.external_user_id=$6 AND r.decided_at IS NULL \
                     AND r.received_at>now()-make_interval(secs=>$9) \
                     AND EXISTS (SELECT 1 FROM chat_ambient_messages p WHERE p.install_id=$1 AND p.conversation_id=$3 AND p.thread_id=r.thread_id AND p.message_id=p.thread_id AND p.external_user_id=$6) \
-                  ORDER BY r.message_id LIMIT 1) END, $4),$5,$6,$7 WHERE NOT EXISTS (SELECT 1 FROM chat_channels WHERE install_id=$1 AND conversation_id=$3 AND ambient='off') \
+                  ORDER BY r.message_id LIMIT 1) END, $4),$5,$6,$7,$10 WHERE NOT EXISTS (SELECT 1 FROM chat_channels WHERE install_id=$1 AND conversation_id=$3 AND ambient='off') \
            AND NOT EXISTS (SELECT 1 FROM chat_mutes x WHERE x.install_id=$1 AND x.conversation_id=$3 AND (x.thread_id='' OR x.thread_id=$4) AND (x.expires_at IS NULL OR x.expires_at>now())) \
            AND NOT EXISTS (SELECT 1 FROM chat_quiet q WHERE q.install_id=$1 AND q.external_user_id=$6) \
          ON CONFLICT DO NOTHING",
@@ -166,6 +178,7 @@ async fn keep(
     .bind(text)
     .bind(!message.in_thread)
     .bind(QUIET_SECS)
+    .bind(files)
     .execute(pool)
     .await?;
     Ok(stored.rows_affected() == 1)
@@ -211,7 +224,7 @@ pub(crate) async fn step(state: &AppState) -> AppResult<bool> {
         .as_ref()
         .is_some_and(|v| v.should_engage && v.mode == "offer_thread");
     let cite = decided.cite.clone();
-    let resolved_project = decided.project.or(burst.project);
+    let resolved_project = decided.project;
     // Recorded before posting: a crash in between leaves a decision and no post (fail closed),
     // and a burst recorded twice posts once.
     let Some(id) = record(&state.pool, &burst, decided).await? else {
@@ -272,7 +285,6 @@ pub(crate) async fn prune(pool: &sqlx::PgPool) -> AppResult<()> {
 struct Burst {
     install: Uuid,
     org: Uuid,
-    project: Option<Uuid>,
     conversation: String,
     thread: String,
     last_event: String,
@@ -346,7 +358,7 @@ async fn claim(pool: &sqlx::PgPool) -> AppResult<Option<Burst>> {
     .bind(CONTEXT_MESSAGES)
     .fetch_all(&mut *tx)
     .await?;
-    let place = sqlx::query("SELECT org_id,project_id FROM chat_installs WHERE id=$1")
+    let place = sqlx::query("SELECT org_id FROM chat_installs WHERE id=$1")
         .bind(install)
         .fetch_one(&mut *tx)
         .await?;
@@ -407,7 +419,6 @@ async fn claim(pool: &sqlx::PgPool) -> AppResult<Option<Burst>> {
     Ok(Some(Burst {
         install,
         org: place.get("org_id"),
-        project: place.get("project_id"),
         conversation,
         thread,
         last_event,
@@ -433,7 +444,7 @@ struct Decided {
     failure: Option<String>,
     /// The decision provider and model asked, or that the burst's settings named.
     provider: Option<(String, String)>,
-    /// The project resolved for this burst (overrides `burst.project` when recorded).
+    /// The project resolved for this burst (none when routing was unsure).
     project: Option<Uuid>,
 }
 
@@ -509,7 +520,6 @@ async fn decide_burst(state: &AppState, burst: &Burst) -> Decided {
         state,
         burst.install,
         burst.org,
-        burst.project,
         &burst.conversation,
         &burst.burst_text,
     )
@@ -519,10 +529,7 @@ async fn decide_burst(state: &AppState, burst: &Burst) -> Decided {
         Ok(None) => return Decided::vetoed("no_project", json!({})),
         Err(error) => {
             tracing::warn!(install = %burst.install, %error, "ambient project routing failed");
-            match burst.project {
-                Some(project) => project,
-                None => return Decided::vetoed("no_project", json!({})),
-            }
+            return Decided::vetoed("no_project", json!({}));
         }
     };
     let candidates = match retrieve(state, burst.org, project, &burst.burst_text).await {
@@ -630,8 +637,12 @@ async fn decide_burst(state: &AppState, burst: &Burst) -> Decided {
     });
     match result {
         Ok(decision) => {
-            let verdict =
-                decide::combine_with_offer(&decision.answers, &candidates, &thresholds, offer_eligible);
+            let verdict = decide::combine_with_offer(
+                &decision.answers,
+                &candidates,
+                &thresholds,
+                offer_eligible,
+            );
             let mut detail = detail;
             detail["answers"] = decide::answers_json(&decision.answers);
             detail["engage_p"] = json!(verdict.engage_p);
@@ -717,7 +728,7 @@ async fn record(pool: &sqlx::PgPool, burst: &Burst, d: Decided) -> AppResult<Opt
     .bind(&d.detail)
     .bind(&excerpt)
     .bind(&d.failure)
-    .bind(d.project.or(burst.project))
+    .bind(d.project)
     .bind(d.cost_usd)
     .execute(pool)
     .await?
@@ -742,12 +753,35 @@ async fn post(
     let url = link(cite, state.config.origin().trim_end_matches('/'), project);
     let text = note(cite, &url);
     let result = match super::install(state, burst.install).await? {
-        Some(install) => {
-            install
-                .provider
-                .post(&install, &burst.conversation, Some(&burst.thread), &text)
+        Some(install) => match install.provider {
+            super::Provider::Slack => {
+                let with_feedback = install.app_version >= super::slack::MANIFEST_VERSION_ACTIONS;
+                let blocks = super::slack::ambient_note_blocks(&text, decision, with_feedback)
+                    .unwrap_or_default();
+                match super::slack::api::post_in_thread(
+                    &install.token,
+                    &burst.conversation,
+                    &burst.thread,
+                    &text,
+                    blocks,
+                )
                 .await
-        }
+                {
+                    Err(error) if super::slack::refused_blocks(&error) => {
+                        super::slack::api::post_in_thread_mrkdwn(
+                            &install.token,
+                            &burst.conversation,
+                            &burst.thread,
+                            &text,
+                            Vec::new(),
+                        )
+                        .await
+                        .map(drop)
+                    }
+                    other => other,
+                }
+            }
+        },
         None => Err(crate::error::AppError::NotFound),
     };
     let (posted, outcome) = match &result {
@@ -1012,7 +1046,7 @@ mod tests {
             );
             // The shadow marker is stored in the decision's detail, as the review page reads it.
             let burst = Burst {
-                install, org: Uuid::nil(), project: None, conversation: "Cshadow".into(), thread: "1.1".into(),
+                install, org: Uuid::nil(), conversation: "Cshadow".into(), thread: "1.1".into(),
                 last_event: "Eshadow2".into(), last_message: "1.1".into(), lines: vec![], burst_text: String::new(),
                 speakers: vec![], raw_messages: vec![],
             };
@@ -1027,11 +1061,52 @@ mod tests {
         .await
     }
 
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+    async fn postgres_quiet_set_after_buffering_stops_unasked_replies_to_that_persons_messages()
+    -> anyhow::Result<()> {
+        studio_db::test_util::isolated("chat_ambient_quiet_late", |pool| async move {
+            let (_, install) = super::super::worker::tests::install(&pool).await?;
+            // U1's own top-level burst in C1 is the oldest due burst. In C2, U1 replied last in U2's
+            // Slack thread, so U1's reply is that burst's newest message. U3's burst is a control.
+            for (event, channel, thread, ts, user, text, age) in [
+                ("E1", "C1", "1.1", "1.1", "U1", "quiet person top level", "4 minutes"),
+                ("E2", "C2", "2.2", "2.2", "U2", "other person root", "3 minutes"),
+                ("E3", "C2", "2.2", "2.5", "U1", "quiet person reply", "3 minutes"),
+                ("E4", "C1", "3.3", "3.3", "U3", "control person top level", "2 minutes"),
+            ] {
+                sqlx::query(&format!("INSERT INTO chat_ambient_messages(install_id,event_id,conversation_id,thread_id,message_id,external_user_id,text,received_at) VALUES($1,$2,$3,$4,$5,$6,$7,now()-interval '{age}')"))
+                    .bind(install).bind(event).bind(channel).bind(thread).bind(ts).bind(user).bind(text).execute(&pool).await?;
+            }
+            channels::set_quiet(&pool, install, "U1", true).await?;
+            // U1's own burst is never claimed. U2's thread still is, with U1's reply kept as context
+            // but not as a new message, so a reaction goes on U2's message and never on U1's.
+            let thread = claim(&pool).await?.expect("U2's thread is due");
+            assert_eq!((thread.conversation.as_str(), thread.thread.as_str()), ("C2", "2.2"));
+            assert_eq!((thread.last_event.as_str(), thread.last_message.as_str()), ("E2", "2.2"));
+            assert_eq!(thread.lines, ["(new) Person 1 (not linked): other person root", "Person 2 (not linked): quiet person reply"]);
+            assert!(!thread.burst_text.contains("quiet person"), "{}", thread.burst_text);
+            let control = claim(&pool).await?.expect("U3 is not quiet");
+            assert_eq!((control.conversation.as_str(), control.thread.as_str()), ("C1", "3.3"));
+            assert!(claim(&pool).await?.is_none(), "U1 ran quiet on before the decision");
+            // U1's messages stay stored and settled: turning quiet off does not make them due again.
+            let undecided: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_ambient_messages WHERE decided_at IS NULL")
+                .fetch_one(&pool).await?;
+            assert_eq!(undecided, 0);
+            channels::set_quiet(&pool, install, "U1", false).await?;
+            assert!(claim(&pool).await?.is_none());
+            let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_ambient_messages WHERE external_user_id='U1'")
+                .fetch_one(&pool).await?;
+            assert_eq!(stored, 2);
+            Ok(())
+        })
+        .await
+    }
+
     fn burst_in(org: Uuid, install: Uuid, conversation: &str) -> Burst {
         Burst {
             install,
             org,
-            project: None,
             conversation: conversation.into(),
             thread: "9.9".into(),
             last_event: "EvX".into(),
@@ -1261,11 +1336,11 @@ mod tests {
         let o = "https://studio.test";
         assert_eq!(
             link(&item(Source::Knowledge, "d1"), o, project),
-            format!("{o}/#knowledge&project={project}&doc=d1")
+            format!("{o}/projects/{project}/knowledge/d1")
         );
         assert_eq!(
             link(&item(Source::Thread, "t1"), o, project),
-            format!("{o}/#thread=t1")
+            format!("{o}/threads/t1")
         );
         assert_eq!(
             link(&item(Source::Signals, "i1"), o, project),
@@ -1302,7 +1377,7 @@ mod tests {
                 let sink = sink.clone();
                 async move {
                     sink.lock().unwrap().push(body);
-                    Json(json!({"ok": true, "channel": "C_PLAT", "ts": "100.1"}))
+                    Json(json!({"ok": true, "channel": "C_PLAT", "ts": "100.1", "message": {"thread_ts": "1.1"}}))
                 }
             }),
         );
@@ -1370,11 +1445,10 @@ mod tests {
                     score: 4.0,
                 };
 
-                // Case 1: burst.project is None (chat_installs.project_id IS NULL), resolved = project_b.
+                // Case 1: resolved = project_b.
                 let burst_null = Burst {
                     install: install_id,
                     org,
-                    project: None,
                     conversation: "C_PLAT".into(),
                     thread: "1.1".into(),
                     last_event: "ev-null".into(),
@@ -1402,9 +1476,8 @@ mod tests {
                         .await?;
                 assert!(posted1, "ambient post must not drop when burst.project is None");
 
-                // Case 2: burst.project is project_a, resolved = project_b -> link must use project_b.
+                // Case 2: a second burst in the same channel, resolved = project_b.
                 let burst_diff = Burst {
-                    project: Some(project_a),
                     last_event: "ev-diff".into(),
                     ..burst_null
                 };
@@ -1432,11 +1505,11 @@ mod tests {
                     assert!(posted, "ambient reply ({label}) must be marked posted");
                     let text = recorded_text.expect("recorded post text");
                     assert!(
-                        text.contains(&format!("project={project_b}")),
+                        text.contains(&format!("/projects/{project_b}/knowledge/")),
                         "ambient link ({label}) must point to resolved project {project_b}, got: {text}"
                     );
                     assert!(
-                        !text.contains(&format!("project={project_a}")),
+                        !text.contains(&format!("/projects/{project_a}/knowledge/")),
                         "ambient link ({label}) must not leak legacy default project {project_a}, got: {text}"
                     );
                 }

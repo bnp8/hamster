@@ -111,7 +111,11 @@ sessions, so no Chief turn is interrupted. Activity is a message, a workspace ca
 events that a session produced (Studio copies them every two seconds). Reading is not
 activity: neither Studio's transcript copy itself nor a browser that keeps a conversation
 open. A turn counts as quiet only when it produces no event and makes no callback for five
-minutes, for example one command that runs that long. A workspace that is never quiet
+minutes, for example one command that runs that long. So the owner first asks the agent
+whether a command is running, and again right before it ends the generation, and waits
+for it, at most until 35 minutes after the agent's last call (the agent itself stops a
+command after 30). A process that a command left running does not count, and an agent that
+does not answer, or does not say, holds nothing back. A workspace that is never quiet
 moves after 24 hours on an agent that is no longer the installed one, the limit a
 workspace behind the installed image has; that interrupts the turn in progress. The image's `/usr/local/bin/system-agent` runs
 the delivered agent as its child, so the policies' binary rules still name that path.
@@ -144,11 +148,47 @@ workspace at a time, each once it has been quiet for five minutes, or after 24 h
 it is never quiet. A workspace recorded with an image digest, or with no revision, is
 taken to be at the installed revision.
 
+No agent or binary update replaces a workspace. An update stops the sandbox and starts
+the same one again, with its disk. When that start finds no room in the cluster, or does
+not finish in the gateway's `image_preparation_timeout_seconds`, the owner keeps the
+sandbox and starts it again: at once when room frees while the start is queued,
+otherwise after 5 seconds, doubling to 5 minutes, for as long as it takes. After 90
+seconds, or at the first start that ended, it reports `workspace_start_status` `failed`
+with `capacity` or `provisioning_timeout` and the next attempt, and Studio tells people
+that Chief's workspace waits to start and why. The owner still creates an empty
+workspace in place of the old one when:
+
+- the cluster no longer has the sandbox;
+- the volume behind its disk no longer exists, for 3 minutes;
+- the sandbox fails to start for another cause for 15 minutes, or has failed after three
+  generations ended with an error, and no agent update is under way that could be that
+  cause. After one takeover the next waits 30 minutes, doubling to 4 hours, until a day
+  passes without one.
+
+Each time an empty workspace takes over from one an agent started in, the owner records it
+and alerts (`workspace_replaced_empty`); the second takeover within a day also alerts
+`workspace_replaced_repeatedly`, once. The old disk stays. Only a sandbox this owner
+created and never began to boot (`neverStarted`) is deleted without a copy.
+
+A thread's sandbox that waits to start is kept in the same way
+(`apps/agent/src/sandbox_owner/delivery/start_wait.rs`): while no machine takes it, while
+the gateway refuses the start for a limit of its own, and when the start ends in a timeout.
+After 90 seconds without a machine the owner tells Studio so about once a minute
+(`machine_wait`), and the thread says that it waits for a free machine, without a time.
+After 10 minutes the owner alerts once (`thread_waits_to_start`). A move to Docker or to a
+larger size whose new sandbox waits is no failed copy, and the old sandbox stays. After an
+hour without a machine the move ends (`thread_move_without_a_machine`): the owner deletes the
+new sandbox, starts the old one again with its files, and does not try that kind of move
+again for 24 hours. A thread's sandbox is replaced
+when the cluster no longer has it, when the volume behind its disk no longer exists for 3
+minutes, or when it fails for another cause.
+
 Then the owner uploads the generation's boot: `binding.json` first, the ready marker
 (the generation) last. The entry consumes a boot once the two agree. A boot already
 in `boot/` when the sandbox starts is an earlier generation's upload that no entry
 consumed, so it is discarded before delivery; an upload still in progress is kept. The
-agent's `/internal/minion/health` route reports the binding it loaded. The owner
+agent's `/internal/minion/health` route reports the binding it loaded and, as
+`runningCommands`, how many shell commands are running. The owner
 reports a generation ready only when the binding the entry moved into
 `current/binding.json` is the generation's own; otherwise it clears the unconsumed
 `boot/` and reports the generation lost. Both checks exist for now: thread images
@@ -166,7 +206,7 @@ SYSTEM_SERVICE_IDENTITY_FILE=<private sandbox-owner identity JSON> \
 system-agent minion-owner --runtime <private dir> \
   --sandbox-access <access origin> --workspace <tenant> [--sandbox-access-ca <CA PEM, required for https>] \
   --policy <thread-minion.yaml> --workspace-policy <team-workspace.yaml> \
-  [--model-provider vertex-local] --system-url <studio origin> \
+  [--model-provider <installation provider>] --system-url <studio origin> \
   --ingress-listen <addr:port> --ingress-url <owner ingress origin>
 ```
 
@@ -181,8 +221,12 @@ by `sandboxes/environments/Dockerfile` and carry no agent (see delivery above). 
 `<ingress>/sandboxes/<name>/`; the ingress forwards only requests carrying a Studio
 assertion valid for the current generation. The owner deletes a replaced workspace
 environment once its successor serves only when the successor holds a verified copy
-of its files; any other replaced workspace keeps its disk, stopped, for 7 days. It
-retires finished threads: completed ones once their previews go
+of its files; any other replaced workspace keeps its disk, stopped. After 7 days it is
+reported once (`kept_disks.rs`), and still kept until a person decides: in a notice that
+names it (`workspace_disk_uncopied`), or, when its sandbox is gone or could not be looked
+up, in one summary with the count (`workspace_disk_unchecked`). Neither opens an incident.
+Its entry stays in the owner's record, because it names the disk. Each notice covers the
+installation and comes at most once a day; the owner's journal lists every sandbox. It retires finished threads: completed ones once their previews go
 idle, and stopped ones at once, in any phase. Where the tenant's sandbox quota
 bounds thread sandboxes, Studio hands the owner no start beyond that budget
 (`team_work::capacity`): the thread stays queued until a slot frees, and a new one
@@ -206,8 +250,10 @@ Images contain `/usr/local/share/system-minion/{source,binary}.sha256`.
 Legacy `credentials/<member>/` files are migration inputs, not the storage path
 for new provider connections.
 
-The authored agent uses Vertex through the gateway's configured `vertex-local`
-provider; the workload never receives the provider credential. `policy.yaml` permits the configured model route and denies direct System
+Under `cargo dev` with an installation model (Bedrock or OpenRouter) the authored agent
+reaches it through the owner's relay to the stack's model broker
+(`SYSTEM_AGENT_MODEL_BROKER_URL`); the workload never receives the provider credential.
+Without one, it uses the provider connected in Studio, as on a Standalone install. `policy.yaml` permits the configured model route and denies direct System
 egress. The guest uses its loopback callback relay.
 
 ## Provider connections
@@ -316,10 +362,19 @@ uploads the archive to System as `team.code_checkpoint` parts of at most 1 MiB
 three per thread (migration 0074) and stores the bytes in knowledge object
 storage. Unchanged work is not uploaded again.
 
+With each activation the owner reports where the files on the sandbox's disk come
+from (`disk`): `{"origin":"copied","from":"<sandbox>"}` after a step up in size or a
+move to Docker that copied `/sandbox`, `{"origin":"empty"}` for a new sandbox, or
+`{"origin":"unknown"}` for one that started again after its volume was seen gone. The
+continuation tells the agent exactly that: files kept (the same sandbox), files
+copied, or files gone unless a checkpoint restored them. When Studio cannot know,
+for example because an older owner reports nothing for another sandbox, the text says
+so and tells the agent to look first (`team_work::recovery::Files`).
+
 When a generation activates in a sandbox other than the one the latest
 checkpoint came from, `activate` returns `codeCheckpoint`. The owner fetches each
 part (`thread_code_checkpoint`), checks it, and uploads it to `boot/code/` before
-`ready`. The entry runs `system-agent code-restore` after cloning: it applies the
+`ready`, unless a move copied the files into this sandbox. The entry runs `system-agent code-restore` after cloning: it applies the
 checkpoint only to a pristine clone or an absent `/sandbox/app`, so a restarted
 sandbox, a repeated boot or work done since restore is never overwritten. Commits
 pushed after the checkpoint win over it; the superseded working tree stays in
@@ -343,8 +398,8 @@ again before a continuation is sent, the unsent one is withdrawn
 (`failure_code='superseded'`). The new one reports every recovery since the last
 continuation that was sent or is being sent, across every notice superseded
 since: a file loss or restore is never dropped, and the capture window is the
-worst of them. `team.get`'s `recovery` (its window, checkpoint, `replaces` and
-`filesLost`) reports the same fold, and so does the thread's progress line unless
+worst of them. `team.get`'s `recovery` (its window, checkpoint, `replaces`,
+`filesLost`, `filesCopied` and `filesUnknown`) reports the same fold, and so does the thread's progress line unless
 the work has failed or stays blocked. A
 replacement locks the thread's `team_work` row before the supersede, as
 `team.retry` does before it touches a delivery, so the only lock the supersede
@@ -383,7 +438,10 @@ has no automatic Studio project or Chief workspace. The privileged lifecycle act
 Members talk to Chief with `conversations.create` and `conversations.message`;
 Chief delegates delivery with `create_thread`. A workspace whose agent stops serving
 is recorded `workspace_lost` and booted in place as its next generation; drafts
-restore from checkpoints after replacement.
+restore from checkpoints after replacement. A healthy workspace the owner restarts itself,
+for a new agent, image or grant, is recorded `workspace_restarting` in its journal: its
+files stay. Studio is told of both with the `workspace_lost` action, which ends the
+generation.
 
 When idle sleep is configured, Studio copies bounded transcripts before stopping
 compute. A silent running turn protects its workspace for at most 30 minutes from

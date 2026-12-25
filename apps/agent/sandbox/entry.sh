@@ -112,6 +112,16 @@ set -a
 . "$state/current/minion.env"
 set +a
 export SYSTEM_MINION_CONFIG="$state/current/binding.json"
+# SQLite spills a large checkpoint or a large write's statement journal to a temp file,
+# even when its database is writable. Its default /var/tmp is outside the sandbox's
+# writable paths, so the write fails with "unable to open database file" and the agent's
+# workflow store cannot finish a turn step. This is the only place SQLITE_TMPDIR is set.
+# sqlite:begin
+SQLITE_TMPDIR=/sandbox/.adam/sqlite-tmp
+mkdir -p "$SQLITE_TMPDIR"
+chmod 700 "$SQLITE_TMPDIR"
+export SQLITE_TMPDIR
+# sqlite:end
 # Recovery uses the same repository authorization as a regular checkout.
 "$agent" system-relay &
 relay_pid=$!
@@ -198,15 +208,26 @@ SYSTEM_AGENT_INTERNAL_SECRET=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \
 SYSTEM_AGENT_PROFILE=${SYSTEM_AGENT_PROFILE:-local}
 # Native calls keep Studio model budgets for local providers too.
 SYSTEM_AGENT_NATIVE_BUDGETS=${SYSTEM_AGENT_NATIVE_BUDGETS:-1}
-# The model profile the definitions were compiled with.
+# The AWS owner can select the broker's Particle-1 binding. Keep that exact
+# relay selection when starting a sandbox from its shared Bedrock bundle.
+relay_particle=0
+if [ "${SYSTEM_AGENT_MODEL_BROKER_RELAY:-}" = 1 ] &&
+   [ "${SYSTEM_AGENT_MODEL_PROVIDER:-}" = openrouter ] &&
+   [ "${SYSTEM_AGENT_MODEL_ID:-}" = particle-ai/particle-1 ]; then
+  relay_particle=1
+fi
 . "$bundle/model.env"
+if [ "$relay_particle" = 1 ] && [ "$SYSTEM_AGENT_MODEL_PROVIDER" = bedrock ]; then
+  SYSTEM_AGENT_MODEL_PROVIDER=openrouter
+  SYSTEM_AGENT_MODEL_ID=particle-ai/particle-1
+fi
 SYSTEM_AGENT_SANDBOX_BACKEND=process
 ADAM_FROZEN_ARTIFACTS=1
 # Preserve the operator-reviewed list supplied by the lifecycle owner.
 ADAM_COMPATIBLE_DEPLOYMENTS_JSON="${ADAM_COMPATIBLE_DEPLOYMENTS_JSON-[]}"
 export SYSTEM_AGENT_INTERNAL_SECRET SYSTEM_AGENT_PROFILE SYSTEM_AGENT_NATIVE_BUDGETS \
   SYSTEM_AGENT_MODEL_PROVIDER SYSTEM_AGENT_MODEL_ID SYSTEM_AGENT_SANDBOX_BACKEND \
-  ADAM_FROZEN_ARTIFACTS ADAM_COMPATIBLE_DEPLOYMENTS_JSON
+  ADAM_FROZEN_ARTIFACTS ADAM_COMPATIBLE_DEPLOYMENTS_JSON SQLITE_TMPDIR
 mark env_before_serve
 # run:begin
 # The agent writes why it cannot start to SYSTEM_AGENT_START_FAILURE. When it stops, its

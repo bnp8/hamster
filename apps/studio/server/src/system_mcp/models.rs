@@ -1,5 +1,5 @@
-//! `models`: what Settings > Models shows and changes, the model each job (Default, Discovery,
-//! Delivery, Decisions) runs on, through the same Studio code under the member's own role. Only an
+//! `models`: what Settings → Personal → Inference / Instance → Inference (Models tab) shows and changes, the model each job (Default, Discovery,
+//! Decisions) runs on; a delivery runs on the Discovery model, through the same Studio code under the member's own role. Only an
 //! installation administrator changes the instance's defaults; every member changes their own.
 use crate::{
     AppState,
@@ -25,7 +25,15 @@ pub(super) async fn execute(
     let member = grant.actor_id;
     let admin = crate::auth::identity::installation_administrator(&state.pool, member).await?;
     match operation {
-        SETTINGS => provider_models::settings_for(state, member, admin).await,
+        // The page names administrators across every organization the member belongs to, which
+        // reach beyond this connection's organization, so they stay with the person.
+        SETTINGS => {
+            let mut settings = provider_models::settings_for(state, member, admin).await?;
+            if let Some(settings) = settings.as_object_mut() {
+                settings.remove("administrators");
+            }
+            Ok(settings)
+        }
         CATALOG => provider_models::catalog_for(state, member, id(args, "connectionId")?).await,
         SAVE | CLEAR => {
             let save = operation == SAVE;
@@ -44,7 +52,7 @@ pub(super) async fn execute(
             ) || !matches!(args["scope"].as_str(), Some("personal" | "instance"))
             {
                 return Err(AppError::Invalid(
-                    "Use models/defaults/<job> with job system, discovery, delivery or decisions, and ?scope=personal or ?scope=instance (decisions: only instance).".into(),
+                    "Use models/defaults/<job> with job system, discovery or decisions, and ?scope=personal or ?scope=instance (decisions: only instance). Delivery runs on the Discovery model.".into(),
                 ));
             }
             let input = Save {

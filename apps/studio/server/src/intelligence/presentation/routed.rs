@@ -3,7 +3,7 @@
 //! session together. The agent runtime resolves a whole batch on its first response and marks
 //! the rest "ignored", so a batch that includes a teammate's question is sent once, complete.
 use super::*;
-use crate::intelligence::outreach;
+use crate::{agent_access, intelligence::outreach};
 
 /// The respondent's context for a question routed from a private Chief conversation: the
 /// respondent's own membership and policy revision, with the conversation as the target but no
@@ -21,22 +21,44 @@ pub(super) async fn private_respondent_context(
 }
 
 /// The other questions still pending in `row`'s batch.
-async fn siblings(conn: &mut sqlx::PgConnection, row: &PgRow) -> AppResult<Vec<PgRow>> {
-    Ok(sqlx::query("SELECT * FROM intelligence_native_inputs WHERE conversation_id=$1 AND session_id=$2 AND input_event_id=$3 AND id<>$4 AND state='pending' FOR UPDATE")
-        .bind(row.get::<Uuid, _>("conversation_id")).bind(row.get::<String, _>("session_id")).bind(row.get::<String, _>("input_event_id")).bind(row.get::<Uuid, _>("id"))
-        .fetch_all(&mut *conn).await?)
+async fn siblings_with_lock(
+    conn: &mut sqlx::PgConnection,
+    row: &PgRow,
+    for_update: bool,
+) -> AppResult<Vec<PgRow>> {
+    let sql = if for_update {
+        "SELECT * FROM intelligence_native_inputs WHERE conversation_id=$1 AND session_id=$2 AND input_event_id=$3 AND id<>$4 AND state='pending' ORDER BY id FOR UPDATE"
+    } else {
+        "SELECT * FROM intelligence_native_inputs WHERE conversation_id=$1 AND session_id=$2 AND input_event_id=$3 AND id<>$4 AND state='pending' ORDER BY id"
+    };
+    Ok(sqlx::query(sql)
+        .bind(row.get::<Uuid, _>("conversation_id"))
+        .bind(row.get::<String, _>("session_id"))
+        .bind(row.get::<String, _>("input_event_id"))
+        .bind(row.get::<Uuid, _>("id"))
+        .fetch_all(&mut *conn)
+        .await?)
 }
 
-/// Whether an unanswered question in `row`'s batch can still be answered: the asker's own, or
-/// a teammate's on a live route. Only batches that include a private teammate route wait;
-/// any other batch keeps the runtime's usual first-answer behaviour.
+/// The other questions still pending in `row`'s batch, locked in deterministic `id` order.
+async fn siblings(conn: &mut sqlx::PgConnection, row: &PgRow) -> AppResult<Vec<PgRow>> {
+    siblings_with_lock(conn, row, true).await
+}
+
+/// Whether an unanswered question in `row`'s batch can still be answered: another open question
+/// for the same respondent in this batch, or a teammate's on a live private route. Non-question
+/// batches without a private route keep the runtime's usual first-answer behaviour.
 async fn waiting_in(
     state: &AppState,
     conn: &mut sqlx::PgConnection,
     row: &PgRow,
+    for_update: bool,
 ) -> AppResult<bool> {
-    let siblings = siblings(conn, row).await?;
-    let mut routed = outreach::names_private_route(conn, &row.get("native_request")).await?;
+    let siblings = siblings_with_lock(conn, row, for_update).await?;
+    let row_request: Value = row.get("native_request");
+    let row_is_question = row_request["kind"] == "question";
+    let row_respondent: Uuid = row.get("respondent_id");
+    let mut routed = outreach::names_private_route(conn, &row_request).await?;
     let mut open = Vec::new();
     for sibling in &siblings {
         let request: Value = sibling.get("native_request");
@@ -46,6 +68,13 @@ async fn waiting_in(
             .get::<Option<String>, _>("reply_operation_id")
             .is_none()
         {
+            if row_is_question
+                && !private
+                && request["kind"] == "question"
+                && sibling.get::<Uuid, _>("respondent_id") == row_respondent
+            {
+                return Ok(true);
+            }
             open.push((sibling.get::<Uuid, _>("id"), private));
         }
     }
@@ -63,7 +92,20 @@ async fn waiting_in(
 /// While another question in the batch can still be answered, an answer is held.
 pub(super) async fn batch_waiting(state: &AppState, row: &PgRow) -> AppResult<bool> {
     let mut tx = state.pool.begin().await?;
-    let waiting = waiting_in(state, &mut tx, row).await?;
+    let waiting = waiting_in(state, &mut tx, row, true).await?;
+    tx.commit().await?;
+    Ok(waiting)
+}
+
+/// Whether `row` is an already-frozen pending answer held for an open sibling in its batch.
+pub(super) async fn is_held(state: &AppState, row: &PgRow) -> AppResult<bool> {
+    if row.get::<String, _>("state") != "pending"
+        || row.get::<Option<String>, _>("reply_operation_id").is_none()
+    {
+        return Ok(false);
+    }
+    let mut tx = state.pool.begin().await?;
+    let waiting = waiting_in(state, &mut tx, row, false).await?;
     tx.commit().await?;
     Ok(waiting)
 }
@@ -74,18 +116,31 @@ pub(super) async fn batch_waiting(state: &AppState, row: &PgRow) -> AppResult<bo
 pub(super) struct Batch {
     pub responses: Vec<Value>,
     pub ids: Vec<Uuid>,
+    /// Chief's own questions answered by someone other than their turn's sender: who, and the
+    /// question.
+    pub answered: Vec<(Uuid, Value)>,
     pub asker_grant: Option<Option<Uuid>>,
 }
 
 pub(super) async fn held_batch(
     state: &AppState,
     tx: &mut sqlx::PgConnection,
+    conversation: &conversations::Conversation,
     row: &PgRow,
     response: &Value,
 ) -> AppResult<Batch> {
+    let by_another = |row: &PgRow| -> Option<(Uuid, Value)> {
+        let request: Value = row.get("native_request");
+        let by = row
+            .get::<Option<Uuid>, _>("replied_by")
+            .filter(|by| *by != row.get::<Uuid, _>("respondent_id"))?;
+        super::super::runtime_limits::ordinary_question(conversation, &request)
+            .then_some((by, request))
+    };
     let mut batch = Batch {
         responses: vec![response.clone()],
         ids: vec![row.get("id")],
+        answered: by_another(row).into_iter().collect(),
         asker_grant: outreach::private_asker_grant(tx, &row.get("native_request")).await?,
     };
     for sibling in siblings(tx, row).await? {
@@ -105,21 +160,31 @@ pub(super) async fn held_batch(
             &value,
         )?);
         batch.ids.push(id);
+        batch.answered.extend(by_another(&sibling));
     }
     Ok(batch)
 }
 
-/// Answers held behind a teammate route that lapsed unanswered: once nothing else in their
-/// batch can be answered, they are sent, each as its replier. Runs on reads, and only finds
-/// work when such a batch exists.
+/// Saved answers that nothing else will send, each sent as its replier. Runs on live reads, and
+/// only finds work when there is such an answer:
+/// - answers held behind a teammate route that lapsed unanswered, once nothing else in their
+///   batch can be answered;
+/// - an answer whose send was interrupted ([`unfinished`]), with the answers held for it. The
+///   read does not wait for these.
+///
+/// A question whose answer was refused before Studio ended such questions ends now instead.
 pub(super) async fn flush_held(
     state: &AppState,
     conversation: &conversations::Conversation,
 ) -> AppResult<()> {
+    if let Some(session) = conversation.session.as_deref() {
+        questions::end_refused(&state.pool, conversation.id, session).await?;
+    }
     // Held answers in a batch where a routed teammate question is still unanswered.
-    let rows = sqlx::query("SELECT i.* FROM intelligence_native_inputs i WHERE i.conversation_id=$1 AND i.session_id=$2 AND i.state='pending' AND i.reply_operation_id IS NOT NULL AND EXISTS(SELECT 1 FROM intelligence_native_inputs s WHERE s.conversation_id=i.conversation_id AND s.session_id=i.session_id AND s.input_event_id=i.input_event_id AND s.id<>i.id AND s.state='pending' AND s.reply_operation_id IS NULL AND s.native_request->'action'->'input' ? 'teammateRouteId') ORDER BY i.created_at LIMIT 20")
+    let held = sqlx::query("SELECT i.* FROM intelligence_native_inputs i WHERE i.conversation_id=$1 AND i.session_id=$2 AND i.state='pending' AND i.reply_operation_id IS NOT NULL AND EXISTS(SELECT 1 FROM intelligence_native_inputs s WHERE s.conversation_id=i.conversation_id AND s.session_id=i.session_id AND s.input_event_id=i.input_event_id AND s.id<>i.id AND s.state='pending' AND s.reply_operation_id IS NULL AND s.native_request->'action'->'input' ? 'teammateRouteId') ORDER BY i.created_at LIMIT 20")
         .bind(conversation.id).bind(&conversation.session).fetch_all(&state.pool).await?;
-    if rows.is_empty() {
+    let unfinished = unfinished(state, conversation).await?;
+    if held.is_empty() && unfinished.is_empty() {
         return Ok(());
     }
     let creator: Uuid =
@@ -127,30 +192,200 @@ pub(super) async fn flush_held(
             .bind(conversation.id)
             .fetch_one(&state.pool)
             .await?;
-    for row in rows {
-        if batch_waiting(state, &row).await? {
-            continue;
-        }
-        let replier: Uuid = row.get("replied_by");
-        let mut context = if replier == creator {
-            browser_context(state, replier, conversation.org, Some(conversation.id)).await?
-        } else {
-            private_respondent_context(state, replier, conversation).await?
-        };
-        context.conversation_id = Some(conversation.id);
-        let response = native_response(
-            &row.get("native_request"),
-            &row.get::<String, _>("input_request_id"),
-            &row.get::<Value, _>("reply_value"),
-        )?;
-        let operation: String = row.get("reply_operation_id");
-        if let Err(error) =
-            dispatch_reply(state, &context, conversation, &row, &operation, &response).await
+    for row in &held {
+        if !batch_waiting(state, row).await?
+            && let Err(failure) = send_saved(state, conversation, creator, row).await
         {
-            tracing::warn!(input = %row.get::<Uuid, _>("id"), %error, "held teammate answer not sent");
+            not_sent(row, &failure.error);
         }
     }
+    if !unfinished.is_empty() {
+        // The agent may take over a minute, and nobody who opens the conversation waits for it.
+        let (state, conversation) = (state.clone(), conversation.clone());
+        tokio::spawn(async move {
+            for row in &unfinished {
+                if let Err(error) = finish_send(&state, &conversation, creator, row).await {
+                    not_sent(row, &error);
+                }
+            }
+        });
+    }
     Ok(())
+}
+
+fn not_sent(row: &PgRow, error: &AppError) {
+    let input: Uuid = row.get("id");
+    if matches!(error, AppError::TooMany(_)) {
+        tracing::debug!(%input, "saved answer waits for a later read: others are being sent");
+    } else {
+        tracing::warn!(%input, %error, "saved answer not sent");
+    }
+}
+
+/// Answers whose send ended without an outcome: the person closed the page, or Studio stopped,
+/// so nobody was told to try again. Also an answer whose outcome is unknown: the question takes
+/// no other answer, so the conversation goes on only with this one. It gets half a minute first,
+/// while its person may be trying again. The agent takes each delivery once, so sending it again
+/// is safe.
+async fn unfinished(
+    state: &AppState,
+    conversation: &conversations::Conversation,
+) -> AppResult<Vec<PgRow>> {
+    Ok(sqlx::query("SELECT i.* FROM intelligence_native_inputs i JOIN backend_operations o ON o.org_id=i.org_id AND o.actor_id=i.replied_by AND o.operation_id=i.reply_operation_id WHERE i.conversation_id=$1 AND i.session_id=$2 AND i.state='pending' AND o.action='agent_input' AND ((o.state='dispatching' AND o.lease_until<=now()) OR (o.state='unknown' AND o.updated_at<=now()-interval '30 seconds')) ORDER BY i.created_at LIMIT 20")
+        .bind(conversation.id).bind(&conversation.session).fetch_all(&state.pool).await?)
+}
+
+/// Sends an [`unfinished`] answer and records its outcome. A failure that decides nothing
+/// leaves the operation to lapse, so a later read tries again. A final one ends the question.
+async fn finish_send(
+    state: &AppState,
+    conversation: &conversations::Conversation,
+    creator: Uuid,
+    row: &PgRow,
+) -> AppResult<()> {
+    if batch_waiting(state, row).await? {
+        return Ok(());
+    }
+    let (replier, operation): (Uuid, String) =
+        (row.get("replied_by"), row.get("reply_operation_id"));
+    let Some(lease) = operations::take_over(state, conversation.org, replier, &operation).await?
+    else {
+        return Ok(());
+    };
+    let result = send_saved(state, conversation, creator, row).await;
+    let decided = match &result {
+        Ok(_) => true,
+        Err(failure) => failure.is_final(),
+    };
+    if let Err(failure) = &result {
+        end_if_final(state, row, failure).await?;
+    }
+    let result = result.map_err(|failure| failure.error);
+    // Its Slack card then names the answer and who gave it.
+    if result.is_ok()
+        && let Err(error) =
+            crate::chat::prompts::answered_outside_slack(state, conversation.id).await
+    {
+        tracing::warn!(conversation=%conversation.id, %error, "Slack question card not updated");
+    }
+    if decided {
+        operations::finish(
+            state,
+            conversation.org,
+            replier,
+            &operation,
+            &lease,
+            &result,
+        )
+        .await?;
+    }
+    result.map(|_| ())
+}
+
+/// The state a saved answer is sent in: over the connection it was given over, never over that
+/// of the person whose read sends it. An answer without a record is sent as before.
+async fn given_over(
+    state: &AppState,
+    conversation: &conversations::Conversation,
+    replier: Uuid,
+    operation: &str,
+) -> AppResult<AppState> {
+    let recorded =
+        operations::recorded_connection(state, conversation.org, replier, operation).await?;
+    let Some(connection) = recorded else {
+        return Ok(state.clone());
+    };
+    let page = AppState {
+        authz: std::sync::Arc::new(state.authz.across_projects()),
+        ..state.clone()
+    };
+    let Some(connection) = connection else {
+        return Ok(page);
+    };
+    let project = match conversation.project {
+        Some(project) => project,
+        None => sqlx::query_scalar("SELECT project_id FROM agent_connections WHERE id=$1")
+            .bind(connection)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or(AppError::Forbidden)?,
+    };
+    let grant =
+        agent_access::active_grant_for_chat_link(&page, connection, project, conversation.id)
+            .await?;
+    if grant.actor_id != replier || grant.org_id != conversation.org {
+        return Err(AppError::Forbidden);
+    }
+    Ok(AppState {
+        authz: std::sync::Arc::new(page.authz.within_project(
+            grant.org_id,
+            grant.project_id,
+            grant.id,
+        )),
+        ..page
+    })
+}
+
+/// Sends the answer saved in `row` with its replier's access of today. When the agent refuses it
+/// because its session ended, Studio ends the session too, as for an answer given now.
+async fn send_saved(
+    state: &AppState,
+    conversation: &conversations::Conversation,
+    creator: Uuid,
+    row: &PgRow,
+) -> Result<Value, DispatchFailure> {
+    let replier: Uuid = row.get("replied_by");
+    let operation: String = row.get("reply_operation_id");
+    let state = &given_over(state, conversation, replier, &operation).await?;
+    let request: Value = row.get("native_request");
+    let mut held = conversation.clone();
+    held.reader = false;
+    held.steers = false;
+    let mut context = if conversation.thread.is_some() {
+        // A member of the thread answered it there.
+        held = conversations::authorized(state, replier, conversation.id, "comment").await?;
+        input_context(state, replier, &held, false).await?
+    } else if replier == creator {
+        browser_context(state, replier, conversation.org, Some(conversation.id)).await?
+    } else if super::super::runtime_limits::ordinary_question(conversation, &request) {
+        // Another member of the shared conversation answered Chief's own question.
+        held.reader = true;
+        let steers = conversations::readers::steers(
+            state,
+            replier,
+            conversation.org,
+            conversation.id,
+            conversation.project,
+        )
+        .await?;
+        // Slack failed, which says nothing about the person: a later read tries again.
+        if steers == Err(conversations::readers::Refusal::ChannelUnverified) {
+            return Err(
+                AppError::Unavailable("Slack channel members are unavailable.".into()).into(),
+            );
+        }
+        held.steers = steers.is_ok();
+        input_context(state, replier, conversation, true).await?
+    } else {
+        private_respondent_context(state, replier, conversation).await?
+    };
+    context.conversation_id = Some(conversation.id);
+    let response = native_response(
+        &request,
+        &row.get::<String, _>("input_request_id"),
+        &row.get::<Value, _>("reply_value"),
+    )?;
+    let result = dispatch_reply(state, &context, &held, row, &operation, &response).await;
+    if matches!(
+        &result,
+        Err(DispatchFailure {
+            error: AppError::AnswerSessionEnded,
+            ..
+        })
+    ) {
+        end_refused_session(state, &held, replier).await?;
+    }
+    result
 }
 
 /// The asker's private conversation as the routed teammate `actor` sees it: the conversation

@@ -15,8 +15,13 @@ use tokio::sync::mpsc;
 type ScopeKey = (String, String, String, String, Option<String>);
 
 enum Message {
-    Span { client: StudioClient, span: Value },
-    Flush { ack: std_mpsc::SyncSender<()> },
+    Span {
+        client: Box<StudioClient>,
+        span: Value,
+    },
+    Flush {
+        ack: std_mpsc::SyncSender<()>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -35,10 +40,7 @@ pub(super) struct TelemetryBatcher {
 }
 
 impl TelemetryBatcher {
-    pub(super) fn spawn(
-        handle: &tokio::runtime::Handle,
-        config: BatchConfig,
-    ) -> Self {
+    pub(super) fn spawn(handle: &tokio::runtime::Handle, config: BatchConfig) -> Self {
         let (sender, receiver) = mpsc::channel::<Message>(config.capacity);
         let pending = Arc::new(AtomicUsize::new(0));
         let worker_pending = pending.clone();
@@ -55,7 +57,10 @@ impl TelemetryBatcher {
         self.pending.fetch_add(1, Ordering::AcqRel);
         if self
             .sender
-            .try_send(Message::Span { client, span })
+            .try_send(Message::Span {
+                client: Box::new(client),
+                span,
+            })
             .is_err()
         {
             self.pending.fetch_sub(1, Ordering::AcqRel);
@@ -114,9 +119,7 @@ impl TelemetryBatcher {
         }
         let wait = || ack_rx.recv_timeout(timeout).is_ok();
         match tokio::runtime::Handle::try_current() {
-            Ok(handle)
-                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
-            {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(wait)
             }
             Ok(_) => self.pending() == 0,
@@ -205,13 +208,7 @@ async fn run_worker(
             match tokio::time::timeout(config.flush_interval, receiver.recv()).await {
                 Ok(msg) => msg,
                 Err(_) => {
-                    flush_batches(
-                        buffer.drain_all(),
-                        &pending,
-                        config,
-                        &mut batch_supported,
-                    )
-                    .await;
+                    flush_batches(buffer.drain_all(), &pending, config, &mut batch_supported).await;
                     continue;
                 }
             }
@@ -219,7 +216,7 @@ async fn run_worker(
 
         match next {
             Some(Message::Span { client, span }) => {
-                let key = buffer.push(client, span);
+                let key = buffer.push(*client, span);
                 if buffer.len_for(&key) >= config.max_batch_size
                     && let Some(batch) = buffer.take_key(&key)
                 {
@@ -229,7 +226,7 @@ async fn run_worker(
                 loop {
                     match receiver.try_recv() {
                         Ok(Message::Span { client, span }) => {
-                            let key = buffer.push(client, span);
+                            let key = buffer.push(*client, span);
                             if buffer.len_for(&key) >= config.max_batch_size
                                 && let Some(batch) = buffer.take_key(&key)
                             {
@@ -254,7 +251,7 @@ async fn run_worker(
                 while let Ok(msg) = receiver.try_recv() {
                     match msg {
                         Message::Span { client, span } => {
-                            buffer.push(client, span);
+                            buffer.push(*client, span);
                         }
                         Message::Flush { ack: extra } => {
                             flush_batches(
@@ -268,23 +265,11 @@ async fn run_worker(
                         }
                     }
                 }
-                flush_batches(
-                    buffer.drain_all(),
-                    &pending,
-                    config,
-                    &mut batch_supported,
-                )
-                .await;
+                flush_batches(buffer.drain_all(), &pending, config, &mut batch_supported).await;
                 let _ = ack.try_send(());
             }
             None => {
-                flush_batches(
-                    buffer.drain_all(),
-                    &pending,
-                    config,
-                    &mut batch_supported,
-                )
-                .await;
+                flush_batches(buffer.drain_all(), &pending, config, &mut batch_supported).await;
                 break;
             }
         }
@@ -379,7 +364,7 @@ async fn send_single(client: &StudioClient, config: BatchConfig, span: Value) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use wiremock::{
@@ -387,10 +372,12 @@ mod tests {
         matchers::{method, path},
     };
 
-    const OPS_PATH: &str = "/internal/agent/conversations/conversation/operations";
+    pub(in crate::telemetry) const OPS_PATH: &str =
+        "/internal/agent/conversations/conversation/operations";
 
     /// `StudioEnvironment::start` mutates process-wide env vars; serialize tests that use it.
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(in crate::telemetry) static ENV_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     async fn batches_burst_of_spans_off_critical_path_and_flushes_cleanly() {
@@ -410,9 +397,7 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::AcqRel);
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 assert_eq!(body["capability"], "telemetry.agent");
-                let count = body["arguments"]["spans"]
-                    .as_array()
-                    .map_or(1, Vec::len);
+                let count = body["arguments"]["spans"].as_array().map_or(1, Vec::len);
                 self.spans.fetch_add(count, Ordering::AcqRel);
                 ResponseTemplate::new(200)
                     .set_delay(Duration::from_millis(15))
@@ -499,8 +484,7 @@ mod tests {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 if body["arguments"].get("spans").is_some() {
                     self.rejected_batches.fetch_add(1, Ordering::AcqRel);
-                    return ResponseTemplate::new(403)
-                        .set_body_json(json!({"error": "Forbidden"}));
+                    return ResponseTemplate::new(403).set_body_json(json!({"error": "Forbidden"}));
                 }
                 self.accepted.fetch_add(1, Ordering::AcqRel);
                 ResponseTemplate::new(200).set_body_json(json!({"accepted": true}))

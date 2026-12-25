@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Import retained managed-build artifacts into the native System assembler.
 
-The operator pins a controller receipt's SHA256 in the assembly inputs. This
+The operator pins a controller receipt's digest in the assembly inputs. This
 command verifies that receipt, its accepted source and required checks, then
 copies or extracts the measured output for Linux AMD64, Linux ARM64, or macOS
 ARM64. It verifies native executable headers and never invokes a compiler.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 from pathlib import Path, PurePosixPath
@@ -205,7 +206,7 @@ def agent_payload(plan, root, source, inputs):
                    'sourceCommit': commit, 'sourceTree': git('rev-parse', 'HEAD^{tree}')})
 
 
-def identity_runtime(plan, root, metadata, archive, source, version, inputs):
+def identity_runtime(plan, root, metadata, archive, source, version, inputs, *, source_identity=None):
     producer.require(metadata.get('schema_version') == 1 and metadata.get('component') == 'zitadel'
                      and metadata.get('loopbackOnly') is True
                      and metadata.get('platform') == PLATFORMS[(plan['platform']['os'], plan['platform']['architecture'])]
@@ -213,6 +214,16 @@ def identity_runtime(plan, root, metadata, archive, source, version, inputs):
                      and metadata.get('sha256') == producer.sha(archive)
                      and metadata.get('bytes') == archive.stat().st_size,
                      'Identity archive does not match its owning build metadata')
+    build_version = metadata.get('version')
+    if build_version is not None:
+        producer.require(version in (None, build_version) and source_identity is not None
+                         and metadata.get('sourceCommit') == plan['components']['zitadel']['sourceCommit']
+                         and metadata.get('sourceTree') == source_identity['tree_sha']
+                         and metadata.get('sharedPort') is True
+                         and all(re.fullmatch('[a-f0-9]{64}', metadata.get(key, ''))
+                                 for key in ('listenerPatchSha256', 'sharedPortPatchSha256')),
+                         'Identity native metadata differs from the verified build source')
+        version = build_version
     producer.require(source is not None and source.resolve() == source and source.is_dir()
                      and isinstance(version, str) and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?', version),
                      'Identity assembly requires the accepted System source and explicit version')
@@ -236,15 +247,30 @@ def identity_runtime(plan, root, metadata, archive, source, version, inputs):
     producer.require((root / 'bin/identity-pin.json').is_file(), 'Identity runtime must carry the pin its launcher reads')
     producer.put(root / 'identity-build.json', {
         'version': version, 'upstreamCommit': plan['components']['zitadel']['sourceCommit'],
-        'loopbackOnly': True, 'platform': plan['platform'],
-        'binarySha256': producer.sha(root / 'bin/zitadel')})
+        'loopbackOnly': True, 'platform': {'os': plan['platform']['os'],
+            'architecture': 'amd64' if plan['platform']['architecture'] == 'x86_64' else plan['platform']['architecture']},
+        'binarySha256': producer.sha(root / 'bin/zitadel'),
+        **({key: metadata[key] for key in ('sourceTree', 'sharedPort', 'listenerPatchSha256', 'sharedPortPatchSha256')}
+           if build_version is not None else {})})
 
 
 def import_component(plan, name, receipt_path, receipt_sha256, artifact_directory, artifact_name, output,
-                     *, system_source=None, identity_version=None):
+                     *, system_source=None, identity_version=None, runtime_images=None):
+    producer.require(runtime_images is None or name == 'openshell', 'Runtime image bundle belongs only to OpenShell')
     regular(receipt_path, 8 * 1024**2)
-    producer.require(re.fullmatch('[a-f0-9]{64}', receipt_sha256) is not None
-                     and producer.sha(receipt_path) == receipt_sha256, 'Controller receipt SHA256 differs')
+    registered = len(receipt_sha256) == 96
+    receipt_digest = receipt_sha256
+    algorithm = 'sha384' if registered else 'sha256'
+    width = 96 if registered else 64
+
+    def digest(path):
+        if not registered:
+            return producer.sha(path)
+        with path.open('rb') as data:
+            return hashlib.file_digest(data, 'sha384').hexdigest()
+
+    producer.require(re.fullmatch('[a-f0-9]{%d}' % width, receipt_sha256) is not None
+                     and digest(receipt_path) == receipt_sha256, f'Controller receipt {algorithm.upper()} differs')
     receipt = json.loads(receipt_path.read_bytes())
     build, result = receipt['build'], receipt['result']
     source, configuration = build['source'], build['configuration']
@@ -258,12 +284,16 @@ def import_component(plan, name, receipt_path, receipt_sha256, artifact_director
     checks = result['outcome']['checks']
     producer.require(len(checks) == len(configuration['required_checks'])
                      and {row['name'] for row in checks} == set(configuration['required_checks'])
-                     and all(row['passed'] is True and re.fullmatch('[a-f0-9]{64}', row['evidence_sha256']) for row in checks),
+                     and all(row['passed'] is True and re.fullmatch('[a-f0-9]{%d}' % width, row.get('evidence_' + algorithm, '')) for row in checks),
                      'Managed build lacks required check evidence')
     rows = result['outcome']['artifacts']
     producer.require(len({row['name'] for row in rows}) == len(rows), 'Duplicate managed artifact')
     artifacts = {row['name']: row for row in rows}
-    inputs = [{'path': str(receipt_path.resolve()), 'sha256': receipt_sha256, 'bytes': receipt_path.stat().st_size,
+    # Preserve the installer catalog fields after verification. They are never
+    # used to authenticate a registered runner's receipt or artifact.
+    catalog_receipt = producer.sha(receipt_path) if registered else receipt_digest
+    inputs = [{'path': str(receipt_path.resolve()), 'sha256': catalog_receipt,
+               **({'sha384': receipt_digest} if registered else {}), 'bytes': receipt_path.stat().st_size,
                'sourceCommit': source['commit_sha'], 'sourceTree': source['tree_sha'], 'buildId': build['id']}]
 
     def measured(selected):
@@ -272,9 +302,10 @@ def import_component(plan, name, receipt_path, receipt_sha256, artifact_director
         path = artifact_directory / selected
         regular(path, MAX_ARTIFACT)
         row = artifacts[selected]
-        producer.require(path.stat().st_size == row['size'] and producer.sha(path) == row['sha256'],
+        producer.require(path.stat().st_size == row['size'] and digest(path) == row.get(algorithm),
                          'Retained artifact differs from controller receipt')
-        inputs.append({'path': str(path.resolve()), 'sha256': row['sha256'], 'bytes': row['size']})
+        inputs.append({'path': str(path.resolve()), 'sha256': producer.sha(path) if registered else row['sha256'],
+                       **({'sha384': row['sha384']} if registered else {}), 'bytes': row['size']})
         return path
 
     producer.require(not output.exists() and not output.with_suffix('.provenance.json').exists()
@@ -306,6 +337,11 @@ def import_component(plan, name, receipt_path, receipt_sha256, artifact_director
                     drivers.append((executable, measured(driver_name)))
                     inputs[-1].update(role=executable.removeprefix('openshell-'), asset=driver_name)
                 normalize_openshell(root, gateway, drivers)
+                if runtime_images is not None:
+                    runtime_spec = importlib.util.spec_from_file_location('managed_local_runtime_images', Path(__file__).with_name('native-runtime-images.py'))
+                    runtime = importlib.util.module_from_spec(runtime_spec)
+                    runtime_spec.loader.exec_module(runtime)
+                    inputs.append(runtime.attach(root, runtime_images, platform))
         else:
             producer.require(name == 'releases' and artifact_name == 'releases', 'Expected a native component archive')
             (root / 'bin').mkdir()
@@ -317,7 +353,7 @@ def import_component(plan, name, receipt_path, receipt_sha256, artifact_director
         producer.require((root / 'LICENSE').is_file(), 'Component license is missing')
         if name == 'zitadel':
             metadata = json.loads(measured('component.json').read_bytes())
-            identity_runtime(plan, root, metadata, artifact, system_source, identity_version, inputs)
+            identity_runtime(plan, root, metadata, artifact, system_source, identity_version, inputs, source_identity=source)
         provenance = Path(temporary) / 'provenance.json'
         clear_inherited_setgid(root)
         record_payload(plan, name, root, provenance, inputs)
@@ -327,10 +363,12 @@ def import_component(plan, name, receipt_path, receipt_sha256, artifact_director
                              'CLI assembly requires exactly the helper and its license')
             row = artifacts[artifact_name]
             cli = {'sourceCommit': source['commit_sha'], 'sourceTree': source['tree_sha'],
-                   'managedReceiptSha256': receipt_sha256,
+                   'managedReceiptSha256': catalog_receipt,
+                   **({'managedReceiptSha384': receipt_digest} if registered else {}),
                    'artifacts': {'system-helper': {
                        'sourceCommit': source['commit_sha'], 'platform': platform,
-                       'archive': str(artifact.resolve()), 'sha256': row['sha256'], 'bytes': row['size'],
+                       'archive': str(artifact.resolve()), 'sha256': producer.sha(artifact) if registered else row['sha256'],
+                       **({'sha384': row['sha384']} if registered else {}), 'bytes': row['size'],
                        'members': {key: {field: value[field] for field in ('sha256', 'bytes')}
                                    for key, value in inventory.items()}}}}
         root.rename(output)
@@ -346,10 +384,11 @@ def main():
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--system-source', type=Path, help='Accepted clean System checkout for Agent verification or identity runtime helpers')
     parser.add_argument('--identity-version', help='Selected identity component version; does not rebuild the binary')
+    parser.add_argument('--runtime-images', type=Path, help='Verified retained local runtime bundle for OpenShell')
     args = parser.parse_args()
     import_component(producer.load(args.plan), args.component, Path(args.receipt), args.receipt_sha256,
                      Path(args.artifacts), args.artifact_name, Path(args.output),
-                     system_source=args.system_source, identity_version=args.identity_version)
+                     system_source=args.system_source, identity_version=args.identity_version, runtime_images=args.runtime_images)
 
 
 if __name__ == '__main__':

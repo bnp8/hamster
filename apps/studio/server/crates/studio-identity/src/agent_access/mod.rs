@@ -8,7 +8,10 @@ mod git_oauth;
 mod guard;
 mod oauth;
 mod registration;
-pub use connections::{cover_created, create_internal, end_internal, renew_internal};
+pub use connections::{
+    WEB_CLIENT, WEB_CLIENT_LABEL, WEBHOOK_CLIENT, cover, cover_created, create_internal,
+    end_internal, renew_internal,
+};
 #[cfg(test)]
 pub(crate) use git_connections::new_token as new_git_token;
 pub use git_connections::{
@@ -17,7 +20,7 @@ pub use git_connections::{
 use guard::drain_revoked;
 pub use guard::{OperationGuard, operation_guard};
 pub use registration::{
-    CHATGPT_REDIRECT_URI, CLAUDE_REDIRECT_URI, CURSOR_WEB_REDIRECT_URI, Host, host,
+    CHATGPT_REDIRECT_URI, CLAUDE_REDIRECT_URI, CURSOR_WEB_REDIRECT_URI, Host, client_name, host,
 };
 
 use crate::{
@@ -115,6 +118,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/agent-connections",
             get(connections::list).post(connections::create),
+        )
+        .route(
+            "/api/v1/agent-connections/browser-only",
+            axum::routing::put(connections::set_browser_only),
         )
         .route(
             "/api/v1/agent-connections/{id}",
@@ -392,8 +399,59 @@ pub const COVERED_PROJECTS_MAX: usize = 50;
 /// connection whose home project is archived is not live: its client signs in again and the
 /// consent page offers only active projects.
 async fn connection(state: &AppState, id: Uuid) -> AppResult<Grant> {
-    sqlx::query_as::<_, Grant>("SELECT c.id,c.actor_id,c.org_id,c.project_id,c.client_id FROM agent_connections c JOIN users u ON u.id=c.actor_id JOIN projects p ON p.id=c.project_id AND p.archived_at IS NULL WHERE c.id=$1 AND c.revoked_at IS NULL AND c.expires_at>now() AND c.token_hash IS NOT NULL AND u.active AND (u.google_subject IS NULL OR u.google_subject NOT LIKE 'smoke:%' OR $2)")
-        .bind(id).bind(state.config.smoke_token.is_some()).fetch_optional(&state.pool).await?.ok_or(AppError::Unauthorized)
+    connection_on(
+        state,
+        &state.pool,
+        id,
+        crate::auth::identity::AdministratorCheck::Read,
+    )
+    .await
+}
+
+async fn connection_on<'e>(
+    state: &AppState,
+    db: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+    check: crate::auth::identity::AdministratorCheck,
+) -> AppResult<Grant> {
+    const SQL: &str = "SELECT c.id,c.actor_id,c.org_id,c.project_id,c.client_id FROM agent_connections c JOIN users u ON u.id=c.actor_id JOIN projects p ON p.id=c.project_id AND p.archived_at IS NULL WHERE c.id=$1 AND c.revoked_at IS NULL AND c.expires_at>statement_timestamp() AND c.token_hash IS NOT NULL AND u.active AND (u.google_subject IS NULL OR u.google_subject NOT LIKE 'smoke:%' OR $2)";
+    let sql = match check {
+        crate::auth::identity::AdministratorCheck::Read => std::borrow::Cow::Borrowed(SQL),
+        crate::auth::identity::AdministratorCheck::Write => {
+            format!("{SQL} FOR SHARE OF c,u,p").into()
+        }
+    };
+    sqlx::query_as::<_, Grant>(&sql)
+        .bind(id)
+        .bind(state.config.smoke_token.is_some())
+        .fetch_optional(db)
+        .await?
+        .ok_or(AppError::Unauthorized)
+}
+
+/// Whether an active member's unrevoked, unexpired connection has an archived home project: it can't act now, but
+/// can again once the project is restored.
+pub async fn home_archived(pool: &sqlx::PgPool, id: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_connections c JOIN projects p ON p.id=c.project_id WHERE c.id=$1 AND c.revoked_at IS NULL AND c.expires_at>now() AND p.archived_at IS NOT NULL AND authz_member_valid(c.org_id,c.actor_id))",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Checks the captured member connection without synchronizing its hosted role.
+pub async fn connection_matches(
+    state: &AppState,
+    id: Uuid,
+    actor: Uuid,
+    org: Uuid,
+) -> AppResult<bool> {
+    match connection(state, id).await {
+        Ok(grant) => Ok(grant.actor_id == actor && grant.org_id == org),
+        Err(AppError::Unauthorized | AppError::Forbidden | AppError::NotFound) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// When the connection's sign-in ends. A connection lasts 30 days and does not renew, so its
@@ -408,6 +466,30 @@ pub async fn expires_at(
     .bind(id)
     .fetch_optional(&state.pool)
     .await?)
+}
+
+/// Whether this connection has opted out of the automatic agent-kit check on `read /`.
+pub async fn agent_kit_declined(state: &AppState, id: Uuid) -> AppResult<bool> {
+    let declined: Option<bool> = sqlx::query_scalar(
+        "SELECT agent_kit_declined_at IS NOT NULL FROM agent_connections WHERE id=$1 AND revoked_at IS NULL AND expires_at>now()",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?;
+    Ok(declined.unwrap_or(false))
+}
+
+/// Record that this connection opted out of the automatic agent-kit check on `read /`.
+/// Preserves the original timestamp if already declined. Returns `true` when an active
+/// connection row was updated, or `false` if the connection was revoked, expired, or missing.
+pub async fn decline_agent_kit(state: &AppState, id: Uuid) -> AppResult<bool> {
+    let result = sqlx::query(
+        "UPDATE agent_connections SET agent_kit_declined_at = COALESCE(agent_kit_declined_at, now()) WHERE id=$1 AND revoked_at IS NULL AND expires_at>now()",
+    )
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Re-read the grant and live Studio policy for its home project: the project a path without
@@ -435,6 +517,73 @@ pub async fn home_grant(state: &AppState, id: Uuid) -> AppResult<Grant> {
 /// `recheck_member` before the transaction and `rechecked_grant` inside it.
 pub async fn active_grant(state: &AppState, id: Uuid, project: Uuid) -> AppResult<Grant> {
     let grant = covered(state, id, project).await?;
+    crate::auth::tenant_roles::recheck_agent(state, grant.actor_id).await?;
+    state
+        .authz
+        .check(grant.actor_id, grant.org_id, project, "read")
+        .await?;
+    Ok(grant)
+}
+
+/// Whether `grant` is an active, verified chat-link connection for `conversation` and `actor`
+/// in `org`: the live link that started an ask of `conversation`, or, for an ask from a
+/// channel thread (a recorded origin it has not left), a teammate's own live link in the same
+/// chat workspace (whether they may steer it is `conversations::readers`). A direct message
+/// records no origin, so it stays its starter's. Read-only: never mutates
+/// `agent_connection_projects`.
+pub async fn is_verified_chat_link<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    conversation: Uuid,
+    grant: Uuid,
+    actor: Uuid,
+    org: Uuid,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM chat_asks a \
+            JOIN chat_links started ON started.id = a.link_id \
+            JOIN chat_links l ON l.install_id = started.install_id \
+            JOIN chat_installs i ON i.id = l.install_id \
+            JOIN agent_connections c ON c.id = l.connection_id \
+            WHERE a.invocation_id = $1 AND l.connection_id = $2 AND l.actor_id = $3 \
+              AND i.org_id = $4 AND c.org_id = $4 AND c.actor_id = $3 \
+              AND l.revoked_at IS NULL AND i.revoked_at IS NULL \
+              AND c.revoked_at IS NULL AND c.expires_at > now() \
+              AND (l.id = started.id OR EXISTS( \
+                SELECT 1 FROM chat_ask_origins o \
+                WHERE o.agent_conversation_id = a.invocation_id \
+                  AND o.install_id = l.install_id AND o.continued_elsewhere_at IS NULL)) \
+        )",
+    )
+    .bind(conversation)
+    .bind(grant)
+    .bind(actor)
+    .bind(org)
+    .fetch_one(executor)
+    .await?)
+}
+
+/// Read-only variant of [`active_grant`] for verified chat links: skips `covers()` when the
+/// connection is a live verified chat link for `conversation`, while still running
+/// `recheck_agent` and live `authz.check(..., "read")`. Ordinary MCP connections still require
+/// project coverage.
+pub async fn active_grant_for_chat_link(
+    state: &AppState,
+    id: Uuid,
+    project: Uuid,
+    conversation: Uuid,
+) -> AppResult<Grant> {
+    let home = connection(state, id).await?;
+    if home.project_id != project
+        && !covers(&state.pool, id, project).await?
+        && !is_verified_chat_link(&state.pool, conversation, id, home.actor_id, home.org_id).await?
+    {
+        return Err(AppError::Forbidden);
+    }
+    let grant = Grant {
+        project_id: project,
+        ..home
+    };
     crate::auth::tenant_roles::recheck_agent(state, grant.actor_id).await?;
     state
         .authz
@@ -486,6 +635,15 @@ pub async fn rechecked_grant(
     rechecked: &RoleRechecked,
     project: Uuid,
 ) -> AppResult<Grant> {
+    rechecked_grant_on(state, rechecked, project, None).await
+}
+
+pub async fn rechecked_grant_on(
+    state: &AppState,
+    rechecked: &RoleRechecked,
+    project: Uuid,
+    mut db: Option<&mut sqlx::PgConnection>,
+) -> AppResult<Grant> {
     if rechecked
         .at
         .is_some_and(|at| at.elapsed() >= crate::auth::tenant_roles::AGENT_RECHECK)
@@ -494,14 +652,39 @@ pub async fn rechecked_grant(
             "Tenant role check is unavailable.".into(),
         ));
     }
-    let grant = covered(state, rechecked.grant, project).await?;
+    let grant = match db.as_deref_mut() {
+        None => covered(state, rechecked.grant, project).await?,
+        Some(db) => {
+            let grant = connection_on(
+                state,
+                &mut *db,
+                rechecked.grant,
+                crate::auth::identity::AdministratorCheck::Write,
+            )
+            .await?;
+            if grant.project_id != project && !covers(&mut *db, grant.id, project).await? {
+                return Err(AppError::Forbidden);
+            }
+            Grant {
+                project_id: project,
+                ..grant
+            }
+        }
+    };
     if grant.actor_id != rechecked.actor {
         return Err(AppError::Forbidden);
     }
-    state
-        .authz
-        .check(grant.actor_id, grant.org_id, project, "read")
-        .await?;
+    if let Some(db) = db {
+        state
+            .authz
+            .check_in_tx(db, grant.actor_id, grant.org_id, project, "read")
+            .await?;
+    } else {
+        state
+            .authz
+            .check(grant.actor_id, grant.org_id, project, "read")
+            .await?;
+    }
     Ok(grant)
 }
 
@@ -670,6 +853,21 @@ async fn project(state: &AppState, actor: Uuid, id: Uuid) -> AppResult<Uuid> {
     Ok(org)
 }
 async fn audit(conn: &mut sqlx::PgConnection, grant: &Grant, action: &str) -> AppResult<()> {
+    // Settings can revoke a Slack connection without going through chat_links.
+    if matches!(
+        action,
+        "agent_connection.revoke" | "agent_connection.projects"
+    ) {
+        return crate::authz::Authorization::bump_in_tx(
+            conn,
+            grant.org_id,
+            grant.actor_id,
+            grant.project_id,
+            action,
+            serde_json::json!({"connectionId":grant.id,"clientId":grant.client_id}),
+        )
+        .await;
+    }
     sqlx::query(
         "INSERT INTO audit_events(org_id,actor_id,resource_id,action,data) VALUES($1,$2,$3,$4,$5)",
     )
@@ -711,6 +909,17 @@ pub async fn audit_operation_on(
     grant: &Grant,
     operation: &str,
     arguments: &serde_json::Value,
+    subject: serde_json::Map<String, serde_json::Value>,
+    succeeded: bool,
+) -> AppResult<()> {
+    audit_operation_in(&state.pool, grant, operation, arguments, subject, succeeded).await
+}
+
+pub async fn audit_operation_in<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    grant: &Grant,
+    operation: &str,
+    arguments: &serde_json::Value,
     mut subject: serde_json::Map<String, serde_json::Value>,
     succeeded: bool,
 ) -> AppResult<()> {
@@ -729,7 +938,7 @@ pub async fn audit_operation_on(
     sqlx::query("INSERT INTO audit_events(org_id,actor_id,resource_id,action,data) VALUES($1,$2,$3,'agent.operation',$4)")
         .bind(grant.org_id).bind(grant.actor_id).bind(grant.project_id)
         .bind(serde_json::Value::Object(subject))
-        .execute(&state.pool).await?;
+        .execute(db).await?;
     Ok(())
 }
 

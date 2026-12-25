@@ -71,8 +71,12 @@ COPY apps/agent/extensions/service-lifecycle /src/apps/agent/extensions/service-
 COPY apps/studio/server/Cargo.toml apps/studio/server/Cargo.lock ./
 COPY apps/studio/server/crates ./crates
 COPY apps/studio/server/src ./src
+COPY apps/cli/runner/install.sh /src/apps/cli/runner/install.sh
+COPY distribution/native/release-active-public-key.pem /src/distribution/native/release-active-public-key.pem
+COPY LICENSE /src/LICENSE
 COPY apps/studio/web/chatgpt-view-version /src/apps/studio/web/chatgpt-view-version
 COPY apps/studio/web/src/surface-words.json /src/apps/studio/web/src/surface-words.json
+COPY apps/studio/web/src/turn-failures.json /src/apps/studio/web/src/turn-failures.json
 COPY apps/studio/agent-kit /src/apps/studio/agent-kit
 # Source snapshots can preserve mtimes older than the shared Cargo target cache.
 # Refresh copied inputs when this layer runs so Cargo recompiles the current source.
@@ -127,13 +131,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compil
 ADD https://github.com/tobi/walgit.git#80e9a20b29e29aefd16a4dae6f8e274cce85cca5 /src
 WORKDIR /src
 COPY --from=our-git-web /src/web/dist ./web/dist
+# Keep AWS workload credentials refreshable in the pinned bundled Git service.
+COPY apps/studio/patches/walgit-aws-credentials.patch /tmp/walgit-aws-credentials.patch
+RUN git apply /tmp/walgit-aws-credentials.patch
 # The upstream toolchain file names an older compiler; build with the one this image has.
 ENV RUSTUP_TOOLCHAIN=1.98.1 WALGIT_BUILD_SHA=80e9a20b29e29aefd16a4dae6f8e274cce85cca5
 ARG TARGETARCH
 # Debug data is four fifths of the upstream binary; Studio's image does not carry it.
 RUN --mount=type=cache,id=our-git-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=our-git-cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo build --release --locked -p walgit-cli --bin walgit \
+    cargo test --release --locked -p walgit-store default_chain_requires_an_absent_standard_pair \
+    && cargo build --release --locked -p walgit-cli --bin walgit \
     && strip -o /walgit target/release/walgit
 
 # trixie has the Git 2.47 that Our Git needs; bookworm stops at 2.39.

@@ -31,36 +31,109 @@ pub(super) async fn projection(state: &AppState, id: Uuid, actor: Uuid) -> AppRe
         .await?
         .ok_or(AppError::NotFound)
 }
-/// Connections Studio holds for the member (the Slack link, the incident hand-off). They act
-/// as the member, but they are not MCP clients, so the agent list does not offer Revoke for
-/// them. Revoke, rename and project changes by id still work: linking again and an install
-/// moving project use those routes.
-const STUDIO_HELD_CLIENTS: &[&str] = &["slack", "incident-handoff"];
+/// Studio-held internal connection used when a member delegates from Web Chief without an
+/// explicit external MCP grant. Never shown in Settings > Agents and auto-renewed on use.
+pub const WEB_CLIENT: &str = "studio-web";
+pub const WEB_CLIENT_LABEL: &str = "Studio Web";
+/// Studio-held connection for a standalone webhook added in Settings > Agents without an
+/// MCP agent client. Hidden from the MCP agent list, auto-renewed while its webhook and
+/// organization membership stay active, and revoked when its webhook is removed.
+pub const WEBHOOK_CLIENT: &str = "webhook";
+
+/// Connections Studio holds for the member (the Slack link, the incident hand-off, Studio Web,
+/// and standalone webhooks). They act as the member, but they are not MCP clients, so the agent
+/// list does not offer Revoke for them. Revoke, rename and project changes by id still work:
+/// linking again and an install moving project use those routes.
+const STUDIO_HELD_CLIENTS: &[&str] = &["slack", "incident-handoff", WEB_CLIENT, WEBHOOK_CLIENT];
+
+async fn member_connections(state: &AppState, actor: Uuid) -> AppResult<Vec<Connection>> {
+    let held: Vec<&str> = STUDIO_HELD_CLIENTS.to_vec();
+    Ok(sqlx::query_as(&format!(
+        "{PROJECTION} WHERE c.actor_id=$1 AND NOT c.client_id = ANY($2) ORDER BY c.created_at DESC LIMIT 200"
+    ))
+    .bind(actor)
+    .bind(&held)
+    .fetch_all(&state.pool)
+    .await?)
+}
 
 pub(super) async fn list(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> AppResult<Json<Value>> {
-    let held: Vec<String> = STUDIO_HELD_CLIENTS
-        .iter()
-        .map(|id| (*id).to_owned())
-        .collect();
-    let rows: Vec<Connection> = sqlx::query_as(&format!(
-        "{PROJECTION} WHERE c.actor_id=$1 AND NOT c.client_id = ANY($2) ORDER BY c.created_at DESC LIMIT 200"
-    ))
-    .bind(user.user_id)
-    .bind(&held)
-    .fetch_all(&state.pool)
-    .await?;
+    let rows = member_connections(&state, user.user_id).await?;
     let clients: Vec<_> = state
         .config
         .agent_oauth_clients
         .iter()
         .map(|c| json!({"clientId":c.client_id,"name":c.name,"provider":c.provider}))
         .collect();
-    Ok(Json(
-        json!({"connections":rows,"mcpUrl":state.config.agent_mcp_url(),"oauthClients":clients,"levels":studio_core::notification_levels::connection_levels()}),
-    ))
+    let mcp_url = state.config.agent_mcp_url();
+    let connect_guide_url = if mcp_url.is_empty() {
+        None
+    } else {
+        Some(studio_core::agent_connect::connect_guide_url(&mcp_url))
+    };
+    let browser_only_org_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT org_id FROM member_connect_choices WHERE member_id=$1 AND choice='browser_only'",
+    )
+    .bind(user.user_id)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(json!({
+        "connections": rows,
+        "mcpUrl": mcp_url,
+        "connectGuideUrl": connect_guide_url,
+        "browserOnlyOrgIds": browser_only_org_ids,
+        "oauthClients": clients,
+        "levels": studio_core::notification_levels::connection_levels(),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct BrowserOnlyChoice {
+    org_id: Uuid,
+    browser_only: bool,
+}
+
+/// Persists or clears the signed-in member's "Browser only" choice for an organization so the
+/// sidebar "Connect your agent" affordance stays hidden across reloads and future sessions.
+pub(super) async fn set_browser_only(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Json(input): Json<BrowserOnlyChoice>,
+) -> AppResult<Json<Value>> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM memberships WHERE org_id=$1 AND user_id=$2 AND active)",
+    )
+    .bind(input.org_id)
+    .bind(user.user_id)
+    .fetch_one(&state.pool)
+    .await?;
+    if !active {
+        return Err(AppError::NotFound);
+    }
+    if input.browser_only {
+        sqlx::query(
+            "INSERT INTO member_connect_choices(org_id,member_id,choice) VALUES($1,$2,'browser_only') \
+             ON CONFLICT (org_id,member_id) DO UPDATE SET choice='browser_only',updated_at=now()",
+        )
+        .bind(input.org_id)
+        .bind(user.user_id)
+        .execute(&state.pool)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM member_connect_choices WHERE org_id=$1 AND member_id=$2")
+            .bind(input.org_id)
+            .bind(user.user_id)
+            .execute(&state.pool)
+            .await?;
+    }
+    Ok(Json(json!({
+        "orgId": input.org_id,
+        "browserOnly": input.browser_only,
+    })))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -160,12 +233,24 @@ pub(super) async fn insert(
         .bind(grant.actor_id)
         .execute(&mut *conn)
         .await?;
-    let count:i64=sqlx::query_scalar("SELECT count(*) FROM agent_connections WHERE actor_id=$1 AND ((revoked_at IS NULL AND expires_at>now()) OR created_at>now()-interval '5 minutes')")
-        .bind(grant.actor_id).fetch_one(&mut *conn).await?;
-    if count >= 50 {
-        return Err(AppError::Invalid(
-            "Too many agent connections. Revoke an existing connection or try again later.".into(),
-        ));
+    if !STUDIO_HELD_CLIENTS.contains(&grant.client_id.as_str()) {
+        let held: Vec<String> = STUDIO_HELD_CLIENTS
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agent_connections WHERE actor_id=$1 AND NOT client_id = ANY($2) AND ((revoked_at IS NULL AND expires_at>now()) OR created_at>now()-interval '5 minutes')",
+        )
+        .bind(grant.actor_id)
+        .bind(&held)
+        .fetch_one(&mut *conn)
+        .await?;
+        if count >= 50 {
+            return Err(AppError::Invalid(
+                "Too many agent connections. Revoke an existing connection or try again later."
+                    .into(),
+            ));
+        }
     }
     sqlx::query("INSERT INTO agent_connections(id,actor_id,org_id,project_id,client_id,label,token_hash,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,now()+interval '30 days')")
         .bind(grant.id).bind(grant.actor_id).bind(grant.org_id).bind(grant.project_id).bind(&grant.client_id).bind(label).bind(token.map(hash)).execute(&mut *conn).await?;
@@ -174,7 +259,7 @@ pub(super) async fn insert(
 /// Set the further projects a connection covers, replacing what it covered before. Each must
 /// be an active project of the connection's organization that the member can read now. The
 /// home project is always covered and is not stored again.
-pub(super) async fn cover(
+pub async fn cover(
     state: &AppState,
     conn: &mut sqlx::PgConnection,
     grant: &Grant,
@@ -368,7 +453,8 @@ pub(super) async fn reconnect(
     // The member set this connection's webhook in Studio; a new token keeps it.
     // Re-seal each row's credentials under the new grant_id AAD.
     let moved_webhooks = sqlx::query(
-        "SELECT id,secret,secret_sealed,previous_secret,previous_secret_sealed,auth_header,auth_header_sealed \
+        "SELECT id,secret,secret_sealed,previous_secret,previous_secret_sealed,auth_header,auth_header_sealed,\
+         (extract(epoch FROM updated_at)*1000)::bigint AS updated_at \
          FROM mcp_event_subscriptions WHERE grant_id=$1 AND origin='studio' FOR UPDATE",
     )
     .bind(id)
@@ -378,18 +464,33 @@ pub(super) async fn reconnect(
         let seal_secret = studio_core::column_seal::resolve_secret(
             state.config.harness_service_secret.as_deref(),
         )?;
+        let restore = studio_core::restored::Restore::read(&mut tx, Some(&seal_secret)).await?;
         let old_grant_str = id.to_string();
         let new_grant_str = grant.id.to_string();
         for row in moved_webhooks {
             let sub_id: String = row.get("id");
-            let plain_secret = studio_core::column_seal::open_required_sealed(
+            let plain_secret = match studio_core::column_seal::open_required_sealed(
                 Some(&seal_secret),
                 studio_core::column_seal::MCP_EVENT_SUBSCRIPTION_SECRET,
                 &sub_id,
                 &old_grant_str,
                 row.get("secret"),
                 row.get("secret_sealed"),
-            )?;
+            ) {
+                // Its secret is lost either way. It moves as it is, so that Settings still
+                // asks the member to set the webhook up again.
+                Err(AppError::Internal(_))
+                    if restore.lost("mcp_event_subscriptions", row.get("updated_at")) =>
+                {
+                    sqlx::query("UPDATE mcp_event_subscriptions SET grant_id=$1 WHERE id=$2")
+                        .bind(grant.id)
+                        .bind(&sub_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    continue;
+                }
+                opened => opened?,
+            };
             let plain_prev = studio_core::column_seal::open_optional_sealed(
                 Some(&seal_secret),
                 studio_core::column_seal::MCP_EVENT_SUBSCRIPTION_PREVIOUS_SECRET,
@@ -439,7 +540,7 @@ pub(super) async fn reconnect(
                 .transpose()?;
             sqlx::query(
                 "UPDATE mcp_event_subscriptions \
-                 SET grant_id=$1,secret=$2,secret_sealed=$3,previous_secret=NULL,previous_secret_sealed=$4,auth_header=NULL,auth_header_sealed=$5 \
+                 SET grant_id=$1,secret=$2,secret_sealed=$3,previous_secret=NULL,previous_secret_sealed=$4,auth_header=NULL,auth_header_sealed=$5,updated_at=now() \
                  WHERE id=$6",
             )
             .bind(grant.id)
@@ -630,7 +731,7 @@ mod tests {
                 .await?;
             let mut tx = pool.begin().await?;
             let mut ids = Vec::new();
-            for client in ["claude", "slack", "incident-handoff"] {
+            for client in ["claude", "slack", "incident-handoff", WEB_CLIENT, WEBHOOK_CLIENT] {
                 let grant = Grant {
                     id: Uuid::new_v4(),
                     actor_id: owner,
@@ -643,7 +744,7 @@ mod tests {
             }
             tx.commit().await?;
             let user = crate::auth::CurrentUser { user_id: owner, session_id: Uuid::new_v4() };
-            let listed = list(State(state.clone()), user.clone()).await?;
+            let listed = list(State(state.clone()), user).await?;
             let clients: Vec<String> = listed.0["connections"]
                 .as_array()
                 .unwrap()
@@ -652,7 +753,11 @@ mod tests {
                 .collect();
             assert_eq!(clients, ["claude"]);
             let slack = ids.iter().find(|(client, _)| client == "slack").unwrap().1;
+            let revision = || sqlx::query_scalar::<_, i64>("SELECT auth_revision FROM organizations WHERE id=$1")
+                .bind(org).fetch_one(&pool);
+            let before = revision().await?;
             revoke(State(state), user, Path(slack)).await?;
+            assert!(revision().await? > before);
             let ended: bool = sqlx::query_scalar(
                 "SELECT revoked_at IS NOT NULL AND token_hash IS NULL FROM agent_connections WHERE id=$1",
             )
@@ -660,6 +765,97 @@ mod tests {
             .fetch_one(&pool)
             .await?;
             assert!(ended);
+            Ok(())
+        })
+        .await
+    }
+
+    /// `list` returns `connectGuideUrl` from `public_origin` and `set_browser_only` persists the
+    /// member's own choice per organization while refusing other organizations.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL; uses an isolated migrated schema"]
+    async fn postgres_browser_only_choice_persists_per_member_and_refuses_other_org()
+    -> anyhow::Result<()> {
+        studio_db::test_util::isolated("connection_browser_only", |pool| async move {
+            let state = crate::auth::identity_tests::state(pool.clone()).await?;
+            let expected_guide_url = format!("{}/connect.md", state.config.origin());
+            let owner = Uuid::new_v4();
+            let other_owner = Uuid::new_v4();
+            for (id, name) in [(owner, "Owner"), (other_owner, "Other")] {
+                sqlx::query("INSERT INTO users(id,name,email) VALUES($1,$2,$3)")
+                    .bind(id)
+                    .bind(name)
+                    .bind(format!("{id}@example.test"))
+                    .execute(&pool)
+                    .await?;
+            }
+            let org = state.authz.bootstrap_org(owner).await?;
+            let other_org = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO organizations(id,name,slug) VALUES($1,'Other Org','other-org')",
+            )
+            .bind(other_org)
+            .execute(&pool)
+            .await?;
+            sqlx::query("INSERT INTO memberships(org_id,user_id,active) VALUES($1,$2,true)")
+                .bind(other_org)
+                .bind(other_owner)
+                .execute(&pool)
+                .await?;
+            let user = crate::auth::CurrentUser {
+                user_id: owner,
+                session_id: Uuid::new_v4(),
+            };
+            let other_user = crate::auth::CurrentUser {
+                user_id: other_owner,
+                session_id: Uuid::new_v4(),
+            };
+
+            let listed = list(State(state.clone()), user).await?;
+            assert_eq!(listed.0["browserOnlyOrgIds"], json!([]));
+            assert_eq!(listed.0["connectGuideUrl"], json!(expected_guide_url));
+            assert!(listed.0.get("connectClients").is_none());
+
+            let other_listed = list(State(state.clone()), other_user).await?;
+            assert_eq!(other_listed.0["connectGuideUrl"], json!(expected_guide_url));
+            assert!(other_listed.0.get("connectClients").is_none());
+
+            let saved = set_browser_only(
+                State(state.clone()),
+                user,
+                Json(BrowserOnlyChoice {
+                    org_id: org,
+                    browser_only: true,
+                }),
+            )
+            .await?;
+            assert_eq!(saved.0, json!({"orgId": org, "browserOnly": true}));
+            let listed = list(State(state.clone()), user).await?;
+            assert_eq!(listed.0["browserOnlyOrgIds"], json!([org]));
+
+            let refused = set_browser_only(
+                State(state.clone()),
+                user,
+                Json(BrowserOnlyChoice {
+                    org_id: other_org,
+                    browser_only: true,
+                }),
+            )
+            .await;
+            assert!(matches!(refused, Err(AppError::NotFound)));
+
+            let cleared = set_browser_only(
+                State(state.clone()),
+                user,
+                Json(BrowserOnlyChoice {
+                    org_id: org,
+                    browser_only: false,
+                }),
+            )
+            .await?;
+            assert_eq!(cleared.0, json!({"orgId": org, "browserOnly": false}));
+            let listed = list(State(state), user).await?;
+            assert_eq!(listed.0["browserOnlyOrgIds"], json!([]));
             Ok(())
         })
         .await

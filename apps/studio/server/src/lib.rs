@@ -6,16 +6,19 @@ pub use studio_identity::{
 };
 pub mod agent_kit;
 pub mod alerts;
+pub mod cards;
 pub mod chat;
+pub mod cli;
 #[cfg(test)]
 mod column_encryption_tests;
-pub mod cli;
 pub mod db_lock;
 pub mod db_watch;
 pub mod delivery_settings;
 pub mod dependency_preparations;
 pub mod evidence_support;
+pub(crate) mod failure_records;
 pub mod github;
+pub(crate) mod http_etag;
 pub mod integrations;
 pub mod intelligence;
 pub mod knowledge_files;
@@ -29,11 +32,13 @@ pub mod our_git_child;
 pub mod our_git_listener;
 pub mod platform_telemetry;
 pub mod project_cutover;
+mod project_file_cursor;
 pub mod provider_models;
 pub mod providers;
 pub mod proxy_child;
 mod release_health;
 pub(crate) mod repeated_warning;
+mod settings;
 pub mod signal_discovery;
 pub mod source;
 pub mod system_mcp;
@@ -44,7 +49,10 @@ mod telemetry_http;
 pub mod telemetry_investigation;
 pub(crate) mod tenant_activity;
 pub mod variables;
+#[cfg(test)]
+mod verdict_test_postgres;
 pub mod vocabulary;
+pub mod web_research;
 pub mod webhooks;
 pub mod workspace;
 
@@ -188,65 +196,96 @@ pub(crate) async fn member_state(state: &AppState) -> error::AppResult<AppState>
     })
 }
 
-/// Canonical path-based share URL for a thread (`/threads/{id}` → `/#thread={id}`).
-/// Uses a temporary redirect so OIDC login flows and SPA hash routing work unchanged.
+/// Validates a canonical change path segment (`submission:<uuid>`, `<uuid>`, `thread:<uuid>`,
+/// `thread:<uuid>:<uuid>`, or `github:<repo>:<number>`, allowing percent-encoded `:`).
+fn is_valid_change_segment(raw: &str) -> bool {
+    let decoded = raw.replace("%3A", ":").replace("%3a", ":");
+    if let Some((kind, rest)) = decoded.split_once(':') {
+        match kind {
+            "submission" => uuid::Uuid::parse_str(rest).is_ok(),
+            "thread" => {
+                if let Some((thread, repo)) = rest.split_once(':') {
+                    uuid::Uuid::parse_str(thread).is_ok() && uuid::Uuid::parse_str(repo).is_ok()
+                } else {
+                    uuid::Uuid::parse_str(rest).is_ok()
+                }
+            }
+            "github" => rest.split_once(':').is_some_and(|(repo, number)| {
+                repo.parse::<i64>().is_ok_and(|id| id > 0)
+                    && number.parse::<u64>().is_ok_and(|n| n > 0)
+            }),
+            _ => false,
+        }
+    } else {
+        uuid::Uuid::parse_str(&decoded).is_ok()
+    }
+}
+
+async fn serve_spa_index(
+    index: ServeFile,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use tower::ServiceExt;
+    match index.oneshot(request).await {
+        Ok(response) => response.into_response(),
+        Err(never) => match never {},
+    }
+}
+
+/// Canonical path-based SPA route for a thread (`/threads/{id}`).
+/// Serves `index.html` with HTTP 200 so browser reloads preserve the canonical URL
+/// and copy-pasted URLs survive Slack's `#fragment` stripping.
 /// Non-UUID ids return 404 rather than a plain-text extractor 400.
-async fn redirect_thread_share(
+async fn serve_thread_spa(
     axum::extract::Path(id): axum::extract::Path<String>,
+    index: ServeFile,
+    request: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let Ok(uuid) = uuid::Uuid::parse_str(&id) else {
+    if uuid::Uuid::parse_str(&id).is_err() {
         return axum::http::StatusCode::NOT_FOUND.into_response();
-    };
-    axum::response::Redirect::temporary(&format!("/#thread={uuid}")).into_response()
+    }
+    serve_spa_index(index, request).await
 }
 
-/// Canonical path-based share URL for a change (`/projects/{project}/changes/{change}`).
-async fn redirect_change_share(
+/// Canonical path-based SPA route for a change (`/projects/{project}/changes/{change}`).
+async fn serve_change_spa(
     axum::extract::Path((project, change)): axum::extract::Path<(String, String)>,
+    index: ServeFile,
+    request: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let Ok(project) = uuid::Uuid::parse_str(&project) else {
+    if uuid::Uuid::parse_str(&project).is_err() || !is_valid_change_segment(&change) {
         return axum::http::StatusCode::NOT_FOUND.into_response();
-    };
-    let raw_id = change.strip_prefix("submission:").unwrap_or(&change);
-    let Ok(submission) = uuid::Uuid::parse_str(raw_id) else {
-        return axum::http::StatusCode::NOT_FOUND.into_response();
-    };
-    axum::response::Redirect::temporary(&format!(
-        "/#releases?project={project}&change=submission%3A{submission}"
-    ))
-    .into_response()
+    }
+    serve_spa_index(index, request).await
 }
 
-/// Canonical path-based share URL for a knowledge document (`/projects/{project}/knowledge/{doc}`).
-async fn redirect_knowledge_share(
+/// Canonical path-based SPA route for a knowledge document (`/projects/{project}/knowledge/{doc}`).
+async fn serve_knowledge_spa(
     axum::extract::Path((project, doc)): axum::extract::Path<(String, String)>,
+    index: ServeFile,
+    request: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let (Ok(project), Ok(doc)) = (
-        uuid::Uuid::parse_str(&project),
-        uuid::Uuid::parse_str(&doc),
-    ) else {
+    if uuid::Uuid::parse_str(&project).is_err() || uuid::Uuid::parse_str(&doc).is_err() {
         return axum::http::StatusCode::NOT_FOUND.into_response();
-    };
-    axum::response::Redirect::temporary(&format!("/#knowledge&project={project}&doc={doc}"))
-        .into_response()
+    }
+    serve_spa_index(index, request).await
 }
 
-/// Canonical path-based share URL for a Signals incident (`/projects/{project}/incidents/{id}`).
-async fn redirect_incident_share(
+/// Canonical path-based SPA route for a Signals incident (`/projects/{project}/incidents/{id}`).
+async fn serve_incident_spa(
     axum::extract::Path((project, id)): axum::extract::Path<(String, String)>,
+    index: ServeFile,
+    request: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let (Ok(project), Ok(id)) = (uuid::Uuid::parse_str(&project), uuid::Uuid::parse_str(&id))
-    else {
+    if uuid::Uuid::parse_str(&project).is_err() || uuid::Uuid::parse_str(&id).is_err() {
         return axum::http::StatusCode::NOT_FOUND.into_response();
-    };
-    axum::response::Redirect::temporary(&format!(
-        "/#signals&view=incidents&signal={id}&project={project}"
-    ))
-    .into_response()
+    }
+    serve_spa_index(index, request).await
 }
 
 /// Allowlist predicate for HTTP response compression: compresses only known
@@ -310,7 +349,7 @@ fn compression_layer() -> CompressionLayer<CompressibleContentType> {
 }
 
 /// Cache Vite-hashed `/assets/*` bundles immutably for one year and keep HTML
-/// entrypoints (`index.html`, SPA routes) on `no-cache` so clients revalidate.
+/// entrypoints (`index.html`, SPA routes) and missing assets on `no-cache` so clients revalidate.
 async fn web_cache_control(
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -334,11 +373,12 @@ async fn web_cache_control(
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
         );
-    } else if response
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|content_type| content_type.starts_with("text/html"))
+    } else if is_hashed_asset
+        || response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|content_type| content_type.starts_with("text/html"))
     {
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
@@ -350,39 +390,63 @@ async fn web_cache_control(
 
 /// The web app. The identity provider's hosted login sends people to
 /// `{origin}/login?authRequest=`, and OAuth consent lands on `/agent-consent`,
-/// so those paths answer as the app with 200; other unknown paths still serve
+/// so those paths answer as the app with 200, as do typed `/settings` addresses; other unknown paths still serve
 /// the app shell with 404.
 fn web_routes<S: Clone + Send + Sync + 'static>(web_dir: &std::path::Path) -> Router<S> {
     let index = ServeFile::new(web_dir.join("index.html"));
+    let thread_index = index.clone();
+    let thread_slash_index = index.clone();
+    let change_index = index.clone();
+    let change_slash_index = index.clone();
+    let knowledge_index = index.clone();
+    let knowledge_slash_index = index.clone();
+    let incident_index = index.clone();
+    let incident_slash_index = index.clone();
     Router::new()
-        .route("/threads/{id}", get(redirect_thread_share))
-        .route("/threads/{id}/", get(redirect_thread_share))
+        .route(
+            "/threads/{id}",
+            get(move |path, req| serve_thread_spa(path, thread_index.clone(), req)),
+        )
+        .route(
+            "/threads/{id}/",
+            get(move |path, req| serve_thread_spa(path, thread_slash_index.clone(), req)),
+        )
         .route(
             "/projects/{project}/changes/{change}",
-            get(redirect_change_share),
+            get(move |path, req| serve_change_spa(path, change_index.clone(), req)),
         )
         .route(
             "/projects/{project}/changes/{change}/",
-            get(redirect_change_share),
+            get(move |path, req| serve_change_spa(path, change_slash_index.clone(), req)),
         )
         .route(
             "/projects/{project}/knowledge/{doc}",
-            get(redirect_knowledge_share),
+            get(move |path, req| serve_knowledge_spa(path, knowledge_index.clone(), req)),
         )
         .route(
             "/projects/{project}/knowledge/{doc}/",
-            get(redirect_knowledge_share),
+            get(move |path, req| serve_knowledge_spa(path, knowledge_slash_index.clone(), req)),
         )
         .route(
             "/projects/{project}/incidents/{id}",
-            get(redirect_incident_share),
+            get(move |path, req| serve_incident_spa(path, incident_index.clone(), req)),
         )
         .route(
             "/projects/{project}/incidents/{id}/",
-            get(redirect_incident_share),
+            get(move |path, req| serve_incident_spa(path, incident_slash_index.clone(), req)),
         )
         .route_service("/login", index.clone())
         .route_service("/agent-consent", index.clone())
+        // Typed Settings addresses: the app moves them to `/#settings/...` and handles unknown pages.
+        .route_service("/settings", index.clone())
+        .route_service("/settings/", index.clone())
+        .route_service("/settings/{page}", index.clone())
+        .route_service("/settings/{page}/", index.clone())
+        .route_service("/settings/projects/{project}/{page}", index.clone())
+        .route_service("/settings/projects/{project}/{page}/", index.clone())
+        // A chunk another release built is not here: answer a plain 404, never the app shell,
+        // so the browser reports a failed module fetch and the web app can recover.
+        .nest_service("/assets", ServeDir::new(web_dir.join("assets")))
         .fallback_service(ServeDir::new(web_dir).not_found_service(index))
         .layer(axum::middleware::from_fn(http::spa_headers))
         .layer(axum::middleware::from_fn(web_cache_control))
@@ -402,6 +466,7 @@ pub fn router(state: AppState) -> Router {
         .merge(health_routes(counters.clone()))
         .route("/readyz", get(move || ready(pool.clone())))
         .merge(auth::router())
+        .merge(settings::router())
         .merge(system_updates::router())
         .merge(agent_access::router())
         .merge(system_mcp::router(state.clone()))
@@ -416,11 +481,13 @@ pub fn router(state: AppState) -> Router {
         .merge(model_access::router())
         .merge(providers::router())
         .merge(provider_models::router())
+        .merge(provider_models::fallback_router())
         .merge(github::router())
         .merge(source::router())
         .merge(dependency_preparations::router())
         .merge(variables::router())
         .merge(delivery_settings::router())
+        .merge(web_research::router())
         .merge(managed_releases::router())
         .merge(telemetry::router())
         .merge(alerts::router())
@@ -438,6 +505,10 @@ pub fn router(state: AppState) -> Router {
         .merge(workspace::router())
         .merge(web_routes(&state.config.web_dir))
         .layer(compression_layer())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            failure_records::observe_http,
+        ))
         .layer(axum::middleware::from_fn(telemetry_http::observe))
         .layer(axum::middleware::from_fn(http::boundary))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
@@ -476,7 +547,16 @@ mod web_routes_tests {
         for (uri, status) in [
             ("/login?authRequest=V2_1", StatusCode::OK),
             ("/agent-consent?request=abc", StatusCode::OK),
+            ("/settings", StatusCode::OK),
+            ("/settings/", StatusCode::OK),
+            ("/settings/instance-inference?tab=models", StatusCode::OK),
+            ("/settings/agents/", StatusCode::OK),
+            ("/settings/projects/p-1/source", StatusCode::OK),
+            ("/settings/projects/p-1/source/", StatusCode::OK),
+            ("/settings/a/b", StatusCode::NOT_FOUND),
             ("/assets/missing.js", StatusCode::NOT_FOUND),
+            ("/api/v1/does-not-exist", StatusCode::NOT_FOUND),
+            ("/api/unknown", StatusCode::NOT_FOUND),
         ] {
             let response = super::web_routes::<()>(dir.path())
                 .oneshot(Request::get(uri).body(Body::empty()).expect("request"))
@@ -485,16 +565,32 @@ mod web_routes_tests {
             assert_eq!(response.status(), status, "{uri}");
         }
         let id = uuid::Uuid::new_v4();
-        for uri in [format!("/threads/{id}"), format!("/threads/{id}/")] {
-            let redirect = super::web_routes::<()>(dir.path())
+        for uri in [
+            format!("/threads/{id}"),
+            format!("/threads/{id}/"),
+            format!("/threads/{id}?doc={id}"),
+        ] {
+            let response = super::web_routes::<()>(dir.path())
                 .oneshot(Request::get(&uri).body(Body::empty()).expect("request"))
                 .await
                 .expect("response");
-            assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT, "{uri}");
-            assert_eq!(
-                redirect.headers().get(axum::http::header::LOCATION).unwrap(),
-                &format!("/#thread={id}")
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            assert!(
+                response
+                    .headers()
+                    .get(axum::http::header::LOCATION)
+                    .is_none(),
+                "{uri} must serve SPA index directly instead of redirecting"
             );
+            assert_eq!(
+                response.headers().get(axum::http::header::CACHE_CONTROL),
+                Some(&axum::http::HeaderValue::from_static("no-cache")),
+                "{uri}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("body");
+            assert_eq!(&body[..], b"<!doctype html>app", "{uri}");
         }
         let invalid = super::web_routes::<()>(dir.path())
             .oneshot(
@@ -508,46 +604,34 @@ mod web_routes_tests {
 
         let project = uuid::Uuid::new_v4();
         let target = uuid::Uuid::new_v4();
-        for (uri, expected) in [
-            (
-                format!("/projects/{project}/changes/submission:{target}"),
-                format!("/#releases?project={project}&change=submission%3A{target}"),
-            ),
-            (
-                format!("/projects/{project}/changes/submission%3A{target}"),
-                format!("/#releases?project={project}&change=submission%3A{target}"),
-            ),
-            (
-                format!("/projects/{project}/changes/{target}/"),
-                format!("/#releases?project={project}&change=submission%3A{target}"),
-            ),
-            (
-                format!("/projects/{project}/knowledge/{target}"),
-                format!("/#knowledge&project={project}&doc={target}"),
-            ),
-            (
-                format!("/projects/{project}/knowledge/{target}/"),
-                format!("/#knowledge&project={project}&doc={target}"),
-            ),
-            (
-                format!("/projects/{project}/incidents/{target}"),
-                format!("/#signals&view=incidents&signal={target}&project={project}"),
-            ),
-            (
-                format!("/projects/{project}/incidents/{target}/"),
-                format!("/#signals&view=incidents&signal={target}&project={project}"),
-            ),
+        let repo = uuid::Uuid::new_v4();
+        for uri in [
+            format!("/projects/{project}/changes/submission:{target}"),
+            format!("/projects/{project}/changes/submission%3A{target}"),
+            format!("/projects/{project}/changes/{target}/"),
+            format!("/projects/{project}/changes/thread:{target}:{repo}"),
+            format!("/projects/{project}/changes/github:9:42"),
+            format!("/projects/{project}/knowledge/{target}"),
+            format!("/projects/{project}/knowledge/{target}/"),
+            format!("/projects/{project}/incidents/{target}"),
+            format!("/projects/{project}/incidents/{target}/"),
         ] {
-            let redirect = super::web_routes::<()>(dir.path())
+            let response = super::web_routes::<()>(dir.path())
                 .oneshot(Request::get(&uri).body(Body::empty()).expect("request"))
                 .await
                 .expect("response");
-            assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT, "{uri}");
-            assert_eq!(
-                redirect.headers().get(axum::http::header::LOCATION).unwrap(),
-                &expected,
-                "{uri}"
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            assert!(
+                response
+                    .headers()
+                    .get(axum::http::header::LOCATION)
+                    .is_none(),
+                "{uri} must serve SPA index directly instead of redirecting"
             );
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("body");
+            assert_eq!(&body[..], b"<!doctype html>app", "{uri}");
         }
         for bad_uri in [
             format!("/projects/{project}/changes/not-a-uuid"),
@@ -670,6 +754,20 @@ mod web_routes_tests {
             "no-cache",
             "missing asset 404 must never be cached as immutable"
         );
+        // A chunk from another release must fail as a plain 404, not as the app shell:
+        // a browser then reports a failed module fetch instead of a MIME type error.
+        assert!(
+            missing
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_none_or(|value| !value.starts_with("text/html")),
+            "missing asset must not answer with index.html"
+        );
+        let body = axum::body::to_bytes(missing.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert!(!body.starts_with(b"<!doctype html>"), "missing asset body");
     }
 
     #[tokio::test]

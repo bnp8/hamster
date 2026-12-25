@@ -10,7 +10,9 @@ use std::time::Duration;
 use studio_core::turn_failure::TurnFailure;
 use tokio::time::Instant;
 
+mod cancel;
 mod liveness;
+pub(crate) use cancel::cancel as cancel_ask;
 pub(crate) use liveness::{LOST_AFTER, NOT_DELIVERED, NOT_SENT, SILENT_AFTER, UNCONFIRMED};
 
 const POLL_AFTER_MS: u64 = 2000;
@@ -88,6 +90,7 @@ pub(super) async fn queue(
     state: &AppState,
     grant: &Grant,
     args: &Value,
+    refused: &AppError,
 ) -> AppResult<Option<Value>> {
     let key = args["idempotencyKey"]
         .as_str()
@@ -103,6 +106,7 @@ pub(super) async fn queue(
         grant.actor_id,
         &send,
         grant.id,
+        refused,
     )
     .await?
     {
@@ -129,6 +133,100 @@ async fn owned(state: &AppState, grant: &Grant, args: &Value) -> AppResult<Uuid>
     }
     scoped(state, grant, id).await?;
     Ok(id)
+}
+
+/// The ask `args` names that a chat app's member follows and continues: their own, or one
+/// they take part in from its shared Slack thread (`conversations::readers::steers`). `true`
+/// when it is someone else's; the turn then acts with the member's own permissions. An ask
+/// they do not take part in (a direct message, a channel they are not in, a web ask, or one
+/// the starter only added them to read) is `NotFound`, as anyone else's ask is.
+pub(crate) async fn followed(
+    state: &AppState,
+    grant: &Grant,
+    args: &Value,
+) -> AppResult<(Uuid, bool)> {
+    match owned(state, grant, args).await {
+        Ok(id) => return Ok((id, false)),
+        Err(AppError::NotFound) if crate::chat::Provider::parse(&grant.client_id).is_some() => {}
+        Err(error) => return Err(error),
+    }
+    let id = args["invocationId"]
+        .as_str()
+        .and_then(|v| Uuid::parse_str(v).ok())
+        .ok_or(AppError::NotFound)?;
+    // A participant may also be a private teammate recipient. Keep those answers
+    // on the routed path even when this connection can follow the Slack ask.
+    let shared: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_conversations c WHERE c.id=$1 AND c.org_id=$2 AND c.project_id=$3
+           AND c.creation_operation LIKE 'mcp-invocation-%' AND c.thread_id IS NULL AND NOT c.isolated
+           AND NOT EXISTS(SELECT 1 FROM intelligence_native_inputs q JOIN jsonb_array_elements($4) response
+             ON response->>'requestId'=q.input_request_id
+             WHERE q.conversation_id=c.id AND q.session_id=c.harness_session_id
+               AND q.native_request->'action'->'input' ? 'teammateRouteId'))")
+        .bind(id)
+        .bind(grant.org_id)
+        .bind(grant.project_id)
+        .bind(args.get("responses").filter(|r|r.is_array()))
+        .fetch_one(&state.pool)
+        .await?;
+    if !shared {
+        return Err(AppError::NotFound);
+    }
+    // Only an ask the member takes part in from its shared Slack thread: a direct message,
+    // a private channel they are not in or a web ask stays its starter's.
+    match crate::integrations::conversations::readers::steers(
+        state,
+        grant.actor_id,
+        grant.org_id,
+        id,
+        Some(grant.project_id),
+    )
+    .await?
+    {
+        Ok(()) => Ok((id, true)),
+        Err(_) => Err(AppError::NotFound),
+    }
+}
+
+/// The ask a cancel may stop, and the asker it is read and stopped as: the caller's own ask,
+/// or, for an admin of this instance, another member's ask in the connection's project.
+async fn cancellable(state: &AppState, grant: &Grant, args: &Value) -> AppResult<(Uuid, Grant)> {
+    match followed(state, grant, args).await {
+        Ok((id, _)) => return Ok((id, grant.clone())),
+        Err(AppError::NotFound) => {}
+        Err(error) => return Err(error),
+    }
+    let id = args["invocationId"]
+        .as_str()
+        .and_then(|v| Uuid::parse_str(v).ok())
+        .ok_or(AppError::NotFound)?;
+    let asker: Option<Uuid> = sqlx::query_scalar("SELECT creator_id FROM agent_conversations WHERE id=$1 AND org_id=$2 AND project_id=$3 AND creation_operation LIKE 'mcp-invocation-%' AND NOT isolated")
+        .bind(id)
+        .bind(grant.org_id)
+        .bind(grant.project_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    let Some(asker) = asker else {
+        return Err(AppError::NotFound);
+    };
+    // The member's own admin role, which the connection's project scope cannot see.
+    match state
+        .authz
+        .across_projects()
+        .check(grant.actor_id, grant.org_id, grant.org_id, "manage_org")
+        .await
+    {
+        Ok(_) => Ok((
+            id,
+            Grant {
+                actor_id: asker,
+                ..grant.clone()
+            },
+        )),
+        // Another member's ask stays out of sight for everyone else.
+        Err(AppError::Forbidden | AppError::NotFound) => Err(AppError::NotFound),
+        Err(error) => Err(error),
+    }
 }
 
 /// The member's own ask started in Studio's chat, read for the chat bridge's events only: not
@@ -390,23 +488,168 @@ fn received_ids(events: &[Value]) -> Vec<&str> {
     ids
 }
 
+/// How long a follow-up's hold lasts without renewal. Its holder renews it every third of
+/// this while the start runs (`Continuing`), so a slow start keeps it and a stopped Studio's
+/// hold ends within this long.
+static CONTINUING_LEASE_SECONDS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(90);
+/// How long a holder renews at most. A live start is confirmed or refused well within this
+/// (`CHIEF_START_CONFIRM_MIN` and the settle wait), so a start that hangs while its Studio
+/// stays up gives the conversation back within this plus one lease.
+static CONTINUING_RENEW_SECONDS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(120);
+
+/// Shortens the lease and the renewal limit for a test, until the guard is dropped.
+#[cfg(test)]
+pub(crate) struct ContinuingTimesForTest;
+
+#[cfg(test)]
+impl ContinuingTimesForTest {
+    pub(crate) fn set(lease: u32, renew: u32) -> Self {
+        CONTINUING_LEASE_SECONDS.store(lease, std::sync::atomic::Ordering::SeqCst);
+        CONTINUING_RENEW_SECONDS.store(renew, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ContinuingTimesForTest {
+    fn drop(&mut self) {
+        CONTINUING_LEASE_SECONDS.store(90, std::sync::atomic::Ordering::SeqCst);
+        CONTINUING_RENEW_SECONDS.store(120, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn continuing_lease() -> f64 {
+    f64::from(CONTINUING_LEASE_SECONDS.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+fn continuing_renewal_limit() -> Duration {
+    Duration::from_secs(u64::from(
+        CONTINUING_RENEW_SECONDS.load(std::sync::atomic::Ordering::SeqCst),
+    ))
+}
+
+/// A follow-up's hold on its conversation from its idle check until its message is recorded.
+/// Two follow-ups with different keys (a new Slack DM and a reply in an older root, or two MCP
+/// calls) would otherwise both read "finished" and both start a turn. While held it renews its
+/// lease in the background; dropping it stops the renewal and releases the hold in the
+/// background, so neither ever delays the turn.
+pub(crate) struct Continuing {
+    pool: sqlx::PgPool,
+    conversation: Uuid,
+    token: String,
+    renewal: tokio::task::JoinHandle<()>,
+}
+
+impl Continuing {
+    /// Keeps a hold this caller has just taken (`token` in `continuing_operation`).
+    pub(crate) fn kept(pool: &sqlx::PgPool, conversation: Uuid, token: String) -> Self {
+        let renewal = {
+            let pool = pool.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                let until = Instant::now() + continuing_renewal_limit();
+                loop {
+                    tokio::time::sleep(Duration::from_secs_f64(continuing_lease() / 3.0)).await;
+                    if Instant::now() >= until {
+                        tracing::warn!(%conversation, "follow-up start still running; its hold is no longer renewed");
+                        return;
+                    }
+                    match sqlx::query("UPDATE agent_conversations SET continuing_until=now()+make_interval(secs=>$3) WHERE id=$1 AND continuing_operation=$2")
+                        .bind(conversation)
+                        .bind(&token)
+                        .bind(continuing_lease())
+                        .execute(&pool)
+                        .await
+                    {
+                        Ok(done) if done.rows_affected() == 1 => {}
+                        // Another follow-up took over after this one's delivery was recorded.
+                        Ok(_) => return,
+                        Err(error) => {
+                            tracing::warn!(%error, %conversation, "follow-up hold not renewed; it may expire");
+                        }
+                    }
+                }
+            })
+        };
+        Self {
+            pool: pool.clone(),
+            conversation,
+            token,
+            renewal,
+        }
+    }
+}
+
+impl Drop for Continuing {
+    fn drop(&mut self) {
+        self.renewal.abort();
+        let pool = self.pool.clone();
+        let conversation = self.conversation;
+        let token = std::mem::take(&mut self.token);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            // The lease ends on its own; until then a follow-up hears that the conversation is
+            // busy or recovering (`continuation`).
+            if let Err(error) = sqlx::query("UPDATE agent_conversations SET continuing_operation=NULL,continuing_until=NULL WHERE id=$1 AND continuing_operation=$2")
+                .bind(conversation)
+                .bind(&token)
+                .execute(&pool)
+                .await
+            {
+                tracing::warn!(%error, %conversation, "follow-up hold not released; it expires");
+            }
+        });
+    }
+}
+
 /// The conversation a follow-up continues: the caller's own earlier ask, which must have
 /// finished unless this key already sent the follow-up (a retry delivers it at most once).
+/// A new follow-up also holds the conversation (`Continuing`) until its message is recorded.
+/// The hold is taken in the same statement as the retry check, so it adds no round trip, and
+/// it comes before the idle check: a second follow-up either finds the hold or finds the first
+/// one's delivery and its working turn. A hold whose follow-up already has its delivery
+/// recorded protects nothing more, so it passes on before its background release lands.
 async fn continuation(
     state: &AppState,
     grant: &Grant,
     args: &Value,
     send: &str,
-) -> AppResult<Uuid> {
-    let id = owned(state, grant, args).await?;
-    let retried: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM backend_operations WHERE org_id=$1 AND actor_id=$2 AND operation_id=$3 AND resource_id=$4)")
-        .bind(grant.org_id)
-        .bind(grant.actor_id)
-        .bind(send)
-        .bind(id)
-        .fetch_one(&state.pool)
-        .await?;
+) -> AppResult<(Uuid, bool, Option<Continuing>)> {
+    let (id, participant) = followed(state, grant, args).await?;
+    let token = format!("{}:{send}", grant.actor_id);
+    let (retried, claimed): (bool, bool) = sqlx::query_as(
+        "WITH prior AS (SELECT EXISTS(SELECT 1 FROM backend_operations WHERE org_id=$1 AND actor_id=$2 AND operation_id=$3 AND resource_id=$4) AS retried),
+         claim AS (UPDATE agent_conversations SET continuing_operation=$5,continuing_until=now()+make_interval(secs=>$6)
+                   WHERE id=$4 AND NOT (SELECT retried FROM prior)
+                     AND (continuing_until IS NULL OR continuing_until<now() OR continuing_operation=$5
+                          OR EXISTS(SELECT 1 FROM backend_operations o WHERE o.org_id=$1
+                                    AND o.actor_id=split_part(continuing_operation,':',1)::uuid
+                                    AND o.operation_id=substr(continuing_operation,38) AND o.resource_id=$4))
+                   RETURNING 1)
+         SELECT (SELECT retried FROM prior), EXISTS(SELECT 1 FROM claim)",
+    )
+    .bind(grant.org_id)
+    .bind(grant.actor_id)
+    .bind(send)
+    .bind(id)
+    .bind(&token)
+    .bind(continuing_lease())
+    .fetch_one(&state.pool)
+    .await?;
+    // A second call with the same key also passes here (`continuing_operation=$5`). Its send
+    // then meets the first one's reservation in `operations::begin`, which refuses a lease
+    // still being dispatched, or returns the finished receipt: the message is delivered once.
+    let hold = claimed.then(|| Continuing::kept(&state.pool, id, token));
     if !retried {
+        if hold.is_none() {
+            return Err(AppError::Conflict(
+                r#"That conversation is starting another follow-up, or recovering from one that did not finish. Wait for it (read discovery/<invocationId>) and continue in a minute."#.into(),
+            ));
+        }
         if liveness::deliveries(state, id).await?.unconfirmed() {
             return Err(AppError::Conflict(
                 "An earlier message in that conversation is not confirmed yet. Retry that ask with its own path, key and body, then continue.".into(),
@@ -425,7 +668,7 @@ async fn continuation(
             ));
         }
     }
-    Ok(id)
+    Ok((id, participant, hold))
 }
 
 /// Reduce one ask's turn (from `turn_range`) to an invocation status. A follow-up
@@ -451,6 +694,27 @@ pub(super) fn status(turn: &[Value], requests: &[Value]) -> (&'static str, Optio
     }
 }
 
+/// The text Chief wrote before asking a question in this turn: the last non-empty
+/// `message.completed` after the last `input.resolved`, so a second question never repeats an
+/// earlier preface.
+pub(super) fn input_preface(turn: &[Value]) -> Option<String> {
+    let start = turn
+        .iter()
+        .rposition(|e| e["type"] == "input.resolved")
+        .map_or(0, |index| index + 1);
+    turn[start..]
+        .iter()
+        .rev()
+        .filter(|e| e["type"] == "message.completed")
+        .find_map(|e| {
+            e["data"]["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        })
+}
+
 /// The failure of a failed ask whose turn says nothing Studio can read.
 fn unknown() -> TurnFailure {
     TurnFailure::from_event(&json!({"type":"turn.failed"})).expect("a failed turn")
@@ -461,6 +725,56 @@ pub(super) fn failed_error(failed: &TurnFailure) -> Value {
     json!({"code":-32000,"message":failed.sentence_with_id(),"failure":failed.to_json()})
 }
 
+/// A rate-limited ask's `error`: the model named as Settings names it, and in `failure` the
+/// absolute link (`settings`, `{"label","url"}`) to the model choice its sentence names, so
+/// an agent can give it to the person and Slack can draw it.
+async fn rate_limited_error(
+    state: &AppState,
+    actor: Uuid,
+    origin: &str,
+    mut failed: TurnFailure,
+) -> Value {
+    crate::provider_models::rate_limit_hint::name_model(&mut failed).await;
+    let link =
+        crate::provider_models::rate_limit_hint::settings_link(state, actor, origin, &failed).await;
+    with_settings_link(failed_error(&failed), link)
+}
+
+/// `error` with the failure's Settings link, when it has one.
+fn with_settings_link(mut error: Value, link: Option<Value>) -> Value {
+    if let Some(link) = link {
+        error["failure"]["settings"] = link;
+    }
+    error
+}
+
+/// Tool calls declared by one transcript event: either streaming argument deltas
+/// (`action.input.appended`) or complete tool requests (`actions.requested`, which Adam emits
+/// even for zero-argument tools and non-streaming providers).
+fn event_tools(event: &Value) -> Vec<(&str, Option<&Value>)> {
+    match event["type"].as_str() {
+        Some("action.input.appended") => event["data"]["name"]
+            .as_str()
+            .or(event["data"]["toolName"].as_str())
+            .map(|tool| vec![(tool, None)])
+            .unwrap_or_default(),
+        Some("actions.requested") => event["data"]["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|action| {
+                let tool = if action["kind"].as_str() == Some("load-skill") {
+                    "load_skill"
+                } else {
+                    action["toolName"].as_str().or(action["name"].as_str())?
+                };
+                Some((tool, action.get("input")))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// What a working turn has done so far, so a client that gets `working` back still learns
 /// the ask was accepted and is moving: completed steps and the most recent tools run.
 /// Tool names are Studio's identifiers, not agent-written text.
@@ -469,54 +783,103 @@ pub(super) fn progress(turn: &[Value]) -> Value {
         .iter()
         .filter(|e| e["type"] == "step.completed")
         .count();
-    let mut recent: Vec<&str> = turn
+    let mut calls: Vec<(&str, Option<&Value>)> = Vec::new();
+    for event in turn {
+        for (tool, input) in event_tools(event) {
+            // Avoid duplicating a tool when both `action.input.appended` and `actions.requested`
+            // describe the same call; keep the input from `actions.requested`.
+            if let Some(last) = calls.last_mut()
+                && last.0 == tool
+                && last.1.is_none()
+                && input.is_some()
+            {
+                last.1 = input;
+                continue;
+            }
+            calls.push((tool, input));
+        }
+    }
+    let recent: Vec<&str> = calls
         .iter()
         .rev()
-        .filter(|e| e["type"] == "action.input.appended")
-        .filter_map(|e| {
-            e["data"]["name"]
-                .as_str()
-                .or(e["data"]["toolName"].as_str())
-        })
         .take(3)
+        .map(|(tool, _)| *tool)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
         .collect();
-    recent.reverse();
-    let mut summary = match (!turn.is_empty(), recent.last()) {
+    let last = calls.last().copied();
+    let mut summary = match (!turn.is_empty(), last) {
         (false, _) => "Chief has your ask and is starting on it.".to_owned(),
         (true, None) => "Chief is thinking about your ask.".to_owned(),
-        (true, Some(last)) if steps == 0 => format!("Chief is {}.", activity(last)),
-        (true, Some(last)) => format!(
+        (true, Some((tool, input))) if steps == 0 => {
+            format!("Chief is {}.", activity_for(tool, input))
+        }
+        (true, Some((tool, input))) => format!(
             "Chief is {}, {steps} {} in.",
-            activity(last),
+            activity_for(tool, input),
             if steps == 1 { "step" } else { "steps" }
         ),
     };
     summary.push_str(&so_far(turn));
-    json!({"summary": summary, "stepsCompleted": steps, "recentTools": recent})
+    // The plain-words activity alone, for a short status line such as Slack's working status.
+    let activity = last.map(|(tool, input)| activity_for(tool, input));
+    json!({"summary": summary, "stepsCompleted": steps, "recentTools": recent, "activity": activity})
 }
 
 /// What a tool the agent runs is doing, in plain words.
-fn activity(tool: &str) -> String {
-    match tool.trim_start_matches("system_") {
+pub(crate) fn activity_for(tool: &str, input: Option<&Value>) -> String {
+    let name = tool.trim_start_matches("system_");
+    if name == "context" {
+        return match input.and_then(|v| v["kind"].as_str()) {
+            Some("threads") => "reading open threads".into(),
+            Some("thread") => "reading thread details".into(),
+            Some("project") => "checking project details".into(),
+            Some("document" | "revision") => "reading a project document".into(),
+            Some("events") => "checking recent activity".into(),
+            _ => "checking your team's existing decisions".into(),
+        };
+    }
+    match name {
         "orient" => "reading your project to get oriented".into(),
         "load_skill" => "reading its guide for this kind of work".into(),
-        "context" | "knowledge_context" | "decisions_list" | "decision_record" => {
-            "checking your team's existing decisions".into()
-        }
+        "knowledge_context" => "searching project knowledge".into(),
+        "decisions_list" | "decision_record" => "checking your team's existing decisions".into(),
         "feature_context" | "knowledge_neighbors" => "reading related knowledge".into(),
         "knowledge_files" => "reading and publishing your project's knowledge".into(),
+        "media_files" => "inspecting attached media".into(),
+        "create_prototype" => "building an interactive prototype".into(),
         "write_file" | "edit_file" => "drafting documents".into(),
         "read_file" | "list_files" | "glob" | "grep" => "reading files".into(),
-        "memory_search" => "checking team memory".into(),
-        "research_list" => "looking through earlier research".into(),
-        "research_search" | "research_fetch" | "research_read" => "researching on the web".into(),
+        "memory_search" | "memory_remember" | "memory_forget" => "checking team memory".into(),
+        "search" => "searching your team's records".into(),
+        "recent_work" => "reading your team's recent work".into(),
+        "read_hit" => "reading a thread or document".into(),
+        "source_changes_list" | "source_change_get" => "checking code changes".into(),
+        "research_list" => "checking your project's repositories".into(),
+        "research_search" => "searching your project's code".into(),
+        "research_read" => "reading your project's code".into(),
+        "research_fetch" | "fetch_url" => "reading a registered source".into(),
+        "search_web" => "searching the web".into(),
+        "source_readiness"
+        | "source_repositories_list"
+        | "source_repositories_select"
+        | "source_repositories_new" => "checking your project's repositories".into(),
         "people_list" | "teammate_prepare" => "checking who is on your team".into(),
+        "conversation_readers" => "letting a teammate open this conversation".into(),
         "terminology_check" | "vocabulary_correct" => "checking your team's terms".into(),
         "repositories_list" | "repository_checkout" => "looking at your code".into(),
         "team_question" | "ask_question" => "preparing a question for you".into(),
         "create_thread" => "starting a thread for the work".into(),
+        "message_thread" => "messaging the thread".into(),
+        "comment_thread" => "commenting on the thread".into(),
+        "stop_thread" => "stopping the thread".into(),
+        "team_status" | "pickup_comment" => "checking thread status".into(),
+        "clock" => "checking the current time".into(),
         "bash" => "working in its workspace".into(),
         "signals_inspect" | "signals_investigate" => "checking your project's telemetry".into(),
+        "signals_lookup_error" => "looking up an error record".into(),
+        "incidents_list" | "incident_get" => "checking your project's incidents".into(),
         other => format!("using its {} tool", other.replace('_', " ")),
     }
 }
@@ -622,6 +985,13 @@ fn started_threads(turn: &[Value], origin: &str) -> Vec<Value> {
             continue;
         };
         let mut started = json!({"threadId": thread, "state": result["output"]["state"]});
+        if let Some(title) = result["output"]["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
+            started["title"] = json!(title);
+        }
         if let Ok(id) = Uuid::parse_str(thread) {
             started["studioUrl"] = json!(links::thread(origin, &id.to_string()));
         }
@@ -646,12 +1016,33 @@ pub(crate) async fn observed_threads(
     origin: &str,
 ) -> AppResult<Vec<Value>> {
     let mut started = Vec::new();
-    for thread in crate::team_work::started_by(&state.pool, org, invocation).await? {
-        started.push(json!({
+    let thread_ids = crate::team_work::started_by(&state.pool, org, invocation).await?;
+    let titles: std::collections::HashMap<Uuid, String> = if thread_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, title FROM workspace_threads WHERE id = ANY($1)",
+        )
+        .bind(&thread_ids)
+        .fetch_all(&state.pool)
+        .await?
+        .into_iter()
+        .collect()
+    };
+    for thread in thread_ids {
+        let mut entry = json!({
             "threadId": thread,
             "state": crate::team_work::observed_state(&state.pool, thread).await?,
             "studioUrl": links::thread(origin, &thread.to_string()),
-        }));
+        });
+        if let Some(title) = titles
+            .get(&thread)
+            .map(|title| title.trim())
+            .filter(|title| !title.is_empty())
+        {
+            entry["title"] = json!(title);
+        }
+        started.push(entry);
     }
     for reported in started_threads(turn, origin) {
         if !started
@@ -662,6 +1053,139 @@ pub(crate) async fn observed_threads(
         }
     }
     Ok(started)
+}
+
+/// The project a completed turn's telemetry setup guide offered Set it up for, if any, and the
+/// full guide when the answer was short, for a Slack reply that cannot show the button. The
+/// Slack reply checks access itself.
+fn telemetry_setup(turn: &[Value]) -> Option<Value> {
+    turn.iter()
+        .filter(|event| event["type"] == "action.result")
+        .map(|event| &event["data"]["result"])
+        .filter(|result| result["isError"] != true)
+        .map(|result| &result["output"])
+        .filter(|output| output["topic"] == "telemetry")
+        .filter_map(offered_setup)
+        .next_back()
+}
+
+/// The setup card one telemetry guide offers, if any.
+pub(crate) fn offered_setup(guide: &Value) -> Option<Value> {
+    let project = Uuid::parse_str(guide["setUp"]["projectId"].as_str()?).ok()?;
+    let mut setup = json!({ "projectId": project });
+    if let Some(repository) = guide["setUp"]["repository"].as_str() {
+        setup["repository"] = json!(repository);
+    }
+    if let Some(full) = crate::telemetry::full_answer_if_short(guide) {
+        setup["guide"] = json!(full);
+    }
+    Some(setup)
+}
+
+/// The latest inline card a completed turn's tool calls produced, mirroring the web app's
+/// `inlineCardOf` projection so chat providers like Slack can render matching action buttons
+/// or a safe link fallback. Carries only non-secret state fields (never OAuth URLs, tokens, or
+/// widget-only `_meta` keys).
+fn inline_card(turn: &[Value]) -> Option<Value> {
+    let mut latest: Option<(crate::cards::CardKind, Value)> = None;
+    for event in turn {
+        if matches!(
+            event["type"].as_str(),
+            Some("input.requested" | "authorization.required")
+        ) {
+            if latest
+                .as_ref()
+                .is_some_and(|(kind, _)| *kind == crate::cards::CardKind::Threads)
+            {
+                latest = None;
+            }
+            continue;
+        }
+        if event["type"] != "action.result" {
+            continue;
+        }
+        let result = &event["data"]["result"];
+        let tool_name = result["toolName"].as_str().unwrap_or_default();
+        // A `threads` list card is a transient read-list lookup: if any subsequent non-housekeeping
+        // tool call runs after it in the same turn (including an empty/silent `threads` lookup that
+        // returns a raw JSON array, or an errored follow-up tool), that earlier thread list was an
+        // intermediate research step and must not trail the reply.
+        if latest
+            .as_ref()
+            .is_some_and(|(kind, _)| *kind == crate::cards::CardKind::Threads)
+            && !matches!(tool_name, "clock" | "load_skill")
+        {
+            latest = None;
+        }
+        let output = &result["output"];
+        if result["isError"] == true || !output.is_object() || output.get("error").is_some() {
+            continue;
+        }
+        let declared = &output["card"];
+        let raw_kind = declared["kind"].as_str().or(match tool_name {
+            "source_readiness"
+            | "source_repositories_list"
+            | "source_repositories_select"
+            | "source_repositories_new" => Some("github"),
+            _ => None,
+        });
+        let parsed_kind = raw_kind.and_then(crate::cards::CardKind::parse);
+        let Some(parsed_kind) = parsed_kind else {
+            continue;
+        };
+        if parsed_kind == crate::cards::CardKind::Source {
+            let mut card = serde_json::Map::new();
+            card.insert(
+                "kind".into(),
+                json!(raw_kind.map(str::trim).unwrap_or("github")),
+            );
+            if let Some(project_id) = declared["projectId"]
+                .as_str()
+                .or_else(|| output["projectId"].as_str())
+                .filter(|id| Uuid::parse_str(id).is_ok())
+            {
+                card.insert("projectId".into(), json!(project_id));
+            }
+            let provider = output["provider"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(provider) = provider {
+                card.insert("provider".into(), json!(provider));
+            }
+            for key in [
+                "sourceReady",
+                "githubConnected",
+                "mustConnectGitHub",
+                "appConfigured",
+                "canConfigure",
+            ] {
+                if let Some(val) = output[key].as_bool() {
+                    card.insert(key.into(), json!(val));
+                }
+            }
+            if provider != Some("our_git")
+                && output["sourceReady"] != true
+                && let Some(val) = declared["ourGitCreationAvailable"]
+                    .as_bool()
+                    .or_else(|| output["ourGitCreationAvailable"].as_bool())
+            {
+                card.insert("ourGitCreationAvailable".into(), json!(val));
+            }
+            if let Some(open_picker) = declared["openPicker"].as_bool() {
+                card.insert("openPicker".into(), json!(open_picker));
+            }
+            if declared["newRepository"].is_object() {
+                card.insert("newRepository".into(), json!(true));
+            }
+            latest = Some((parsed_kind, Value::Object(card)));
+        } else if let Some(projected) =
+            crate::cards::chief::sanitize_projected_card(parsed_kind, declared)
+        {
+            latest = Some((parsed_kind, projected));
+        }
+    }
+    latest.map(|(_, card)| card)
 }
 
 /// Documents a turn published, from the results of its `knowledge_files` calls that published.
@@ -691,6 +1215,68 @@ fn published(turn: &[Value]) -> Vec<Value> {
         }
     }
     documents
+}
+
+/// Interactive prototypes created during a turn, from the results of its `create_prototype`
+/// calls. IDs and URLs are validated and rebuilt from Studio's origin so Chief cannot forge
+/// links. Deduplicated by `mediaId`, preserving first-seen order with the latest metadata.
+pub(crate) fn created_media(turn: &[Value], origin: &str) -> Vec<Value> {
+    let base = origin.trim_end_matches('/');
+    let mut items: Vec<Value> = Vec::new();
+    for event in turn.iter().filter(|e| {
+        e["type"] == "action.result" && e["data"]["result"]["toolName"] == "create_prototype"
+    }) {
+        let result = &event["data"]["result"];
+        if result["isError"] == true {
+            continue;
+        }
+        let output = &result["output"];
+        let Some(id_str) = output["mediaId"].as_str() else {
+            continue;
+        };
+        let Ok(id) = Uuid::parse_str(id_str) else {
+            continue;
+        };
+        let Some(caption) = output["caption"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let kind = output["kind"].as_str().unwrap_or("html");
+        let url = format!("{base}/api/v1/media/{id}");
+        let preview_url = output["previewUrl"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|_| format!("{base}/api/v1/media/{id}/preview"));
+        let targets: Vec<String> = output["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let mut entry = json!({
+            "mediaId": id.to_string(),
+            "kind": kind,
+            "caption": caption,
+            "url": url,
+        });
+        if let Some(preview_url) = preview_url {
+            entry["previewUrl"] = json!(preview_url);
+        }
+        if !targets.is_empty() {
+            entry["targets"] = json!(targets);
+        }
+        match items
+            .iter_mut()
+            .find(|known| known["mediaId"] == id.to_string())
+        {
+            Some(known) => *known = entry,
+            None => items.push(entry),
+        }
+    }
+    items
 }
 
 /// A failed ask's fields: its error with the recovery that fits what the turn had done, what it
@@ -781,6 +1367,8 @@ enum ReadMode {
     /// Interactive read (`read discovery/<id>`): copies fresh events from the active harness,
     /// falling back to stored records only while the workspace is starting or failed to start.
     Live,
+    /// Stop must remain available even if the question has no verifiable respondent.
+    Cancel,
     /// Background event sweep read (`events::sweep`): reads Studio's stored transcript without
     /// contacting the harness or bumping workspace activity.
     Stored,
@@ -813,7 +1401,7 @@ async fn invocation_with(
             super::super::conversations::stored_history(state, grant.actor_id, id).await?,
             false,
         ),
-        ReadMode::Live => {
+        ReadMode::Live | ReadMode::Cancel => {
             match super::super::conversations::history_as(state, grant.actor_id, id).await {
                 Err(error)
                     if crate::team_work::workspace::is_starting(&error)
@@ -878,7 +1466,7 @@ async fn invocation_with(
             )
             .await?
         }
-        ReadMode::Live if starting => {
+        ReadMode::Live | ReadMode::Cancel if starting => {
             // Before its first session an ask has no questions.
             match crate::intelligence::presentation::stored_channel_requests(
                 state,
@@ -891,8 +1479,15 @@ async fn invocation_with(
                 requests => requests?,
             }
         }
-        ReadMode::Live => {
-            crate::intelligence::presentation::channel_requests(state, grant.actor_id, id).await?
+        ReadMode::Live | ReadMode::Cancel => {
+            match crate::intelligence::presentation::channel_requests(state, grant.actor_id, id)
+                .await
+            {
+                Err(AppError::QuestionResponderUnavailable) if mode == ReadMode::Cancel => {
+                    Vec::new()
+                }
+                requests => requests?,
+            }
         }
     };
     crate::intelligence::outreach::question_delivery(state, grant.actor_id, id, &mut requests)
@@ -912,23 +1507,21 @@ async fn invocation_with(
         super::super::conversations::questions::ended(&state.pool, id, grant.actor_id).await?;
     // The turn stopped on a question that has since ended: nothing runs and nothing waits, so
     // the ask is finished; its reason says why and what to do, instead of reading as working.
+    // It is finished for everyone in the conversation, not only for the person it asked.
+    let asked: Vec<&str> = events
+        .iter()
+        .filter(|e| e["type"] == "input.requested")
+        .filter_map(|e| e["data"]["requests"].as_array())
+        .flatten()
+        .filter_map(|r| r["requestId"].as_str())
+        .collect();
     let parked_on_ended = requests.is_empty()
-        && ended.iter().any(|q| {
-            q["ending"] != "session_ended"
-                && events.iter().any(|e| {
-                    e["type"] == "input.requested"
-                        && e["data"]["requests"]
-                            .as_array()
-                            .is_some_and(|r| r.iter().any(|r| r["requestId"] == q["requestId"]))
-                })
-        });
-    let ended_reason = ended.first().map(|q| {
-        format!(
-            "{} {}",
-            q["reason"].as_str().unwrap_or_default(),
-            q["step"].as_str().unwrap_or_default()
-        )
-    });
+        && !asked.is_empty()
+        && super::super::conversations::questions::any_ended(&state.pool, id, &asked).await?;
+    let ended_reason = ended
+        .first()
+        .and_then(|q| q["reason"].as_str())
+        .map(str::to_owned);
     if !ended.is_empty() {
         value["endedQuestions"] = json!(
             ended
@@ -941,16 +1534,42 @@ async fn invocation_with(
                 .collect::<Vec<_>>()
         );
     }
+    let cancelled = match ask {
+        Some(ask) => cancel::recorded(&state.pool, id, &ask.operation).await?,
+        None => None,
+    };
     match status(events, &requests) {
+        // A cancelled ask reads cancelled however its turn ended.
+        _ if cancelled.is_some() => {
+            let cancellation = cancelled.as_ref().expect("checked above");
+            for (field, content) in
+                cancel::fields(events, state.config.origin(), cancellation, grant.actor_id)
+            {
+                value[field] = content;
+            }
+        }
         _ if parked_on_ended => {
             value["status"] = json!("completed");
-            value["result"] = json!({"text": format!("Chief asked a question that ended before it was answered. {}", ended_reason.unwrap_or_default().replace("Reply below to carry on", "Send a follow-up to carry on"))});
+            value["result"] = json!({"text": format!("Chief asked a question. {} Send a follow-up to carry on.", ended_reason.as_deref().unwrap_or("It can no longer be answered."))});
             value["published"] = json!(published(events));
         }
         ("failed", error) => {
+            let error = match TurnFailure::latest(events) {
+                Some(failed) if failed.model.is_some() => Some(
+                    rate_limited_error(state, grant.actor_id, state.config.origin(), failed).await,
+                ),
+                _ => error,
+            };
             for (field, content) in failure(events, state.config.origin(), error) {
                 value[field] = content;
             }
+            let _ = crate::provider_models::fallback::attach_to_failed_ask(
+                state,
+                id,
+                grant.actor_id,
+                &mut value,
+            )
+            .await;
         }
         ("input_required", _) => {
             value["status"] = json!("input_required");
@@ -960,11 +1579,20 @@ async fn invocation_with(
                     .filter_map(|r| Some((r["requestId"].as_str()?.to_owned(), r.clone())))
                     .collect::<serde_json::Map<String, Value>>()
             );
+            if let Some(preface) = input_preface(events) {
+                value["preface"] = json!(preface);
+            }
         }
         ("completed", reply) => {
             value["status"] = json!("completed");
             value["result"] = result(reply.unwrap_or(Value::Null), state.config.origin());
             value["published"] = json!(published(events));
+            if let Some(card) = inline_card(events) {
+                value["card"] = card;
+            }
+            if let Some(setup) = telemetry_setup(events) {
+                value["telemetrySetup"] = setup;
+            }
             // The delivery runs on after this answer: the client offers updates now.
             // `startedThreads` is filled below, from what the invocation started.
         }
@@ -999,11 +1627,12 @@ async fn invocation_with(
                         report["summary"] = json!(line);
                     }
                     if facts.queued {
-                        report["summary"] = json!(match &facts.delivery {
-                            Some((_, at)) => liveness::workspace_starting_summary(
+                        report["summary"] = json!(match (&facts.waiting, &facts.delivery) {
+                            (Some(why), _) => liveness::workspace_waiting_summary(why),
+                            (None, Some((_, at))) => liveness::workspace_starting_summary(
                                 chrono::Utc::now() - (*at).max(facts.asked_at)
                             ),
-                            None => liveness::WORKSPACE_STARTING.to_owned(),
+                            (None, None) => liveness::WORKSPACE_STARTING.to_owned(),
                         });
                     }
                     report["lastActivityAt"] =
@@ -1018,11 +1647,37 @@ async fn invocation_with(
             }
         }
     }
-    if matches!(value["status"].as_str(), Some("completed" | "failed")) {
+    if matches!(
+        value["status"].as_str(),
+        Some("completed" | "failed" | "cancelled")
+    ) {
         let started =
             observed_threads(state, grant.org_id, id, events, state.config.origin()).await?;
         if !started.is_empty() {
             value["startedThreads"] = json!(started);
+        }
+        let mut media_items = created_media(events, state.config.origin());
+        if !media_items.is_empty() {
+            let ids: Vec<Uuid> = media_items
+                .iter()
+                .filter_map(|item| item["mediaId"].as_str()?.parse().ok())
+                .collect();
+            let member_links = crate::media::issue_member_links(state, grant.id, &ids)
+                .await
+                .unwrap_or_default();
+            for item in &mut media_items {
+                if let Some(media_id) = item["mediaId"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    && let Some(link) = member_links.iter().find(|l| l.media_id == media_id)
+                {
+                    item["memberUrl"] = json!(link.url);
+                    if let Some(preview) = &link.preview_url {
+                        item["memberPreviewUrl"] = json!(preview);
+                    }
+                }
+            }
+            value["media"] = json!(media_items);
         }
     }
     Ok(value)
@@ -1100,13 +1755,8 @@ pub(super) fn signal(events: &[Value]) -> Signal {
     let activity = events
         .iter()
         .rev()
-        .filter(|e| e["type"] == "action.input.appended")
-        .find_map(|e| {
-            e["data"]["toolName"]
-                .as_str()
-                .or(e["data"]["name"].as_str())
-        })
-        .map(|tool| format!("Chief is running {tool}."));
+        .find_map(|e| event_tools(e).into_iter().next_back())
+        .map(|(tool, _)| format!("Chief is running {tool}."));
     Signal::Moved { decisive, activity }
 }
 
@@ -1179,29 +1829,6 @@ where
     current
 }
 
-/// Longest a held ask goes without sending progress. It is well below the 300 s that some
-/// clients (Claude Code) wait for a result or progress before they abort the call.
-pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(15);
-
-/// Runs `work`, calling `beat` every `KEEP_ALIVE` until it ends, so a held ask reports
-/// progress through each part that sends none of its own: the first send and read, the
-/// opening of the live read, and long runs of events from one tool.
-pub(crate) async fn keep_alive<T, B, BF>(work: impl Future<Output = T>, mut beat: B) -> T
-where
-    B: FnMut() -> BF,
-    BF: Future<Output = ()>,
-{
-    let mut work = std::pin::pin!(work);
-    let mut tick = tokio::time::interval_at(Instant::now() + KEEP_ALIVE, KEEP_ALIVE);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            out = &mut work => return out,
-            _ = tick.tick() => beat().await,
-        }
-    }
-}
-
 pub(super) async fn execute(
     state: &AppState,
     grant: &Grant,
@@ -1215,13 +1842,22 @@ pub(super) async fn execute(
                 .ok_or_else(|| AppError::Invalid("idempotencyKey is required.".into()))?;
             let (create, send) = operations(grant.project_id, key)?;
             let text = message(args)?;
+            let media_ids = crate::media::payload_ids(args)?;
             let coding_agent = crate::team_work::coding_agent(args)?;
             let continued = args
                 .get("continueInvocationId")
                 .is_some_and(|v| !v.is_null());
+            // Held until this arm ends: past the send, whose delivery then blocks the next.
+            let mut _continuing = None;
+            let mut participant = false;
             let conversation = match args.get("continueInvocationId").filter(|v| !v.is_null()) {
                 Some(earlier) => {
-                    continuation(state, grant, &json!({ "invocationId": earlier }), &send).await?
+                    let (id, followed_by_participant, hold) =
+                        continuation(state, grant, &json!({ "invocationId": earlier }), &send)
+                            .await?;
+                    _continuing = hold;
+                    participant = followed_by_participant;
+                    id
                 }
                 None => {
                     let id = super::super::conversations::ensure(
@@ -1251,7 +1887,11 @@ pub(super) async fn execute(
                     .execute(&state.pool)
                     .await?;
             }
-            scoped(state, grant, conversation).await?;
+            // A participant holds no grant on the starter's conversation: `followed` kept it
+            // to the connection's project, and sending opens it as theirs (`readers`).
+            if !participant {
+                scoped(state, grant, conversation).await?;
+            }
             if !crate::team_work::workspace::placed(state, conversation).await?
                 && let Err(error) =
                     crate::team_work::workspace::ensure(state, grant.project_id).await
@@ -1261,10 +1901,67 @@ pub(super) async fn execute(
             // Delivery goes through the team workspace route, as any Chief message does. An ask
             // queued while the workspace started (`queue`) is Studio's dispatcher's to send: a
             // repeat with its key only reads it.
-            if let Err(error) =
+            // A chat app says where its message came from (`chat`), kept out of the words.
+            let chat = args
+                .get("chat")
+                .filter(|c| c.is_object())
+                .filter(|_| crate::chat::Provider::parse(&grant.client_id).is_some());
+            // A follow-up from outside the chat app (another agent, over MCP) in a conversation
+            // from a Slack channel thread stays that thread's, as one typed in Hamster does:
+            // it reads `Name: words`, and Chief's answer posts in the thread too.
+            let from_slack = if chat.is_none() && continued {
+                super::super::conversations::from_slack_thread(state, grant.actor_id, conversation)
+                    .await?
+            } else {
+                None
+            };
+            let hamster_chat = from_slack
+                .as_deref()
+                .map(|speaker| json!({"place":"hamster","speaker":speaker}));
+            let text = match from_slack.as_deref() {
+                Some(speaker) => crate::chat::addressee::said(speaker, &text, &[]),
+                None => text,
+            };
+            let chat = chat.or(hamster_chat.as_ref());
+            let send_result = if media_ids.is_empty() && chat.is_none() {
                 super::super::conversations::send(state, grant.actor_id, conversation, &send, &text)
                     .await
-            {
+            } else {
+                const MEDIA_PREVIEW_BUDGET: usize = 1_500_000;
+                let mut budget = MEDIA_PREVIEW_BUDGET;
+                let files =
+                    crate::media::agent_parts(state, grant.actor_id, &media_ids, &mut budget)
+                        .await?;
+                match chat {
+                    Some(chat) => {
+                        super::super::conversations::send_chat(
+                            state,
+                            grant.actor_id,
+                            conversation,
+                            &send,
+                            &text,
+                            &files,
+                            &media_ids,
+                            chat,
+                        )
+                        .await
+                    }
+                    None => {
+                        super::super::conversations::send_with_provenance(
+                            state,
+                            grant.actor_id,
+                            conversation,
+                            &send,
+                            &text,
+                            &files,
+                            &media_ids,
+                            None,
+                        )
+                        .await
+                    }
+                }
+            };
+            if let Err(error) = send_result {
                 let queued = matches!(error, AppError::Unavailable(_))
                     && super::super::conversations::admission::queued(
                         state,
@@ -1276,6 +1973,11 @@ pub(super) async fn execute(
                 if !queued {
                     return Err(error);
                 }
+            } else if from_slack.is_some()
+                && let Err(error) =
+                    crate::chat::worker::follow_hamster_turn(state, conversation, &send).await
+            {
+                tracing::warn!(%error, %conversation, "the answer to an agent's follow-up will not post in its Slack thread");
             }
             invocation(state, grant, conversation, Some(&send)).await
         }
@@ -1296,8 +1998,8 @@ pub(super) async fn execute(
                 .ok_or(AppError::NotFound)?;
             Ok(json!({"invocationId":id,"question":question}))
         }
-        "chief.get" => match owned(state, grant, args).await {
-            Ok(id) => invocation(state, grant, id, None).await,
+        "chief.get" => match followed(state, grant, args).await {
+            Ok((id, _)) => invocation(state, grant, id, None).await,
             Err(AppError::NotFound) => {
                 teammate_view(
                     state,
@@ -1348,10 +2050,23 @@ pub(super) async fn execute(
             .await
         }
         "chief.update" => {
-            let owner_answers = answers(args, None)?;
-            match owned(state, grant, args).await {
-                Ok(id) => {
-                    for (request, answer, operation) in &owner_answers {
+            match followed(state, grant, args).await {
+                Ok((id, participant)) => {
+                    let responses = answers(args, participant.then_some(id))?;
+                    if responses.len() > 1 {
+                        let given: Vec<(&str, &str)> = responses
+                            .iter()
+                            .map(|(request, answer, _)| (request.as_str(), answer.as_str()))
+                            .collect();
+                        crate::intelligence::presentation::check_typed(
+                            state,
+                            grant.actor_id,
+                            id,
+                            &given,
+                        )
+                        .await?;
+                    }
+                    for (request, answer, operation) in &responses {
                         crate::intelligence::presentation::channel_reply(
                             state,
                             grant.actor_id,
@@ -1423,25 +2138,28 @@ pub(super) async fn execute(
             }
         }
         "chief.cancel" => {
-            let id = owned(state, grant, args).await?;
-            let current = invocation(state, grant, id, None).await?;
-            if matches!(
-                current["status"].as_str(),
-                Some("completed" | "failed" | "cancelled")
-            ) {
-                return Ok(current);
-            }
-            // The route's general recovery (read it again, then retry) would loop: a retry is
-            // refused the same way until the ask finishes.
-            Err(AppError::ConflictWithRecovery {
-                message:
-                    "This ask is still running. A running Discovery ask cannot be stopped yet."
-                        .into(),
-                recovery: format!(
-                    "Do not retry the cancel. Wait for the ask to finish: read discovery/{id}. \
-                     To change its course, send a follow-up after it finishes: message discovery/{id}?key=<key>."
-                ),
-            })
+            let (id, asker) = cancellable(state, grant, args).await?;
+            // An admin acts on another member's ask, which this connection's own scope does
+            // not show: `cancellable` checked the admin and the ask's project, so the ask is
+            // read and stopped as its asker would.
+            let unscoped;
+            let state = if asker.actor_id == grant.actor_id {
+                state
+            } else {
+                unscoped = AppState {
+                    authz: std::sync::Arc::new(state.authz.across_projects()),
+                    ..state.clone()
+                };
+                &unscoped
+            };
+            cancel_ask(
+                state,
+                &asker,
+                grant.actor_id,
+                id,
+                args["operationId"].as_str(),
+            )
+            .await
         }
         _ => Err(AppError::Invalid("Unsupported Chief operation.".into())),
     }
@@ -1450,25 +2168,6 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Foundry, 23 November 2026: an ask to amend a large accepted document held the call
-    /// with no result and no progress, and Claude Code aborted it after 300 s on each try.
-    #[tokio::test(start_paused = true)]
-    async fn a_hold_with_no_events_still_sends_progress_before_300_s() {
-        let beats = std::cell::Cell::new(Vec::new());
-        let started = Instant::now();
-        keep_alive(tokio::time::sleep(Duration::from_secs(300)), || {
-            let mut seen = beats.take();
-            seen.push(started.elapsed());
-            beats.set(seen);
-            async {}
-        })
-        .await;
-        let beats = beats.take();
-        assert_eq!(beats.first(), Some(&KEEP_ALIVE));
-        assert!(beats.windows(2).all(|w| w[1] - w[0] <= KEEP_ALIVE));
-        assert!(Duration::from_secs(300) - *beats.last().unwrap() <= KEEP_ALIVE);
-    }
 
     /// Foundry, 11 November 2026: an ask ran 29 steps and started a delivery thread, then a
     /// model call was cut off. The client was told only "failed" with the model error's text
@@ -1495,7 +2194,7 @@ mod tests {
         assert_eq!(
             started,
             vec![
-                json!({"threadId":"13bd2396-7067-497c-9191-b55055d70eae","state":"queued","studioUrl":"https://studio.example/#thread=13bd2396-7067-497c-9191-b55055d70eae"})
+                json!({"threadId":"13bd2396-7067-497c-9191-b55055d70eae","state":"queued","studioUrl":"https://studio.example/threads/13bd2396-7067-497c-9191-b55055d70eae"})
             ]
         );
         // A turn that failed before any step started nothing, and says so.
@@ -1529,7 +2228,7 @@ mod tests {
             "http://localhost:3000",
         ] {
             let started = started_threads(&turn, origin);
-            assert_eq!(started[0]["studioUrl"], format!("{origin}/#thread={id}"));
+            assert_eq!(started[0]["studioUrl"], format!("{origin}/threads/{id}"));
             assert!(started[1].get("studioUrl").is_none());
         }
     }
@@ -1580,6 +2279,325 @@ mod tests {
         );
         assert!(published(&[draft, other]).is_empty());
         assert!(published(&[json!({"type":"message.received"})]).is_empty());
+    }
+
+    #[test]
+    fn telemetry_setup_names_only_the_project_of_a_successful_guide() {
+        let project = Uuid::new_v4();
+        let guide = |is_error: bool, set_up: Value| {
+            json!({"type":"action.result","data":{"result":{
+                "toolName":"workspace_setup_help","isError":is_error,
+                "output":{"topic":"telemetry","envLines":["OTEL_SERVICE_NAME=<your app>"],"setUp":set_up}}}})
+        };
+        assert_eq!(
+            telemetry_setup(&[guide(false, json!({"projectId": project}))]),
+            Some(json!({"projectId": project}))
+        );
+        assert_eq!(
+            telemetry_setup(&[guide(true, json!({"projectId": project}))]),
+            None
+        );
+        assert_eq!(telemetry_setup(&[guide(false, Value::Null)]), None);
+        assert_eq!(telemetry_setup(&[json!({"type":"message.received"})]), None);
+    }
+
+    #[test]
+    fn inline_card_extracts_latest_github_card_without_secrets() {
+        let project = Uuid::new_v4();
+        let readiness = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "source_readiness",
+                    "output": {
+                        "projectId": project,
+                        "provider": "github",
+                        "sourceReady": false,
+                        "githubConnected": false,
+                        "appConfigured": true,
+                        "connectUrl": "https://github.com/apps/x/installations/new?state=secret",
+                        "card": {"kind": "github", "projectId": project}
+                    }
+                }
+            }
+        });
+        let picker = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "source_repositories_list",
+                    "output": {
+                        "projectId": project,
+                        "provider": "github",
+                        "sourceReady": false,
+                        "githubConnected": true,
+                        "mustConnectGitHub": false,
+                        "card": {"kind": "github", "projectId": project, "openPicker": true}
+                    }
+                }
+            }
+        });
+        let other = json!({
+            "type": "action.result",
+            "data": {"result": {"toolName": "team_status", "output": {"projectId": project}}}
+        });
+
+        let first = inline_card(std::slice::from_ref(&readiness)).expect("readiness card");
+        assert_eq!(first["kind"], "github");
+        assert_eq!(first["projectId"], project.to_string());
+        assert_eq!(first["sourceReady"], false);
+        assert_eq!(first["githubConnected"], false);
+        assert!(
+            first.get("connectUrl").is_none(),
+            "never forward OAuth URLs"
+        );
+
+        let latest = inline_card(&[readiness, picker, other.clone()]).expect("latest card wins");
+        assert_eq!(latest["openPicker"], true);
+        assert_eq!(latest["githubConnected"], true);
+
+        let failed = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "source_repositories_list",
+                    "isError": true,
+                    "output": {"error": "Other people read this conversation."}
+                }
+            }
+        });
+        assert!(inline_card(&[failed]).is_none());
+        assert!(inline_card(&[other]).is_none());
+        assert!(inline_card(&[json!({"type": "message.received"})]).is_none());
+
+        // Generic link-only card kind projects only non-secret title/summary/safe link.
+        let decision = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "knowledge_files",
+                    "output": {
+                        "card": {
+                            "kind": "decision",
+                            "title": "Card parity",
+                            "summary": "Proposal waiting for a decision.",
+                            "link": {"url": "https://foundry.tryhamster.com/knowledge/doc-1", "label": "Review in Hamster"},
+                            "supabuild/approval": {"token": "secret"}
+                        }
+                    }
+                }
+            }
+        });
+        let projected = inline_card(&[decision]).expect("generic decision card");
+        assert_eq!(projected["kind"], "decision");
+        assert_eq!(
+            projected["link"]["url"],
+            "https://foundry.tryhamster.com/knowledge/doc-1"
+        );
+        assert!(projected.get("supabuild/approval").is_none());
+    }
+
+    #[test]
+    fn inline_card_preserves_earlier_card_when_later_list_lookup_is_empty() {
+        let decision = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "knowledge_files",
+                    "output": {
+                        "card": {
+                            "kind": "decision",
+                            "title": "[System] Use unified descriptor",
+                            "summary": "Proposal waiting for a decision.",
+                            "link": {"url": "https://foundry.tryhamster.com/knowledge/doc-1", "label": "Open in Hamster"}
+                        }
+                    }
+                }
+            }
+        });
+        // Tool result with no card attached (as produced when build_threads returns None).
+        let empty_threads_no_card = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "team_status",
+                    "output": {"threads": [], "truncated": false}
+                }
+            }
+        });
+        // Even a legacy/explicit empty list card payload must not clobber the earlier decision card.
+        let empty_threads_legacy_card = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "system_context",
+                    "output": {
+                        "threads": [],
+                        "card": {
+                            "kind": "threads",
+                            "title": "Threads",
+                            "status": {"label": "0 threads", "tone": "neutral"},
+                            "summary": "No threads found.",
+                            "link": {"url": "https://foundry.tryhamster.com/#threads", "label": "Open in Hamster"},
+                            "data": {"items": [], "total": 0, "truncated": false}
+                        }
+                    }
+                }
+            }
+        });
+        let empty_guidance_legacy_card = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "knowledge_context",
+                    "output": {
+                        "card": {
+                            "kind": "guidance",
+                            "title": "Project guidance",
+                            "status": {"label": "No binding rules", "tone": "info"},
+                            "link": {"url": "https://foundry.tryhamster.com/#knowledge", "label": "Open in Hamster"},
+                            "data": {"decisions": [], "methods": [], "decisionsCount": 0, "methodsCount": 0}
+                        }
+                    }
+                }
+            }
+        });
+        let empty_decisions_legacy_card = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "decisions_list",
+                    "output": {
+                        "card": {
+                            "kind": "decisions",
+                            "title": "Decisions",
+                            "status": {"label": "All caught up", "tone": "success"},
+                            "link": {"url": "https://foundry.tryhamster.com/#knowledge", "label": "Open in Hamster"},
+                            "data": {"items": [], "total": 0, "mineCount": 0, "waitingCount": 0, "recentCount": 0}
+                        }
+                    }
+                }
+            }
+        });
+
+        let preserved = inline_card(&[
+            decision,
+            empty_threads_no_card,
+            empty_threads_legacy_card.clone(),
+            empty_guidance_legacy_card.clone(),
+            empty_decisions_legacy_card.clone(),
+        ])
+        .expect("earlier decision card must be preserved");
+        assert_eq!(preserved["kind"], "decision");
+        assert_eq!(preserved["title"], "[System] Use unified descriptor");
+
+        // Empty list cards alone produce no inline card.
+        assert!(inline_card(&[empty_threads_legacy_card]).is_none());
+        assert!(inline_card(&[empty_guidance_legacy_card]).is_none());
+        assert!(inline_card(&[empty_decisions_legacy_card]).is_none());
+    }
+
+    #[test]
+    fn inline_card_drops_intermediate_threads_list_card_when_later_tool_runs() {
+        let threads_lookup = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "list_threads",
+                    "output": {
+                        "threads": [{"id": "t1", "title": "Unrelated thread"}],
+                        "card": {
+                            "kind": "threads",
+                            "title": "Threads",
+                            "status": {"label": "3 threads", "tone": "neutral"},
+                            "summary": "3 thread(s) in this project.",
+                            "link": {"url": "https://foundry.tryhamster.com/#threads", "label": "Open in Hamster"},
+                            "data": {"items": [{"id": "t1", "title": "Unrelated thread"}], "total": 3, "truncated": false}
+                        }
+                    }
+                }
+            }
+        });
+        let later_project_read = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "projects_read",
+                    "output": {"ok": true}
+                }
+            }
+        });
+        let housekeeping_clock = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "clock",
+                    "output": {"now": "2026-12-12T00:00:00Z"}
+                }
+            }
+        });
+
+        // Standalone threads lookup (or followed only by housekeeping) still projects the card.
+        let kept = inline_card(&[threads_lookup.clone(), housekeeping_clock])
+            .expect("terminal threads lookup keeps its card");
+        assert_eq!(kept["kind"], "threads");
+
+        // Intermediate threads lookup followed by another real tool call must not leak onto the reply.
+        assert!(
+            inline_card(&[threads_lookup.clone(), later_project_read]).is_none(),
+            "intermediate list_threads card must be cleared by subsequent tool calls"
+        );
+
+        // An empty subsequent threads lookup (e.g. second project with 0 threads) also clears the earlier one.
+        let empty_threads_lookup = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "list_threads",
+                    "output": {
+                        "threads": [],
+                        "card": {
+                            "kind": "threads",
+                            "title": "Threads",
+                            "status": {"label": "0 threads", "tone": "neutral"},
+                            "summary": "No threads found.",
+                            "link": {"url": "https://foundry.tryhamster.com/#threads", "label": "Open in Hamster"},
+                            "data": {"items": [], "total": 0, "truncated": false}
+                        }
+                    }
+                }
+            }
+        });
+        assert!(
+            inline_card(&[threads_lookup.clone(), empty_threads_lookup]).is_none(),
+            "subsequent empty list_threads lookup must clear earlier Threads card"
+        );
+
+        // An ask_question / input.requested after a pre-flight threads lookup also clears it.
+        let input_requested = json!({
+            "type": "input.requested",
+            "data": {"requests": [{"requestId": "req-1"}]}
+        });
+        assert!(
+            inline_card(&[threads_lookup.clone(), input_requested]).is_none(),
+            "input.requested after pre-flight threads lookup must clear earlier Threads card"
+        );
+
+        // A real workspace.context(kind: "threads", q: "...") returning a raw JSON array `[]`
+        // (or silent: true returning `[...]`) also clears the earlier Threads card.
+        let raw_array_threads_lookup = json!({
+            "type": "action.result",
+            "data": {
+                "result": {
+                    "toolName": "context",
+                    "output": []
+                }
+            }
+        });
+        assert!(
+            inline_card(&[threads_lookup, raw_array_threads_lookup]).is_none(),
+            "raw-array follow-up context(kind: threads) must clear earlier Threads card"
+        );
     }
 
     /// A `knowledge_files` publication receipt changing the given documents.
@@ -1655,7 +2673,7 @@ mod tests {
     #[test]
     fn an_ask_whose_session_ended_after_publishing_says_not_to_ask_again() {
         // What `liveness::verdict` returns for a session that ended.
-        let ended = || json!({"code":-32000,"reason":"session_ended","message":"Chief's session ended (gone) before it answered.","recovery":"Ask again (create discovery?key=<key>) with a new key; to keep this conversation's context, follow up instead (message discovery/<invocationId>?key=<key>)."});
+        let ended = || json!({"code":-32000,"reason":"session_ended","message":"Chief's session ended before it answered.","recovery":"Ask again (create discovery?key=<key>) with a new key; to keep this conversation's context, follow up instead (message discovery/<invocationId>?key=<key>)."});
         let saved = lost(
             &[
                 json!({"type":"message.received"}),
@@ -1717,6 +2735,32 @@ mod tests {
         assert_eq!(
             super::progress(&drafting)["summary"],
             "Chief is reading and publishing your project's knowledge, 1 step in. So far it has published 2 documents (Water by bed, Harvest window)."
+        );
+        // Zero-arg tools and non-streaming providers emit `actions.requested` without
+        // `action.input.appended`; `context` uses its `kind` to describe what it is reading.
+        let requested = vec![
+            json!({"type":"message.received"}),
+            json!({"type":"actions.requested","data":{"actions":[{"kind":"tool-call","toolName":"orient","input":{}}]}}),
+            json!({"type":"step.completed"}),
+            json!({"type":"action.input.appended","data":{"toolName":"context"}}),
+            json!({"type":"actions.requested","data":{"actions":[{"kind":"tool-call","toolName":"context","input":{"kind":"threads"}}]}}),
+        ];
+        let requested_progress = super::progress(&requested);
+        assert_eq!(
+            requested_progress["recentTools"],
+            json!(["orient", "context"])
+        );
+        assert_eq!(
+            requested_progress["summary"],
+            "Chief is reading open threads, 1 step in."
+        );
+        let load_skill = vec![
+            json!({"type":"message.received"}),
+            json!({"type":"actions.requested","data":{"actions":[{"kind":"load-skill","input":{"name":"triage"}}]}}),
+        ];
+        assert_eq!(
+            super::progress(&load_skill)["summary"],
+            "Chief is reading its guide for this kind of work."
         );
     }
 
@@ -1906,11 +2950,14 @@ mod tests {
     #[test]
     fn asks_find_their_turn_by_order_when_the_agent_mints_delivery_ids() {
         let delivery = |operation: &str| liveness::Delivery {
+            actor: Uuid::nil(),
             operation: operation.into(),
             state: "complete".into(),
             at: chrono::Utc::now(),
             eve: format!("eve:browser:eve:op:{operation}"),
             queued: false,
+            waiting: None,
+            withdrawn: false,
         };
         let mut deliveries = liveness::Deliveries {
             accepted: vec![delivery("first")],
@@ -1972,11 +3019,14 @@ mod tests {
     #[test]
     fn a_read_reaches_back_to_the_asks_turn() {
         let delivery = |eve: &str| liveness::Delivery {
+            actor: Uuid::nil(),
             operation: eve.into(),
             state: "complete".into(),
             at: chrono::Utc::now(),
             eve: eve.into(),
             queued: false,
+            waiting: None,
+            withdrawn: false,
         };
         let ask = delivery("eve:browser:eve:op:first");
         let deliveries = liveness::Deliveries {
@@ -2041,7 +3091,7 @@ mod tests {
         assert_eq!(state, "failed");
         assert_eq!(
             error.unwrap()["message"],
-            "Chief stopped before it finished. Send a message to continue."
+            "Hamster stopped before it finished. Send a message to continue."
         );
     }
 
@@ -2072,7 +3122,48 @@ mod tests {
         ];
         assert_eq!(
             status(&failed, &[]).1.unwrap()["message"],
-            "Chief stopped before it finished. Send a message to continue."
+            "Hamster stopped before it finished. Send a message to continue."
+        );
+    }
+
+    #[test]
+    fn input_preface_picks_last_message_after_last_input_resolved() {
+        let none = vec![
+            json!({"type":"message.received"}),
+            json!({"type":"input.requested"}),
+        ];
+        assert_eq!(input_preface(&none), None);
+
+        let before_question = vec![
+            json!({"type":"message.received"}),
+            json!({"type":"message.completed","data":{"message":"  First draft  "}}),
+            json!({"type":"message.completed","data":{"message":"  Here is what I found.  "}}),
+            json!({"type":"input.requested"}),
+        ];
+        assert_eq!(
+            input_preface(&before_question).as_deref(),
+            Some("Here is what I found.")
+        );
+
+        let after_resolved_without_new_text = vec![
+            json!({"type":"message.completed","data":{"message":"Old findings"}}),
+            json!({"type":"input.requested"}),
+            json!({"type":"input.resolved"}),
+            json!({"type":"message.completed","data":{"message":"   "}}),
+            json!({"type":"input.requested"}),
+        ];
+        assert_eq!(input_preface(&after_resolved_without_new_text), None);
+
+        let after_resolved_with_new_text = vec![
+            json!({"type":"message.completed","data":{"message":"Old findings"}}),
+            json!({"type":"input.requested"}),
+            json!({"type":"input.resolved"}),
+            json!({"type":"message.completed","data":{"message":"Updated findings"}}),
+            json!({"type":"input.requested"}),
+        ];
+        assert_eq!(
+            input_preface(&after_resolved_with_new_text).as_deref(),
+            Some("Updated findings")
         );
     }
 
@@ -2256,6 +3347,16 @@ mod tests {
                 activity: Some("Chief is running orient.".into())
             }
         );
+        assert_eq!(
+            signal(&[
+                json!({"type":"step.started"}),
+                json!({"type":"actions.requested","data":{"actions":[{"kind":"tool-call","toolName":"source_readiness","input":{}}]}}),
+            ]),
+            Signal::Moved {
+                decisive: false,
+                activity: Some("Chief is running source_readiness.".into())
+            }
+        );
         for decisive in ["session.waiting", "turn.failed", "input.requested"] {
             assert!(matches!(
                 signal(&[json!({"type":decisive})]),
@@ -2297,5 +3398,30 @@ mod tests {
             json!({"text":"{\"ok\":1}"}),
             "a reply that looks like JSON stays text, whatever the body asked for"
         );
+    }
+
+    /// A rate-limited ask's error names the model as Settings names it and carries the absolute
+    /// link to the model choice, so an agent (or Slack) can give it to the person.
+    #[test]
+    fn a_rate_limited_ask_names_the_model_and_carries_the_settings_link() {
+        let mut failed = TurnFailure::latest(&[
+            json!({"type":"step.started","data":{"turnId":"t","modelId":"bedrock/us.anthropic.claude-sonnet-4-6"}}),
+            json!({"type":"turn.failed","meta":{"id":"e1"},"data":{"turnId":"t","code":"MODEL_CALL_FAILED",
+                "details":{"personFacingReason":"model_provider_rate_limited","errorId":"e1"}}}),
+        ])
+        .unwrap();
+        failed.name_model("Anthropic: Claude Sonnet 4.6");
+        let link = crate::provider_models::rate_limit_hint::link_on("https://studio.example", true);
+        let error = with_settings_link(failed_error(&failed), Some(link));
+        assert_eq!(
+            error["message"],
+            "The model provider is rate limiting Claude Sonnet 4.6, so the model was not asked. Try again in a few minutes, or choose another model in Settings. (Error e1)"
+        );
+        assert_eq!(
+            error["failure"]["settings"],
+            json!({"label":"choose another model in Settings",
+                "url":"https://studio.example/#settings/instance-inference?tab=models"})
+        );
+        assert!(with_settings_link(failed_error(&failed), None)["failure"]["settings"].is_null());
     }
 }

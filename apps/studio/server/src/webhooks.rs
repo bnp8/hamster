@@ -1,9 +1,11 @@
 //! Signed webhook delivery to endpoints outside Studio, following Standard Webhooks
 //! (`webhook-id`, `webhook-timestamp`, `webhook-signature`), with the SSRF guards MCP Events
 //! requires: HTTPS only, every resolved address public, the vetted address pinned for the
-//! connection, redirects refused. One request carries one event of at most 256 KiB; a failed
-//! delivery is retried with the same message ID, `410` means the receiver is gone and `413`
-//! that it refuses this event. MCP Events subscriptions use it today; other Studio-configured
+//! connection, redirects refused. One request carries one event of at most 256 KiB; a
+//! retryable failure is retried with the same message ID, while permanent client errors
+//! (4xx other than `408` and `429`), unfollowed redirects, and non-public addresses are not
+//! retried; `410` means the receiver is gone and `413` that it refuses this event. MCP Events
+//! subscriptions use it today; other Studio-configured
 //! webhooks reuse it, and a Claude routine gets the event as its `text`. `cargo dev`
 //! explicitly allows loopback callbacks on a loopback-bound server with a local origin;
 //! signatures and delivery checks remain.
@@ -19,7 +21,7 @@ pub const MAX_BODY: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Waits before each retry after the first attempt: up to three retries.
-const RETRY_WAITS: [Duration; 3] = [
+const RETRY_WAITS: &[Duration] = &[
     Duration::from_secs(2),
     Duration::from_secs(8),
     Duration::from_secs(30),
@@ -126,6 +128,20 @@ impl Failure {
             Failure::Status(500..=599) => "The webhook answered with a server error status.",
             Failure::Status(_) => "The webhook did not answer with a success status.",
             Failure::Response => "The webhook's answer could not be read.",
+        }
+    }
+
+    /// Whether retrying with the same payload and endpoint could reasonably succeed.
+    /// Non-public addresses, unfollowed redirects, and permanent 4xx statuses are not retried.
+    pub fn is_retryable(self) -> bool {
+        match self {
+            Failure::Address => false,
+            Failure::Status(code) => matches!(code, 408 | 429 | 500..=599),
+            Failure::Connect
+            | Failure::Timeout
+            | Failure::Tls
+            | Failure::Response
+            | Failure::Refused => true,
         }
     }
 }
@@ -242,7 +258,7 @@ enum AddressPolicy {
 #[derive(Debug, Clone)]
 pub struct Sender {
     policy: AddressPolicy,
-    retry_waits: [Duration; 3],
+    retry_waits: &'static [Duration],
 }
 
 impl Default for Sender {
@@ -293,12 +309,21 @@ impl Sender {
             retry_waits: RETRY_WAITS,
         }
     }
+    /// The same sender with these waits before each retry instead: `&[]` tries once. A caller
+    /// that waits on the outcome bounds its wait this way, never by cancelling a POST mid-flight.
+    pub fn with_retry_waits(self, retry_waits: &'static [Duration]) -> Self {
+        Self {
+            retry_waits,
+            ..self
+        }
+    }
+
     /// Tests only: deliver to a loopback HTTP listener without waiting between retries.
     #[cfg(test)]
     pub fn loopback() -> Self {
         Self {
             policy: AddressPolicy::Loopback,
-            retry_waits: [Duration::ZERO; 3],
+            retry_waits: &[Duration::ZERO; 3],
         }
     }
 
@@ -508,7 +533,9 @@ impl Sender {
         Ok(client.build()?)
     }
 
-    /// Up to three retries with the same message ID; 410 and 413 end the delivery at once.
+    /// Up to three retries with the same message ID for retryable failures; 410, 413, permanent
+    /// client errors (4xx other than 408/429), unfollowed redirects, and non-public addresses end
+    /// delivery at once.
     pub async fn deliver(
         &self,
         url: &str,
@@ -580,7 +607,7 @@ impl Sender {
             );
             return Some(Delivery::TooLarge);
         }
-        let waits = std::iter::once(Duration::ZERO).chain(self.retry_waits);
+        let waits = std::iter::once(Duration::ZERO).chain(self.retry_waits.iter().copied());
         let mut last = Failure::Connect;
         for (attempt, wait) in waits.enumerate() {
             tokio::time::sleep(wait).await;
@@ -616,6 +643,9 @@ impl Sender {
                         tracing::warn!(id, attempt, %error, "webhook delivery failed");
                     }
                     last = error.failure;
+                    if !error.failure.is_retryable() {
+                        break;
+                    }
                 }
             }
         }

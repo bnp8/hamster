@@ -66,7 +66,7 @@ impl Refusal {
             (
                 format!("A variable named {name} exists for this environment. Nothing changed."),
                 format!(
-                    "To change its value, call update variables/{id}?revision={revision} with the new value as body. Confirm with the person first."
+                    "To change its value, read its row settings/project/variables/{id} through the same project path as this call, then update it there with ?expectedValue=<the revision that read shows> (it was {revision} when this call ran) and the whole row form as body. Confirm with the person first."
                 ),
             )
         })
@@ -127,30 +127,44 @@ pub(super) async fn execute(
                 target,
                 value,
                 consumers.as_deref(),
+                Some(crate::variables::WriteGrant::Legacy(grant)),
             )
             .await?;
             Ok(json!({"variable": row}))
         }
         REMOVE => {
             let target = (id(args, "variableId")?, revision(args)?);
-            agent::remove(state, actor, org, project, target).await?;
+            agent::remove(
+                state,
+                actor,
+                org,
+                project,
+                target,
+                Some(crate::variables::WriteGrant::Legacy(grant)),
+            )
+            .await?;
             Ok(json!({"variableId": target.0, "removed": true}))
         }
         REMOVE_SECRET => {
             let target = (id(args, "secretId")?, revision(args)?);
-            agent::remove_secret(state, actor, org, project, target).await?;
+            agent::remove_secret(
+                state,
+                actor,
+                org,
+                project,
+                target,
+                Some(crate::variables::WriteGrant::Legacy(grant)),
+            )
+            .await?;
             Ok(json!({"secretId": target.0, "removed": true}))
         }
         _ => Err(AppError::Invalid("Unsupported variables operation.".into()).into()),
     }
 }
 
-/// `{origin}/#settings/projects/<id>/variables`: Settings > Variables and secrets.
+/// `{origin}/#settings/projects/<id>/variables`: Settings → Project → Variables and secrets.
 fn connect_url(state: &AppState, project: Uuid) -> String {
-    format!(
-        "{}/#settings/projects/{project}/variables",
-        state.config.origin()
-    )
+    super::links::ProjectSettingsPage::Variables.url(state.config.origin(), project)
 }
 
 fn consumers(args: &Value) -> Option<Vec<String>> {

@@ -1,13 +1,11 @@
 //! Delivery notices in the chat thread that started a delivery.
 //!
-//! Each delivery has one live status card in that thread, posted at its first notice and edited
-//! in place as the delivery moves. An edit notifies nobody, so an event that needs a person or
-//! closes the loop is also posted as its own short card. The card is a fixed template in adam's
-//! card vocabulary; a provider supplies only its conventions (escaping, mentions, times) and the
-//! rendering (decision f02c7a99).
-use adam_channel_slack::card::{
-    ActionsChild, ButtonStyle, CardChild, CardElement, FieldElement, LinkButtonElement, TextStyle,
-};
+//! One status card follows each delivery. A question is its own message under it.
+mod asked;
+pub(super) mod review;
+mod review_ask;
+
+use adam_channel_slack::card::{CardChild, CardElement, TextStyle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::Row;
@@ -16,63 +14,92 @@ use uuid::Uuid;
 use super::{Install, Provider};
 use crate::AppState;
 use crate::error::AppResult;
+use crate::team_work::status::CloseReason;
 
-/// What one `thread.updated` change does in the chat thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Route {
-    /// Only the live card changes.
-    Edit,
-    /// The live card changes, and a short card is posted that notifies the thread.
-    Post,
+fn is_notice(change: &str) -> bool {
+    matches!(
+        change,
+        "started"
+            | "progress"
+            | "ready"
+            | "answered"
+            | "approved"
+            | "held"
+            | "question"
+            | "blocked"
+            | "failed"
+            | "available"
+            | "submitted"
+            | "completed"
+            | "merged"
+            | "rejected"
+            | "stopped"
+    )
 }
 
-/// The route of a change, or `None` when it is not a notice at all.
-pub(crate) fn route(change: &str) -> Option<Route> {
-    match change {
-        "started" | "progress" | "ready" | "answered" | "approved" | "held" => Some(Route::Edit),
-        "question" | "blocked" | "failed" | "available" | "submitted" | "completed" | "merged"
-        | "stopped" => Some(Route::Post),
-        _ => None,
-    }
-}
-
-/// The card's stage name and status line for a change. Fixed words, never the event summary,
-/// which carries a raw link.
+/// The card's stage name, tone-matched status dot, and fallback status line for a change.
+/// Fixed words, never the event summary, which carries a raw link.
+/// Tone dots: ⚪ active/ended, 🔵 waiting/question/review, 🟠 held/blocked/failed, 🟢 done/merged.
 fn stage(change: &str, data: &Value) -> (&'static str, &'static str, &'static str) {
     match change {
-        "started" | "progress" => ("Working", "🛠️", "work is in progress."),
-        "ready" => ("Waiting", "💬", "it waits for your next message."),
+        "started" | "progress" => ("Working", "⚪", "work is in progress."),
+        "ready" => ("Waiting", "🔵", "it waits for a reply in this thread."),
         "question" => (
             "Question",
-            "❓",
+            "🔵",
             "the delivery has a question for you. Reply in this thread to answer it.",
         ),
-        "answered" => ("Working", "💬", "the question has an answer."),
+        "answered" => ("Working", "⚪", "the question has an answer."),
         "blocked" => (
             "Blocked",
-            "⛔",
+            "🟠",
             "the delivery is blocked and needs a retry.",
         ),
-        "completed" => ("Done", "🏁", "the work is finished."),
-        "stopped" => ("Stopped", "⏹️", "the delivery was stopped."),
+        "completed" => ("Done", "🟢", "the work is finished."),
+        "stopped" => ("Stopped", "⚪", "the delivery was stopped."),
+        "closed" => match data["closedAs"].as_str().map(CloseReason::parse) {
+            Some(CloseReason::Finished) => (
+                CloseReason::Finished.label(),
+                "🟢",
+                "the thread is finished.",
+            ),
+            reason => (
+                reason.map_or("Closed", CloseReason::label),
+                "⚪",
+                "the thread is closed.",
+            ),
+        },
+        "reopened" => ("Reopened", "🔵", "the thread was reopened."),
         "available" => (
             "Change ready",
-            "📦",
+            "🔵",
             "a change is ready. Submit it for review.",
         ),
-        "submitted" => ("In review", "👀", "a change is ready for review."),
-        "approved" => ("Approved", "👍", "the change is approved."),
-        "merged" => ("Merged", "✅", "the change is merged."),
+        "submitted" => ("In review", "🔵", "a change is ready for review."),
+        "approved" => ("Approved", "🟢", "the change is approved."),
+        "rejected" => ("Rejected", "⚪", "the change was rejected."),
+        "merged" => ("Merged", "🟢", "the change is merged."),
         "held" if data["sourceChange"]["heldReason"] == "conflict" => {
-            ("Held", "⏸️", "the change conflicts with its base branch.")
+            ("Held", "🟠", "the change conflicts with its base branch.")
         }
         "held" => (
             "Held",
-            "⏸️",
+            "🟠",
             "the change is held until its branch is up to date.",
         ),
-        _ => ("Failed", "❌", "the delivery failed."),
+        _ => ("Failed", "🟠", "the delivery failed."),
     }
+}
+
+/// Collapses whitespace/newlines and strips raw `http(s)://` URLs from live progress text.
+fn sanitize_progress(raw: &str) -> String {
+    raw.split_whitespace()
+        .filter(|token| {
+            let lower = token.to_ascii_lowercase();
+            !lower.contains("http://") && !lower.contains("https://")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn words(value: &Value) -> Option<&str> {
@@ -108,6 +135,16 @@ fn cut(text: &str, max: usize) -> String {
 pub(crate) struct CardState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
+    /// The questions offered on this specific message, cleared on the next stage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<review::Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lifecycle: Option<review::LifecycleState>,
+    /// The open question's own message, closed when work moves on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<asked::Asked>,
     /// (stage, unix seconds), oldest first.
     #[serde(default)]
     pub timeline: Vec<(String, i64)>,
@@ -134,6 +171,18 @@ impl CardState {
     /// Records `key` for `change` at `now`. A progress key is forgotten when another change
     /// arrives, so work that resumes after a question shows as working again.
     pub fn record(&mut self, change: &str, key: &str, data: &Value, now: i64) {
+        self.questions.clear();
+        if change == "question" {
+            // A later question can return to the same working status.
+            self.seen.retain(|seen| !seen.starts_with("answered:"));
+            self.questions.extend(
+                data["questions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|q| q["id"].as_str()?.parse::<Uuid>().ok()),
+            );
+        }
         if change != "progress" {
             self.seen.retain(|seen| !seen.starts_with("progress:"));
         }
@@ -162,57 +211,120 @@ impl CardState {
     }
 }
 
-/// The card for a change. `full` is the live card, with fields and the timeline; otherwise the
-/// short card posted for one event. `starter` is the chat user who started the work.
+fn first_question(data: &Value) -> Option<&str> {
+    data["questions"]
+        .as_array()
+        .and_then(|questions| questions.first())
+        .and_then(|question| words(&question["question"]))
+}
+
+/// Ask for a reply without repeating the status, title or link in the conversation.
+pub(super) fn question_prompt(provider: Provider, data: &Value) -> CardElement {
+    let mut children = Vec::new();
+    if let Some(question) = first_question(data) {
+        let plain = super::slack::markdown::strip_quote_indents(&cut(question, 1000));
+        let origin = words(&data["studioUrl"]).and_then(Provider::studio_origin);
+        children.push(CardChild::Text {
+            content: provider.escape_keeping_studio_links(&plain, origin.as_deref()),
+            style: TextStyle::Plain,
+        });
+    }
+    children.push(CardChild::Text {
+        content: "Reply in this thread to answer.".to_owned(),
+        style: TextStyle::Plain,
+    });
+    CardElement {
+        title: None,
+        subtitle: None,
+        children,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn card(
     provider: Provider,
     change: &str,
     data: &Value,
     state: &CardState,
     starter: Option<&str>,
-    full: bool,
+    is_dm: bool,
 ) -> CardElement {
-    let (stage_name, emoji, line) = stage(change, data);
-    let mut children = vec![
-        CardChild::Text {
-            content: provider.escape(&cut(heading(data), 200)),
-            style: TextStyle::Bold,
-        },
-        CardChild::Text {
-            content: format!("{emoji} {}", capitalized(line)),
-            style: TextStyle::Plain,
-        },
-    ];
-    if change == "question"
-        && let Some(question) = data["questions"]
-            .as_array()
-            .and_then(|questions| questions.first())
-            .and_then(|question| words(&question["question"]))
+    card_with_sync(provider, change, data, state, starter, is_dm, None)
+}
+
+pub(crate) fn card_with_sync(
+    provider: Provider,
+    change: &str,
+    data: &Value,
+    state: &CardState,
+    starter: Option<&str>,
+    is_dm: bool,
+    sync_link: Option<&super::thread_list::SyncThreadLink>,
+) -> CardElement {
+    let (stage_name, dot, line) = stage(change, data);
+    let status_line = match change {
+        "started" | "progress" => {
+            let progress = words(&data["progress"])
+                .map(sanitize_progress)
+                .filter(|cleaned| !cleaned.is_empty());
+            match progress {
+                Some(cleaned) => {
+                    format!(
+                        "{dot} *{stage_name}* — {}",
+                        provider.escape(&cut(&cleaned, 180))
+                    )
+                }
+                None if change == "started" => {
+                    format!("{dot} *{stage_name}* — Starting delivery…")
+                }
+                None => format!("{dot} *{stage_name}*"),
+            }
+        }
+        "submitted" => format!("{dot} *{stage_name}*"),
+        // Who stopped it, and why when they said: "Stopped by Max, taking over locally."
+        "stopped" if words(&data["stoppedBy"]).is_some() => {
+            let reason = words(&data["stoppedReason"])
+                .map(|reason| format!(", {}", provider.escape(&cut(&lowered(reason), 120))))
+                .unwrap_or_default();
+            format!(
+                "{dot} *{stage_name}* — Stopped by {}{reason}.",
+                provider.mention(words(&data["stoppedBy"]).unwrap_or_default())
+            )
+        }
+        "question" => format!("{dot} *{stage_name}* — {}", asked::waiting_line()),
+        // It waits on the person who started it, who answers by replying here.
+        "ready" if starter.is_some() && !is_dm => format!(
+            "{dot} *{stage_name}* — Waiting for a reply from {} in this thread.",
+            provider.mention(starter.unwrap_or_default())
+        ),
+        _ => format!("{dot} *{stage_name}* — {}", capitalized(line)),
+    };
+    let mut children = vec![CardChild::Text {
+        content: format!(
+            "*{}*\n{status_line}",
+            provider.escape(&cut(heading(data), 200))
+        ),
+        style: TextStyle::Plain,
+    }];
+    if let Some(url) = words(&data["sourceChange"]["studioUrl"]) {
+        children.push(CardChild::Link {
+            url: url.into(),
+            label: "Full change".into(),
+        });
+    } else if matches!(change, "blocked" | "failed" | "held" | "question")
+        && let Some(url) = words(&data["studioUrl"])
     {
-        children.push(CardChild::Text {
-            content: format!("> {}", provider.escape(&cut(question, 1000))),
-            style: TextStyle::Plain,
+        children.push(CardChild::Link {
+            url: url.into(),
+            label: "View thread".into(),
         });
     }
-    if full {
-        let fields = fields(provider, stage_name, data, starter);
-        if !fields.is_empty() {
-            children.push(CardChild::Fields { children: fields });
-        }
-    }
-    let buttons = buttons(change, data);
-    if !buttons.is_empty() {
-        children.push(CardChild::Actions { children: buttons });
-    }
-    if full && !state.timeline.is_empty() {
-        let line = state
-            .timeline
-            .iter()
-            .map(|(name, at)| format!("{name} {}", provider.time(*at)))
-            .collect::<Vec<_>>()
-            .join(" · ");
+    let footer = footer(
+        provider, change, stage_name, data, state, starter, is_dm, sync_link,
+    );
+    if !footer.is_empty() {
         children.push(CardChild::Text {
-            content: line,
+            content: footer,
             style: TextStyle::Muted,
         });
     }
@@ -220,6 +332,19 @@ pub(crate) fn card(
         title: None,
         subtitle: None,
         children,
+    }
+}
+
+/// A reason that follows a comma: "Taking over locally." reads "taking over locally". An
+/// acronym ("CI is red") keeps its capital; a name that starts the reason does not.
+fn lowered(reason: &str) -> String {
+    let reason = reason.trim().trim_end_matches('.');
+    let mut chars = reason.chars();
+    match (chars.next(), chars.next()) {
+        (Some(first), Some(second)) if first.is_uppercase() && second.is_lowercase() => {
+            first.to_lowercase().chain(reason.chars().skip(1)).collect()
+        }
+        _ => reason.to_owned(),
     }
 }
 
@@ -231,104 +356,94 @@ fn capitalized(line: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Stage, Commit, Started by, then the thread or repository: at most four, so they stay
-/// readable where a narrow screen shows them in one column.
-fn fields(
+/// Single muted context footer combining non-redundant metadata (short commit SHA, repository or
+/// parent thread title, `Started by` in shared channels), compact stage timeline, and optional
+/// 2-way synced Slack thread + Studio links.
+#[allow(clippy::too_many_arguments)]
+fn footer(
     provider: Provider,
+    change: &str,
     stage_name: &str,
     data: &Value,
+    state: &CardState,
     starter: Option<&str>,
-) -> Vec<FieldElement> {
-    let change = &data["sourceChange"];
-    let mut fields = vec![FieldElement {
-        label: "Stage".into(),
-        value: stage_name.into(),
-    }];
-    let sha = if data["change"] == "merged" {
-        words(&change["mergeSha"]).or_else(|| words(&change["headSha"]))
+    is_dm: bool,
+    sync_link: Option<&super::thread_list::SyncThreadLink>,
+) -> String {
+    let source_change = &data["sourceChange"];
+    let mut parts = Vec::new();
+    let sha = if change == "merged" || data["change"] == "merged" {
+        words(&source_change["mergeSha"]).or_else(|| words(&source_change["headSha"]))
     } else {
-        words(&change["headSha"])
+        words(&source_change["headSha"])
     };
     if let Some(sha) = sha {
-        fields.push(FieldElement {
-            label: "Commit".into(),
-            value: provider.escape(&sha.chars().take(7).collect::<String>()),
-        });
-    }
-    if let Some(user) = starter {
-        fields.push(FieldElement {
-            label: "Started by".into(),
-            value: provider.mention(user),
-        });
+        parts.push(provider.escape(&sha.chars().take(7).collect::<String>()));
     }
     if let Some(repository) = words(&data["repository"]) {
-        fields.push(FieldElement {
-            label: "Repository".into(),
-            value: provider.escape(&cut(repository, 100)),
-        });
-    } else if let (Some(_), Some(thread)) = (words(&change["title"]), words(&data["title"]))
+        parts.push(provider.escape(&cut(repository, 100)));
+    } else if let (Some(_), Some(thread)) = (words(&source_change["title"]), words(&data["title"]))
         && thread != heading(data)
     {
-        fields.push(FieldElement {
-            label: "Thread".into(),
-            value: provider.escape(&cut(thread, 150)),
-        });
+        parts.push(provider.escape(&cut(thread, 150)));
     }
-    fields.truncate(4);
-    fields
-}
-
-/// The change link while it waits for review, and the Studio link.
-fn buttons(change: &str, data: &Value) -> Vec<ActionsChild> {
-    let link = |id: &str, url: &str, label: &str, style: Option<ButtonStyle>| {
-        ActionsChild::LinkButton(LinkButtonElement {
-            id: Some(id.into()),
-            url: url.into(),
-            label: label.into(),
-            style,
-            visible_to: None,
-        })
-    };
-    let mut buttons = Vec::new();
-    if let Some(url) = words(&data["sourceChange"]["studioUrl"]) {
-        let waiting = matches!(change, "available" | "submitted");
-        let label = if waiting {
-            super::surface::label("reviewChangeInStudio")
+    let single_same_stage = state.timeline.len() == 1 && state.timeline[0].0 == stage_name;
+    let shared_starter = (!is_dm).then_some(starter).flatten();
+    if single_same_stage {
+        let at = state.timeline[0].1;
+        if let Some(user) = shared_starter {
+            parts.push(format!("Started by {}", provider.mention(user)));
+            parts.push(provider.time(at));
         } else {
-            "Review the change"
-        };
-        buttons.push(link(
-            "notice_review",
-            url,
-            label,
-            waiting.then_some(ButtonStyle::Primary),
-        ));
+            parts.push(format!("Started {}", provider.time(at)));
+        }
+    } else {
+        if let Some(user) = shared_starter {
+            parts.push(format!("Started by {}", provider.mention(user)));
+        }
+        for (name, at) in &state.timeline {
+            parts.push(format!("{name} {}", provider.time(*at)));
+        }
     }
-    if let Some(url) = words(&data["studioUrl"]) {
-        buttons.push(link(
-            "notice_open",
-            url,
-            super::surface::label("openInStudio"),
-            None,
-        ));
+    if let Some(sync) = sync_link {
+        if !sync.permalink.trim().is_empty() {
+            parts.push(format!("<{}|Follow in Slack>", sync.permalink));
+        }
+        if !sync.studio_url.trim().is_empty() {
+            parts.push(format!(
+                "<{}|Open in {}>",
+                sync.studio_url,
+                studio_core::PRODUCT_NAME
+            ));
+        }
     }
-    buttons
+    parts.join(" · ")
 }
 
-/// Shows one `thread.updated` event in each chat thread that started that delivery: edits the
-/// live card (posting it first when there is none), and posts a short card when the change needs
-/// a person or closes the loop. The notice is claimed before anything is sent, so a crash never
-/// sends it twice; a post the provider refuses releases the claim for the next event.
+/// Completion and submission can arrive in either order. When completion already
+/// carries the pending change, use its review key and never overwrite it with Done.
+fn notice_change(data: &Value) -> &str {
+    let change = data["change"].as_str().unwrap_or("");
+    if matches!(change, "completed" | "progress")
+        && data["sourceChange"]["state"] == "pending"
+        && words(&data["sourceChange"]["headSha"]).is_some()
+    {
+        return "submitted";
+    }
+    change
+}
+
+/// Show a thread update once per origin, even when several subscriptions report it.
 pub async fn deliver(state: &AppState, body: &str) -> AppResult<()> {
     let event: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     if event["name"] != "thread.updated" {
         return Ok(());
     }
     let data = &event["data"];
-    let change = data["change"].as_str().unwrap_or("");
-    let Some(route) = route(change) else {
+    let change = notice_change(data);
+    if !is_notice(change) {
         return Ok(());
-    };
+    }
     let Some(delivery) = data["threadId"]
         .as_str()
         .and_then(|id| Uuid::parse_str(id).ok())
@@ -336,23 +451,64 @@ pub async fn deliver(state: &AppState, body: &str) -> AppResult<()> {
         return Ok(());
     };
     let key = super::worker::bridge_key(change, data);
-    for origin in origins(&state.pool, delivery).await? {
+    for mut origin in origins(&state.pool, delivery, &key).await? {
         let Some(install) = super::install(state, origin.install).await? else {
             continue;
         };
+        if change == "question" {
+            // A name that cannot be read never holds the question back: it is asked unnamed.
+            origin.respondents = respondents(&state.pool, origin.install, data)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, %delivery, "question posted without naming who it waits on");
+                    Vec::new()
+                });
+        }
+        if matches!(change, "submitted" | "held") {
+            match review::load(state, &install, &origin, delivery, data).await {
+                Ok(review) => origin.review = review,
+                Err(error) => {
+                    tracing::warn!(%error, %delivery, "delivery review limited to its link")
+                }
+            }
+        } else if review::has_controls(change) {
+            match review::load_controls(state, &install, &origin, delivery, change, data).await {
+                Ok(controls) => origin.controls = controls,
+                Err(error) => {
+                    tracing::warn!(%error, %delivery, "delivery lifecycle controls skipped")
+                }
+            }
+        }
+        if !origin.external {
+            match super::thread_list::ensure_sync_link(
+                state,
+                &install,
+                delivery,
+                Some(&origin.conversation),
+                origin.external,
+            )
+            .await
+            {
+                Ok(sync_link) => origin.sync_link = sync_link,
+                Err(error) => {
+                    tracing::warn!(%error, %delivery, "delivery notice sync thread link skipped")
+                }
+            }
+        }
+        let stopped;
+        let data = if change == "stopped" {
+            stopped = with_stopper(&state.pool, origin.install, delivery, data)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, %delivery, "stopped card does not name who stopped it");
+                    data.clone()
+                });
+            &stopped
+        } else {
+            data
+        };
         let now = chrono::Utc::now().timestamp();
-        if !handle(
-            &state.pool,
-            &install,
-            &origin,
-            route,
-            change,
-            &key,
-            data,
-            now,
-        )
-        .await?
-        {
+        if !handle(&state.pool, &install, &origin, change, &key, data, now).await? {
             continue;
         }
         if change == "question"
@@ -376,12 +532,10 @@ pub async fn deliver(state: &AppState, body: &str) -> AppResult<()> {
 }
 
 /// Claims, shows and records one notice for one origin. `false` when it was already handled.
-#[allow(clippy::too_many_arguments)]
 async fn handle(
     pool: &sqlx::PgPool,
     install: &Install,
     origin: &Origin,
-    route: Route,
     change: &str,
     key: &str,
     data: &Value,
@@ -390,8 +544,11 @@ async fn handle(
     let Some((before, mut card)) = claim(pool, origin, change, key, data, now).await? else {
         return Ok(false);
     };
-    if let Err(error) = show(install, origin, route, change, data, &mut card, now).await {
-        save(pool, origin, &before.0, before.1.as_deref()).await?;
+    if let Err(error) = show(install, origin, change, data, &mut card, now).await {
+        // Release the event for retry, retaining a new message if only its prompt failed.
+        let (mut previous, last) = before;
+        previous.ts = card.ts;
+        save(pool, origin, &previous, last.as_deref()).await?;
         return Err(error);
     }
     save(pool, origin, &card, Some(key)).await?;
@@ -399,11 +556,12 @@ async fn handle(
 }
 
 /// The chat threads that started `delivery`, with the chat user who started each.
-async fn origins(pool: &sqlx::PgPool, delivery: Uuid) -> AppResult<Vec<Origin>> {
+async fn origins(pool: &sqlx::PgPool, delivery: Uuid, key: &str) -> AppResult<Vec<Origin>> {
     let rows = sqlx::query(
-        "SELECT t.connection_id, t.thread_key, t.origin_channel, t.origin_thread, (SELECT l.external_user_id FROM chat_links l WHERE l.install_id=t.connection_id AND l.actor_id=t.initiating_actor_id AND l.revoked_at IS NULL ORDER BY l.created_at DESC LIMIT 1) AS starter FROM intelligence_channel_threads t WHERE t.resource_id=$1 AND t.origin_channel IS NOT NULL AND t.origin_thread IS NOT NULL",
+        "SELECT t.connection_id, t.thread_key, t.origin_channel, t.origin_thread, t.external, (SELECT l.external_user_id FROM chat_links l WHERE l.install_id=t.connection_id AND l.actor_id=t.initiating_actor_id AND l.revoked_at IS NULL ORDER BY l.created_at DESC LIMIT 1) AS starter FROM intelligence_channel_threads t WHERE t.resource_id=$1 AND t.origin_channel IS NOT NULL AND t.origin_thread IS NOT NULL AND NOT coalesce((t.notice_card->'seen') ? $2,false)",
     )
     .bind(delivery)
+    .bind(key)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -413,7 +571,12 @@ async fn origins(pool: &sqlx::PgPool, delivery: Uuid) -> AppResult<Vec<Origin>> 
             key: row.get("thread_key"),
             conversation: row.get("origin_channel"),
             thread: row.get("origin_thread"),
+            external: row.get("external"),
             starter: row.get("starter"),
+            respondents: Vec::new(),
+            review: None,
+            controls: None,
+            sync_link: None,
         })
         .collect())
 }
@@ -424,7 +587,14 @@ struct Origin {
     key: String,
     conversation: String,
     thread: String,
+    external: bool,
     starter: Option<String>,
+    /// The chat users the delivery's questions wait on, for the members who linked this app:
+    /// the question names them, so it reaches them in the conversation it is asked in.
+    respondents: Vec<String>,
+    review: Option<review::Review>,
+    controls: Option<review::Controls>,
+    sync_link: Option<super::thread_list::SyncThreadLink>,
 }
 
 /// Records `key` as handled for this origin, under a row lock. `None` when it was handled
@@ -491,68 +661,253 @@ async fn write<'e>(
     Ok(())
 }
 
-/// Sends the notice: the short post first (it is what notifies), then the live card. An edit
-/// the provider refuses for any reason but a gone message is logged, not retried as a post: the
-/// next event shows the whole state again.
+/// `data` with the linked chat user who stopped the delivery, and the reason they gave.
+async fn with_stopper(
+    pool: &sqlx::PgPool,
+    install: Uuid,
+    thread: Uuid,
+    data: &Value,
+) -> AppResult<Value> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT (SELECT l.external_user_id FROM chat_links l WHERE l.install_id=$2 AND l.actor_id=e.actor_id \
+           AND l.revoked_at IS NULL ORDER BY l.created_at DESC LIMIT 1), e.data->>'reason' \
+         FROM thread_activity e WHERE e.thread_id=$1 AND e.kind='outcome' AND e.data->>'state'='stopped' \
+         ORDER BY e.created_at DESC LIMIT 1",
+    )
+    .bind(thread)
+    .bind(install)
+    .fetch_optional(pool)
+    .await?;
+    let mut data = data.clone();
+    if let Some((Some(user), reason)) = row {
+        data["stoppedBy"] = Value::String(user);
+        if let Some(reason) = reason {
+            data["stoppedReason"] = Value::String(reason);
+        }
+    }
+    Ok(data)
+}
+
+/// The linked chat users of the members the delivery's questions wait on, in question order.
+async fn respondents(pool: &sqlx::PgPool, install: Uuid, data: &Value) -> AppResult<Vec<String>> {
+    let mut members: Vec<Uuid> = Vec::new();
+    for member in data["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|q| q["respondentId"].as_str()?.parse::<Uuid>().ok())
+    {
+        if !members.contains(&member) {
+            members.push(member);
+        }
+    }
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT u.external_user_id FROM unnest($2::uuid[]) WITH ORDINALITY AS m(actor_id, n) \
+         CROSS JOIN LATERAL (SELECT external_user_id FROM chat_links l WHERE l.install_id=$1 \
+           AND l.actor_id=m.actor_id AND l.revoked_at IS NULL ORDER BY l.created_at DESC LIMIT 1) u \
+         ORDER BY m.n",
+    )
+    .bind(install)
+    .bind(&members)
+    .fetch_all(pool)
+    .await?)
+}
+
+fn mentions(provider: Provider, respondents: &[String]) -> String {
+    respondents
+        .iter()
+        .map(|user| provider.mention(user))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Names the members a question waits on at the start of its message, so a new post reaches
+/// them. The first child is the card's mrkdwn section (its title and status), where a mention
+/// renders as the person's name, as the footer's "Started by" does.
+fn address(provider: Provider, respondents: &[String], card: &mut CardElement) {
+    if !respondents.is_empty()
+        && let Some(CardChild::Text { content, .. }) = card.children.first_mut()
+    {
+        *content = format!("{} {content}", mentions(provider, respondents));
+    }
+}
+
+/// An edit failure must never cause a second status post. Only replace a card Slack
+/// reports as gone or no longer editable.
 async fn show(
     install: &Install,
     origin: &Origin,
-    route: Route,
     change: &str,
     data: &Value,
     card: &mut CardState,
     now: i64,
 ) -> AppResult<()> {
     let provider = install.provider;
+    let mut live = self::card_with_sync(
+        provider,
+        change,
+        data,
+        card,
+        origin.starter.as_deref(),
+        provider.private_conversation(&origin.conversation),
+        origin.sync_link.as_ref(),
+    );
+    if change == "question" {
+        asked::waiting_on(provider, &origin.respondents, &mut live);
+    }
+    // A review that waits on the starter is asked in its own message; the card only says so.
+    let reviewer = origin
+        .review
+        .as_ref()
+        .filter(|review| change == "submitted" && review.notify)
+        .zip(origin.starter.as_deref());
+    if let Some((_, user)) = reviewer
+        && let Some(CardChild::Text { content, .. }) = live.children.first_mut()
+    {
+        content.push_str(" — ");
+        content.push_str(&review_ask::waiting_line(provider, user));
+    }
     let text = fallback(change, data);
-    let starter = origin.starter.as_deref();
-    let live = self::card(provider, change, data, card, starter, true);
-    if let Some(ts) = card.ts.clone() {
-        if route == Route::Post {
-            let short = self::card(provider, change, data, card, starter, false);
+    card.review = origin.review.as_ref().map(|review| {
+        if reviewer.is_none() {
+            review.render(&mut live, install);
+        }
+        review.version.clone()
+    });
+    card.lifecycle = origin.controls.as_ref().map(|controls| {
+        controls.render(&mut live, install);
+        controls.state.clone()
+    });
+    let verdict = origin
+        .review
+        .as_ref()
+        .filter(|_| reviewer.is_none())
+        .and_then(|review| review.verdict.as_ref());
+    let text = verdict.map_or(text.as_str(), |status| status.text.as_str());
+    let blocks = || {
+        let mut blocks = super::slack::card_blocks(&live, install.app_version);
+        if let Some(status) = verdict {
+            // Keep the pinned review controls and delivery history on the original message.
+            let at = blocks
+                .iter()
+                .position(|block| block["type"] == "actions")
+                .unwrap_or(blocks.len());
+            blocks.splice(at..at, status.blocks.iter().cloned());
+        }
+        blocks
+    };
+    let edited = match card.ts.as_deref() {
+        Some(ts) => {
             provider
-                .post_card(
-                    install,
-                    &origin.conversation,
-                    Some(&origin.thread),
-                    &short,
-                    &text,
-                )
-                .await?;
+                .update_card(install, &origin.conversation, ts, blocks(), text)
+                .await?
         }
-        match provider
-            .update_card(install, &origin.conversation, &ts, &live, &text)
+        None => false,
+    };
+    if !edited {
+        let ts = provider
+            .post_card(
+                install,
+                &origin.conversation,
+                Some(&origin.thread),
+                blocks(),
+                text,
+            )
+            .await?;
+        card.ts = Some(ts);
+    }
+    card.edited = Some(now);
+    // Whatever comes next, a new question included, the last question's buttons go. A review
+    // stays open until the review itself ends.
+    if let Some(previous) = card
+        .asked
+        .take_if(|asked| !asked.review || change == "question" || review_ask::ends_review(change))
+        && let Err(error) = provider
+            .update_card(
+                install,
+                &origin.conversation,
+                &previous.ts,
+                super::slack::card_blocks(&asked::closed(&previous, change), install.app_version),
+                text,
+            )
             .await
-        {
-            Ok(true) => {
-                card.edited = Some(now);
-                return Ok(());
+    {
+        tracing::warn!(%error, "could not close the earlier delivery question");
+    }
+    if change == "question" {
+        let respondents = &origin.respondents;
+        let notification = asked::notification(provider, data, respondents);
+        match asked::message(install, data, respondents) {
+            Some((message, closed)) => {
+                // A new message alerts the people it names; an edit would be silent.
+                let ts = provider
+                    .post_card(
+                        install,
+                        &origin.conversation,
+                        Some(&origin.thread),
+                        super::slack::card_blocks(&message, install.app_version),
+                        &notification,
+                    )
+                    .await?;
+                card.asked = Some(asked::Asked {
+                    ts,
+                    text: closed,
+                    review: false,
+                });
             }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(%error, change, "delivery card not edited");
-                return Ok(());
+            None => {
+                let mut prompt = question_prompt(provider, data);
+                address(provider, respondents, &mut prompt);
+                provider
+                    .post_card(
+                        install,
+                        &origin.conversation,
+                        Some(&origin.thread),
+                        super::slack::card_blocks(&prompt, install.app_version),
+                        &notification,
+                    )
+                    .await?;
             }
-        }
-        if route == Route::Post {
-            // The short card already told the thread; the replacement card waits for the
-            // next event rather than posting twice now.
-            card.ts = None;
-            return Ok(());
         }
     }
-    let ts = provider
-        .post_card(
-            install,
-            &origin.conversation,
-            Some(&origin.thread),
-            &live,
-            &text,
-        )
-        .await?;
-    card.ts = Some(ts);
-    card.edited = Some(now);
+    if let Some((review, user)) = reviewer {
+        // A new message alerts the person it names; the card's edit is silent.
+        let (message, title) = review_ask::message(install, review, user);
+        let ts = provider
+            .post_card(
+                install,
+                &origin.conversation,
+                Some(&origin.thread),
+                super::slack::card_blocks(&message, install.app_version),
+                &review_ask::notification(provider, review, user),
+            )
+            .await?;
+        card.asked = Some(asked::Asked {
+            ts,
+            text: title,
+            review: true,
+        });
+    }
     Ok(())
+}
+
+/// Refreshes an existing live delivery card in place after a Slack lifecycle button click.
+async fn refresh_from_action(
+    pool: &sqlx::PgPool,
+    install: &Install,
+    origin: &Origin,
+    change: &str,
+    key: &str,
+    data: &Value,
+    card: &mut CardState,
+    now: i64,
+) -> AppResult<()> {
+    card.record(change, key, data, now);
+    show(install, origin, change, data, card, now).await?;
+    save(pool, origin, card, Some(key)).await
 }
 
 #[cfg(test)]

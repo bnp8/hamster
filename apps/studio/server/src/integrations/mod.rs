@@ -1,7 +1,9 @@
 pub(crate) mod clients;
 pub(crate) mod conversations;
 pub mod current_owner;
-pub use conversations::admission::dispatch_one as dispatch_chief_message;
+pub use conversations::admission::{
+    dispatch_one as dispatch_chief_message, dispatch_wake as chief_dispatch_wake,
+};
 /// Copies recently active harness sessions into Studio's transcript (ADR 0008).
 pub use conversations::transcripts::{
     Backfill as TranscriptBackfill, backfill as backfill_transcripts,
@@ -22,8 +24,8 @@ pub fn router() -> axum::Router<crate::AppState> {
         .merge(sandbox_access::router())
 }
 pub use delivery::{
-    dispatch, dispatch_protected_in_connection, inspect_signals, project_thread,
-    source_resource_ids,
+    PreloadedThread, dispatch, dispatch_protected_in_connection, inspect_signals, project_thread,
+    project_thread_with_preloaded, source_resource_ids,
 };
 pub(crate) use studio_core::project_bindings::{
     keep_telemetry_scope, repositories as configured_repositories,

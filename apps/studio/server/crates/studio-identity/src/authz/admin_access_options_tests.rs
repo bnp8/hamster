@@ -282,7 +282,29 @@ async fn postgres_project_access_options_are_scoped_and_redacted() -> anyhow::Re
         let options = response_json(response).await?;
         assert_keys(
             &options,
-            &["project", "members", "groups", "roles", "tiers"],
+            &[
+                "project",
+                "members",
+                "groups",
+                "roles",
+                "tiers",
+                "resources",
+            ],
+        );
+        assert_eq!(
+            options["resources"],
+            json!([]),
+            "project-only stewards see no unauthorized organization or unit parents"
+        );
+        let owner_options = response_json(f.options(f.owner, f.org, f.project).await?).await?;
+        assert_eq!(
+            owner_options["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r["id"].clone(), r["kind"].clone()))
+                .collect::<Vec<_>>(),
+            vec![(json!(f.org), json!("organization"))]
         );
         assert_eq!(
             options["project"],
@@ -1013,4 +1035,60 @@ async fn postgres_group_page() -> anyhow::Result<()> {
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; isolated migrated schema only"]
+async fn postgres_access_writes_advance_chief_policy() -> anyhow::Result<()> {
+    use super::super::{
+        NamedInput, ParentInput, PrivateInput, RoleInput, change_group_membership_as,
+        change_membership_as, change_private, create_group, create_role, move_resource,
+        update_role,
+    };
+    use axum::{
+        Json,
+        extract::{Path, State},
+    };
+    studio_db::test_util::isolated("chief_policy", |pool| async move {
+        let f = Fixture::new(pool.clone()).await?;
+        let user=|| crate::auth::CurrentUser {user_id:f.owner, session_id:Uuid::new_v4()};
+        let state=||State(f.state.clone());
+        let revision=||sqlx::query_scalar::<_,i64>("SELECT auth_revision FROM organizations WHERE id=$1").bind(f.org).fetch_one(&pool);
+        let mut last=revision().await?;
+        macro_rules! check {
+            ($write:expr) => {{
+                let result=$write.await?;
+                let now=revision().await?;
+                assert!(now>last,"no revision bump in {}",stringify!($write));
+                last=now;
+                result
+            }};
+        }
+        let group=check!(create_group(state(),user(),Path(f.org),Json(NamedInput{name:"Reviewers".into()})));
+        let mut input=f.grant(f.project,f.viewer_role);
+        input.subject_type="group".into();
+        input.subject_id=serde_json::from_value(group.0["id"].clone())?;
+        let group_grant=check!(create_grant_as(&f.state,f.owner,f.org,input));
+        check!(remove_grant_as(&f.state,f.owner,f.org,serde_json::from_value(group_grant["id"].clone())?));
+        let grant=check!(create_grant_as(&f.state,f.owner,f.org,f.grant(f.project,f.viewer_role)));
+        check!(remove_grant_as(&f.state,f.owner,f.org,serde_json::from_value(grant["id"].clone())?));
+        for remove in [true,false] {
+            check!(change_group_membership_as(&f.state,f.owner,f.org,f.group,f.recipient,remove));
+        }
+        let role=check!(create_role(state(),user(),Path(f.org),Json(RoleInput{name:"Audit".into(),actions:vec!["read".into()]})));
+        let role_id=serde_json::from_value(role.0["id"].clone())?;
+        let _=check!(update_role(state(),user(),Path((f.org,role_id)),Json(RoleInput{name:"Audit".into(),actions:vec!["read".into(),"comment".into()]})));
+        let doc=Uuid::new_v4();
+        let parent=Uuid::new_v4();
+        for id in [doc,parent] {
+            sqlx::query("INSERT INTO resources(id,org_id,project_id,parent_id,kind,creator_id) VALUES($1,$2,$3,$3,'document',$4)").bind(id).bind(f.org).bind(f.project).bind(f.owner).execute(&pool).await?;
+        }
+        let _=check!(move_resource(state(),user(),Path((f.org,doc)),Json(ParentInput{parent_id:parent})));
+        let _=check!(change_private(state(),user(),Path((f.org,doc)),Json(PrivateInput{private:true})));
+        for active in [false,true] {
+            check!(change_membership_as(&f.state,f.owner,f.org,f.recipient,active));
+        }
+        assert_eq!(last,revision().await?);
+        Ok(())
+    }).await
 }

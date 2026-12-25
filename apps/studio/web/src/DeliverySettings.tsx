@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from './components/ui/button';
 import { Switch } from './components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './components/ui/table';
@@ -40,14 +40,37 @@ function Prices({ prices, label }: { prices: NonNullable<Settings['prices']>; la
   </SettingsSection>;
 }
 
+/** Previews section in Settings > Delivery: shown only when the installation offers a preview service. */
+export function PreviewLinksSection({
+  projectId,
+  previews,
+  busy,
+  onToggle,
+}: {
+  projectId: string;
+  previews?: Settings['previewLinks'] | null;
+  busy: boolean;
+  onToggle: (enabled: boolean) => void;
+}) {
+  if (!previews?.offered) return null;
+  return <SettingsSection label="Previews">
+    <DividedList as="div" card>
+      <SettingsRow label="Send a preview link" controlLayout="inline" htmlFor={`preview-links-control-${projectId}`}
+        description="The delivery agent starts the app it changed and sends a link to try it."
+        control={<Switch id={`preview-links-control-${projectId}`} checked={previews.enabled} disabled={busy}
+          onCheckedChange={onToggle} />} />
+    </DividedList>
+  </SettingsSection>;
+}
+
 /** Settings > Delivery: the project's Docker setting, sandbox sizes and preview links. */
-export function DeliverySettings(props: ProjectSettingsProps) {
+export function DeliverySettings({ tabs, ...props }: ProjectSettingsProps & { tabs?: ReactNode }) {
   return <ProjectSettings {...props} title="Delivery" empty="No project available" showHeader={false}>
-    {projectId => <Delivery orgId={props.orgId} projectId={projectId} />}
+    {projectId => <Delivery orgId={props.orgId} projectId={projectId} tabs={tabs} />}
   </ProjectSettings>;
 }
 
-function Delivery({ orgId, projectId }: { orgId: string; projectId: string }) {
+function Delivery({ orgId, projectId, tabs }: { orgId: string; projectId: string; tabs?: ReactNode }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -76,8 +99,8 @@ function Delivery({ orgId, projectId }: { orgId: string; projectId: string }) {
     } finally { if (mounted.current) setBusy(false); }
   }
 
-  const header = <PanelContentHeader title="Delivery" />;
-  if (!settings) return <div className="grid gap-6">
+  const header = <PanelContentHeader title="Delivery" tabs={tabs} />;
+  if (!settings) return <div className="grid gap-5">
     {header}
     {error ? <div className="grid gap-2"><p role="alert" className="text-sm text-destructive">{error}</p>
       <Button variant="secondary" size="sm" className="justify-self-start" onClick={() => { setError(''); void load().catch(failure => setError(userMessage(failure))); }}>Try again</Button></div>
@@ -90,7 +113,7 @@ function Delivery({ orgId, projectId }: { orgId: string; projectId: string }) {
   const rank = (value: string) => settings.sizes.findIndex(size => size.value === value);
   const start = sizeName(settings.size);
   const previews = settings.previewLinks;
-  return <div className="grid gap-6" aria-busy={busy}>
+  return <div className="grid gap-5" aria-busy={busy}>
     {header}
     <StatusRegion className={notice ? 'text-sm' : 'sr-only'}>{notice}</StatusRegion>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -117,17 +140,11 @@ function Delivery({ orgId, projectId }: { orgId: string; projectId: string }) {
       {!settings.billed && <SettingsNote>Sandbox time is not billed on this installation.</SettingsNote>}
     </SettingsSection>
     {settings.prices && <Prices prices={settings.prices} label={value => sizeName(value)?.label ?? value} />}
-    <SettingsSection label="Previews">
-      <DividedList as="div" card>
-        <SettingsRow label="Send a preview link" controlLayout="inline" htmlFor={`preview-links-control-${projectId}`}
-          description={previews.offered ? 'The delivery agent starts the app it changed and sends a link to try it.'
-            : <span id={`preview-links-${projectId}`}>{previews.sizePage
-              ? <>Not available on this instance size. <a className="underline underline-offset-2" href={previews.sizePage} target="_blank" rel="noreferrer">Change it to Small or larger</a>.</>
-              : 'This installation runs no preview service.'}</span>}
-          control={<Switch id={`preview-links-control-${projectId}`} checked={previews.enabled} disabled={busy || !previews.offered}
-            aria-describedby={!previews.offered ? `preview-links-${projectId}` : undefined}
-            onCheckedChange={enabled => { void save({ previewLinks: enabled }, 'Preview link setting saved.'); }} />} />
-      </DividedList>
-    </SettingsSection>
+    <PreviewLinksSection
+      projectId={projectId}
+      previews={previews}
+      busy={busy}
+      onToggle={enabled => { void save({ previewLinks: enabled }, 'Preview link setting saved.'); }}
+    />
   </div>;
 }

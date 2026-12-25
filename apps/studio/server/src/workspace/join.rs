@@ -49,7 +49,7 @@ pub(crate) fn session(payload: &Value) -> AppResult<Value> {
             .map(str::trim)
             .filter(|text| !text.is_empty() && text.len() <= max)
             .ok_or_else(|| {
-                AppError::Invalid(format!("Give {key} as text of up to {max} characters."))
+                AppError::Invalid(format!("Give {key} as text of up to {max} bytes."))
             })?;
         if key != "note" && text.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(AppError::Invalid(format!(
@@ -71,8 +71,19 @@ pub(crate) async fn join_in_tx(
     operation: &str,
     payload: &Value,
 ) -> AppResult<()> {
-    let mut data = session(payload)?;
+    // The connection a local session joined from, set by the server (`threads.join`), never by
+    // the session's own words: the member's own comments reach it while it is live
+    // (`thread_conversation::own_comment_sql`).
+    let mut words = payload.clone();
+    let connection = words
+        .as_object_mut()
+        .and_then(|fields| fields.remove("connection"))
+        .and_then(|value| value.as_str().and_then(|id| Uuid::parse_str(id).ok()));
+    let mut data = session(&words)?;
     data["operationId"] = json!(operation);
+    if let Some(connection) = connection {
+        data["connection"] = json!(connection);
+    }
     // A thread resource with no thread record (only made by hand; Chief writes both) has no
     // member list to join: say so, rather than fail on the member list's foreign key.
     let recorded: bool =
@@ -85,7 +96,7 @@ pub(crate) async fn join_in_tx(
     }
     // A Closed thread takes no new work: new work starts a new thread that follows from it
     // (decision 3b0dca1d). Joining a Done thread is allowed and reopens it.
-    if let Some(reason) = super::lifecycle::closed_as(&mut **tx, thread).await? {
+    if let Some(reason) = super::lifecycle::closed_as(tx, thread).await? {
         return Err(AppError::Conflict(format!(
             "This thread is closed ({reason}). Start the new work as a new thread that follows from it: ask Chief to open one and name this thread. Its owner or a project admin can reopen it instead."
         )));
@@ -215,49 +226,6 @@ pub(crate) async fn joined(
     Ok(json!({"threadId":thread,"joined":true,"role":role,"record":record,"involved":involved}))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_record_names_what_the_session_said() {
-        assert_eq!(
-            record("Ada", Some("oss-system"), Some("ada/checkout")),
-            "Ada is working on this from a local session on oss-system ada/checkout."
-        );
-        assert_eq!(
-            record("Ada", None, Some("ada/checkout")),
-            "Ada is working on this from a local session on ada/checkout."
-        );
-        assert_eq!(
-            record("Ada", None, None),
-            "Ada is working on this from a local session."
-        );
-    }
-
-    #[test]
-    fn a_session_takes_only_its_three_fields() {
-        let got = session(
-            &json!({"repository":" oss-system ","branch":"ada/x","note":"Fix the cart.","extra":null}),
-        );
-        assert!(got.is_err(), "an unknown field is refused even when null");
-        let got =
-            session(&json!({"repository":" oss-system ","branch":"ada/x","note":"Fix the cart."}))
-                .unwrap();
-        assert_eq!(
-            got,
-            json!({"repository":"oss-system","branch":"ada/x","note":"Fix the cart."})
-        );
-        assert_eq!(session(&json!({})).unwrap(), json!({}));
-        assert_eq!(session(&json!({"note":null})).unwrap(), json!({}));
-        assert!(session(&json!({"branch":"two words"})).is_err());
-        assert!(session(&json!({"branch":""})).is_err());
-        assert!(session(&json!({"branch":"x".repeat(256)})).is_err());
-        assert!(session(&json!({"note":"y".repeat(4001)})).is_err());
-        assert!(session(&json!("text")).is_err());
-    }
-}
-
 /// Marks a record thread finished: the session says its work is done. The thread reads Done once no
 /// change on it is open (`team_work::outside_attention`); a later `joined` entry reopens it.
 pub(crate) async fn finish_in_tx(
@@ -310,4 +278,58 @@ pub(crate) async fn finish_in_tx(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_record_names_what_the_session_said() {
+        assert_eq!(
+            record("Ada", Some("oss-system"), Some("ada/checkout")),
+            "Ada is working on this from a local session on oss-system ada/checkout."
+        );
+        assert_eq!(
+            record("Ada", None, Some("ada/checkout")),
+            "Ada is working on this from a local session on ada/checkout."
+        );
+        assert_eq!(
+            record("Ada", None, None),
+            "Ada is working on this from a local session."
+        );
+    }
+
+    #[test]
+    fn a_session_takes_only_its_three_fields() {
+        let got = session(
+            &json!({"repository":" oss-system ","branch":"ada/x","note":"Fix the cart.","extra":null}),
+        );
+        assert!(got.is_err(), "an unknown field is refused even when null");
+        let got =
+            session(&json!({"repository":" oss-system ","branch":"ada/x","note":"Fix the cart."}))
+                .unwrap();
+        assert_eq!(
+            got,
+            json!({"repository":"oss-system","branch":"ada/x","note":"Fix the cart."})
+        );
+        assert_eq!(session(&json!({})).unwrap(), json!({}));
+        assert_eq!(session(&json!({"note":null})).unwrap(), json!({}));
+        assert!(session(&json!({"branch":"two words"})).is_err());
+        assert!(session(&json!({"branch":""})).is_err());
+        assert!(session(&json!({"branch":"x".repeat(256)})).is_err());
+        assert!(session(&json!({"note":"y".repeat(4001)})).is_err());
+        assert!(session(&json!("text")).is_err());
+    }
+
+    #[test]
+    fn a_length_limit_counts_bytes_and_says_so() {
+        assert!(session(&json!({"repository":"é".repeat(100)})).is_ok());
+        match session(&json!({"repository":"é".repeat(101)})) {
+            Err(AppError::Invalid(message)) => {
+                assert_eq!(message, "Give repository as text of up to 200 bytes.")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
 }

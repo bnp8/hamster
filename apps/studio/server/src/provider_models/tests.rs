@@ -6,7 +6,10 @@ use axum::http::StatusCode;
 /// agent's OpenAI chat model at the connection's base URL.
 #[test]
 fn an_openai_compatible_connection_is_a_model_choice() {
-    assert_eq!(compatible("openai-compatible"), Some("openai-compatible"));
+    assert_eq!(
+        compatible("openai-compatible"),
+        Some(ModelProvider::OpenAiCompatible)
+    );
     assert!(selection::model_for_library(
         "openai-compatible",
         "qwen2.5:1.5b"
@@ -21,20 +24,76 @@ fn an_openai_compatible_connection_is_a_model_choice() {
     ));
     assert!(!selection::model_for_library("openai", "qwen2.5:1.5b"));
     let selection = Selection {
-        provider: "openai-compatible".into(),
+        provider: ModelProvider::OpenAiCompatible,
         model_id: "qwen2.5:1.5b".into(),
         base_url: Some("http://host.openshell.internal:11434/v1".into()),
+        transport: None,
         context_window_tokens: None,
+        context_window_unavailable: false,
         connection_id: Uuid::new_v4(),
         connection_revision: 1,
         work: "discovery",
         personal: false,
+        personal_connection: false,
+        personal_model: false,
         reasoning_effort: None,
         max_output_tokens: None,
     };
     assert_eq!(selection.wire_provider(), "openai.chat");
     let value = serde_json::to_value(&selection).unwrap();
     assert_eq!(value["baseUrl"], "http://host.openshell.internal:11434/v1");
+}
+
+#[test]
+fn wire_provider_names_every_saved_provider() {
+    let selection = |provider: ModelProvider, transport: Option<&str>| Selection {
+        provider,
+        model_id: "m".into(),
+        base_url: None,
+        transport: transport.map(str::to_owned),
+        context_window_tokens: None,
+        context_window_unavailable: false,
+        connection_id: Uuid::new_v4(),
+        connection_revision: 1,
+        work: "discovery",
+        personal: false,
+        personal_connection: false,
+        personal_model: false,
+        reasoning_effort: None,
+        max_output_tokens: None,
+    };
+    assert_eq!(
+        selection(ModelProvider::OpenRouter, None).wire_provider(),
+        "openrouter.chat"
+    );
+    assert_eq!(
+        selection(ModelProvider::Tuara, None).wire_provider(),
+        "tuara.chat"
+    );
+    assert_eq!(
+        selection(ModelProvider::OpenAi, None).wire_provider(),
+        "openai.responses"
+    );
+    assert_eq!(
+        selection(ModelProvider::Anthropic, None).wire_provider(),
+        "anthropic.messages"
+    );
+    assert_eq!(
+        selection(ModelProvider::ChatGpt, None).wire_provider(),
+        "codex.responses"
+    );
+    assert_eq!(
+        selection(ModelProvider::OpenAiCompatible, Some("responses")).wire_provider(),
+        "openai.responses"
+    );
+    assert_eq!(
+        selection(ModelProvider::OpenAiCompatible, None).wire_provider(),
+        "openai.chat"
+    );
+    assert_eq!(
+        selection(ModelProvider::Vertex, None).wire_provider(),
+        "google.vertex.chat"
+    );
 }
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
@@ -146,11 +205,25 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
         .status(),
         StatusCode::OK
     );
+    // Delivery has no job of its own any more: a choice for it is refused, with the reason.
     assert_eq!(
         http(
             &app,
             "/api/v1/models/settings",
             request("delivery"),
+            None,
+            &cookie,
+            csrf
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http(
+            &app,
+            "/api/v1/models/settings",
+            request("discovery"),
             None,
             &cookie,
             csrf
@@ -222,7 +295,7 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
             &mut *state.pool.acquire().await?,
             &context,
             false,
-            "delivery"
+            "discovery"
         )
         .await?
         .is_none(),
@@ -232,7 +305,7 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
         &mut *state.pool.acquire().await?,
         &context,
         true,
-        "delivery",
+        "discovery",
     )
     .await?
     .unwrap();
@@ -257,7 +330,7 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
             &mut *state.pool.acquire().await?,
             &other_context,
             true,
-            "delivery"
+            "discovery"
         )
         .await?
         .is_none()
@@ -271,13 +344,13 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
             &mut *state.pool.acquire().await?,
             &context,
             true,
-            "delivery"
+            "discovery"
         )
         .await?
         .is_none(),
         "a disconnected provider never blocks the work: it falls back to the default"
     );
-    let cleared = json!({"scope":"personal","role":"delivery","connectionId":null,"modelId":null});
+    let cleared = json!({"scope":"personal","role":"discovery","connectionId":null,"modelId":null});
     assert_eq!(
         http(
             &app,
@@ -296,7 +369,7 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
             &mut *state.pool.acquire().await?,
             &context,
             true,
-            "delivery"
+            "discovery"
         )
         .await?
         .is_none()
@@ -503,11 +576,12 @@ async fn postgres_chief_reasons_at_the_discovery_setting_and_a_thread_at_medium(
             .bind(openrouter).bind(roles.actor).bind(system_provider_library::connection_name(&name)).bind(system_provider_library::profile_name(&name)).execute(&roles.state.pool).await?;
         roles.save_on("system", openrouter, "particle-ai/particle-1").await?;
 
-        // No setting: the model reasons at its own default, and the call gets room for it.
+        // No setting (Discovery Auto fallback when Jev is unavailable): defaults to `medium`
+        // (24,576) even on `particle-1` whose own default is `high`.
         let chief = handed(roles, &roles.chief).await?;
         assert_eq!(chief["modelId"], "particle-ai/particle-1");
-        assert!(chief.get("reasoningEffort").is_none(), "{chief}");
-        assert_eq!(chief["maxOutputTokens"], 32_768);
+        assert_eq!(chief["reasoningEffort"], "medium");
+        assert_eq!(chief["maxOutputTokens"], 24_576);
 
         set_reasoning(roles, true, "discovery", Some("low")).await?;
         let chief = handed(roles, &roles.chief).await?;
@@ -516,13 +590,13 @@ async fn postgres_chief_reasons_at_the_discovery_setting_and_a_thread_at_medium(
         // A thread's delivery agent does not follow the Discovery setting.
         let delivery = handed(roles, &roles.delivery).await?;
         assert_eq!(delivery["reasoningEffort"], "medium");
-        assert_eq!(delivery["maxOutputTokens"], 16_384);
+        assert_eq!(delivery["maxOutputTokens"], 24_576);
 
         // A level this model does not offer is kept and not sent.
         set_reasoning(roles, true, "discovery", Some("xhigh")).await?;
         let chief = handed(roles, &roles.chief).await?;
         assert!(chief.get("reasoningEffort").is_none(), "{chief}");
-        assert_eq!(chief["maxOutputTokens"], 32_768);
+        assert_eq!(chief["maxOutputTokens"], 49_152);
         let shown = settings::settings_for(&roles.state, roles.actor, true).await?;
         assert_eq!(shown["reasoning"], json!([{"scope":"instance","role":"discovery","effort":"xhigh"}]));
         assert_eq!(
@@ -535,6 +609,218 @@ async fn postgres_chief_reasons_at_the_discovery_setting_and_a_thread_at_medium(
         assert!(matches!(set_reasoning(roles, false, "discovery", Some("low")).await, Err(AppError::Forbidden)));
         assert!(matches!(set_reasoning(roles, true, "discovery", Some("turbo")).await, Err(AppError::Invalid(_))));
         assert!(matches!(set_reasoning(roles, true, "delivery", Some("low")).await, Err(AppError::Invalid(_))));
+
+        // With no saved Discovery setting, Auto classifies a session once via Jev from its
+        // opening non-pending, non-rejected user message in `backend_operations` and reuses
+        // that tier across subsequent turns, while explicit overrides and Delivery skip Jev.
+        use crate::chat::ambient::decide::{Answer, Answers};
+        use std::collections::BTreeMap;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let jev_calls = Arc::new(AtomicUsize::new(0));
+        let jev_calls_ref = jev_calls.clone();
+        reasoning::set_classifier_for_test(Some(move |state: &str, _questions: &[_]| {
+            jev_calls_ref.fetch_add(1, Ordering::SeqCst);
+            let probs = if state.contains("root cause") || state.contains("security audit") {
+                BTreeMap::from([("low".into(), 0.05), ("medium".into(), 0.15), ("high".into(), 0.80)])
+            } else if state.contains("webhook retry") {
+                BTreeMap::from([("low".into(), 0.10), ("medium".into(), 0.75), ("high".into(), 0.15)])
+            } else {
+                BTreeMap::from([("low".into(), 0.85), ("medium".into(), 0.10), ("high".into(), 0.05)])
+            };
+            Ok(Answers::from([("effort".into(), Answer::Choice(probs))]))
+        }));
+
+        let chief_conversation = roles.chief.conversation_id.expect("chief conversation");
+        // Turn 1 classifies the session once as `low`.
+        sqlx::query("INSERT INTO backend_operations(org_id,resource_id,actor_id,operation_id,action,request_hash,request,state,updated_at) VALUES($1,$2,$3,'turn-1','agent_message','turn-1',$4,'complete',clock_timestamp())")
+            .bind(roles.chief.organization_id)
+            .bind(chief_conversation)
+            .bind(roles.actor)
+            .bind(json!({"text": "hi", "sourceKind": "human"}))
+            .execute(&roles.state.pool)
+            .await?;
+        let chief = handed(roles, &roles.chief).await?;
+        assert_eq!(chief["reasoningEffort"], "low");
+        assert_eq!(chief["maxOutputTokens"], 12_288);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+
+        // A second LLM step in turn 1 reuses the cached session tier without calling Jev.
+        let step_two = handed(roles, &roles.chief).await?;
+        assert_eq!(step_two["reasoningEffort"], "low");
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent turns with new operation_ids and different prompts reuse the session's
+        // effort with zero additional Jev calls.
+        for (op, text) in [
+            ("turn-2", "Fix the webhook retry bug"),
+            (
+                "turn-3",
+                "Do a root cause analysis of the race condition and propose a migration plan",
+            ),
+            ("turn-4", "thanks!"),
+        ] {
+            sqlx::query("INSERT INTO backend_operations(org_id,resource_id,actor_id,operation_id,action,request_hash,request,state,updated_at) VALUES($1,$2,$3,$4,'agent_message',$4,$5,'complete',clock_timestamp())")
+                .bind(roles.chief.organization_id)
+                .bind(chief_conversation)
+                .bind(roles.actor)
+                .bind(op)
+                .bind(json!({"text": text, "sourceKind": "human"}))
+                .execute(&roles.state.pool)
+                .await?;
+            let chief = handed(roles, &roles.chief).await?;
+            assert_eq!(chief["reasoningEffort"], "low", "op={op}");
+            assert_eq!(chief["maxOutputTokens"], 12_288, "op={op}");
+            assert_eq!(jev_calls.load(Ordering::SeqCst), 1, "op={op}");
+        }
+
+        // Rejected and queued (`pending`) messages do not override the session or call Jev.
+        sqlx::query("INSERT INTO backend_operations(org_id,resource_id,actor_id,operation_id,action,request_hash,request,state,updated_at) VALUES($1,$2,$3,'turn-rejected','agent_message','turn-rejected',$4,'rejected',clock_timestamp())")
+            .bind(roles.chief.organization_id)
+            .bind(chief_conversation)
+            .bind(roles.actor)
+            .bind(json!({"text": "Run a comprehensive architecture security audit", "sourceKind": "human"}))
+            .execute(&roles.state.pool)
+            .await?;
+        sqlx::query("INSERT INTO backend_operations(org_id,resource_id,actor_id,operation_id,action,request_hash,request,state,updated_at) VALUES($1,$2,$3,'turn-queued','agent_message','turn-queued',$4,'pending',clock_timestamp())")
+            .bind(roles.chief.organization_id)
+            .bind(chief_conversation)
+            .bind(roles.actor)
+            .bind(json!({"text": "Run a comprehensive architecture security audit", "sourceKind": "human"}))
+            .execute(&roles.state.pool)
+            .await?;
+        let chief = handed(roles, &roles.chief).await?;
+        assert_eq!(chief["reasoningEffort"], "low");
+        assert_eq!(chief["maxOutputTokens"], 12_288);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+
+        // An explicit Settings override bypasses Jev completely and wins over the session tier.
+        set_reasoning(roles, true, "discovery", Some("high")).await?;
+        let chief = handed(roles, &roles.chief).await?;
+        assert_eq!(chief["reasoningEffort"], "high");
+        assert_eq!(chief["maxOutputTokens"], 49_152);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+        set_reasoning(roles, true, "discovery", None).await?;
+
+        // Delivery stays fixed at medium and skips Jev completely.
+        let delivery = handed(roles, &roles.delivery).await?;
+        assert_eq!(delivery["reasoningEffort"], "medium");
+        assert_eq!(delivery["maxOutputTokens"], 24_576);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+
+        // Packaged Vertex default (`selection: null`): opt-in `packagedReasoningCapable`
+        // returns top-level reasoningEffort & maxOutputTokens; legacy callers omit them.
+        sqlx::query("DELETE FROM provider_model_defaults")
+            .execute(&roles.state.pool)
+            .await?;
+        catalog::set_for_test(json!([{"id":"google/gemini-4-argon","context_length":1_048_576,
+            "reasoning":{"supported_efforts":["low","medium","high"],"default_effort":"medium"}}]))
+        .await;
+        let legacy_packaged = selection::native(
+            &roles.state,
+            &roles.chief,
+            &json!({"role":"discovery","model":{"provider":"vertex","modelId":"gemini-4-argon"}}),
+        )
+        .await?;
+        assert!(legacy_packaged["selection"].is_null());
+        assert_eq!(legacy_packaged["contextWindowTokens"], 1_048_576);
+        assert!(legacy_packaged.get("reasoningEffort").is_none());
+        assert!(legacy_packaged.get("maxOutputTokens").is_none());
+
+        let capable_packaged = selection::native(
+            &roles.state,
+            &roles.chief,
+            &json!({
+                "role": "delivery", // Server derives discovery from context, never trusts args["role"].
+                "model": {"provider": "vertex", "modelId": "gemini-4-argon"},
+                "packagedReasoningCapable": true
+            }),
+        )
+        .await?;
+        assert!(capable_packaged["selection"].is_null());
+        assert_eq!(capable_packaged["contextWindowTokens"], 1_048_576);
+        assert_eq!(capable_packaged["reasoningEffort"], "low");
+        assert_eq!(capable_packaged["maxOutputTokens"], 12_288);
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+
+        // While the model list cannot be read, only an agent that knows the field is told so.
+        catalog::set_unreadable_for_test();
+        for capable in [false, true] {
+            let packaged = selection::native(
+                &roles.state,
+                &roles.chief,
+                &json!({"role":"discovery","contextWindowStateCapable":capable,
+                    "model":{"provider":"vertex","modelId":"gemini-4-argon"}}),
+            )
+            .await?;
+            assert!(packaged["contextWindowTokens"].is_null());
+            let told = packaged.get("contextWindowUnavailable");
+            assert_eq!(told, capable.then_some(&json!(true)));
+        }
+        // A limit the model's maker sets does not come from that list.
+        let sonnet = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+        let known = catalog::advertised_window("bedrock", sonnet).await;
+        assert_eq!(known, catalog::Window::Tokens(200_000));
+        catalog::set_for_test(json!([{"id":"google/gemini-4-argon","context_length":1_048_576,
+            "reasoning":{"supported_efforts":["low","medium","high"],"default_effort":"medium"}}]))
+        .await;
+
+        // Unconfigured Jev falls back safely to `medium` (24,576) without failing.
+        reasoning::set_classifier_for_test(None::<fn(&str, &[_]) -> Result<Answers, String>>);
+        let fallback_packaged = selection::native(
+            &roles.state,
+            &roles.chief,
+            &json!({
+                "role": "discovery",
+                "model": {"provider": "vertex", "modelId": "gemini-4-argon"},
+                "packagedReasoningCapable": true
+            }),
+        )
+        .await?;
+        assert!(fallback_packaged["selection"].is_null());
+        assert_eq!(fallback_packaged["reasoningEffort"], "medium");
+        assert_eq!(fallback_packaged["maxOutputTokens"], 24_576);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn postgres_chief_uses_platform_particle_instead_of_the_compiled_bedrock_model()
+-> anyhow::Result<()> {
+    with_roles("chief_platform_particle", async |roles| {
+        let policy = std::env::var("STUDIO_PROVIDER_INTERACTIVE_POLICY_JSON")?;
+        // Like direct_provider_env, this runs in an isolated test process.
+        unsafe {
+            std::env::remove_var("STUDIO_PROVIDER_INTERACTIVE_POLICY_JSON");
+            std::env::set_var("STUDIO_MODEL_INTERACTIVE_POLICY_JSON", policy);
+            std::env::set_var("STUDIO_MODEL_BROKER_AUTHORITY", "x".repeat(40));
+            std::env::set_var("STUDIO_MODEL_TENANT_ID", "model-settings-test");
+            std::env::set_var(
+                "STUDIO_OPENROUTER_BINDING_JSON",
+                json!({
+                    "tenant_id":"model-settings-test","platform_connection":"derived",
+                    "binding":{"model_id":"particle-ai/particle-1"}
+                })
+                .to_string(),
+            );
+        }
+        let args = json!({"role":"discovery","packagedReasoningCapable":true,
+            "model":{"provider":"bedrock","modelId":"us.anthropic.claude-sonnet-4-6"}});
+        let reply = selection::native(&roles.state, &roles.chief, &args).await?;
+        let choice = &reply["selection"];
+        assert_eq!(choice["provider"], "openrouter");
+        assert_eq!(choice["modelId"], "particle-ai/particle-1");
+        assert!(choice["maxOutputTokens"].as_u64().is_some());
+        assert!(choice.get("connectionId").is_none());
+        assert!(
+            selection::selected(&roles.state, &roles.chief)
+                .await?
+                .is_none()
+        );
         Ok(())
     })
     .await
@@ -621,13 +907,13 @@ async fn postgres_chief_with_discovery_and_default_unusable_uses_the_installatio
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn postgres_a_discovery_model_does_not_change_a_delivery_thread() -> anyhow::Result<()> {
-    with_roles("discovery_not_delivery", async |roles| {
+async fn postgres_a_delivery_thread_runs_on_the_discovery_model() -> anyhow::Result<()> {
+    with_roles("delivery_on_discovery", async |roles| {
         roles.save("system", "default-model").await?;
         roles.save("discovery", "discovery-model").await?;
         assert_eq!(
             roles.model(&roles.delivery).await?.as_deref(),
-            Some("default-model")
+            Some("discovery-model")
         );
         Ok(())
     })
@@ -636,9 +922,89 @@ async fn postgres_a_discovery_model_does_not_change_a_delivery_thread() -> anyho
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn postgres_a_delivery_model_does_not_change_chief() -> anyhow::Result<()> {
-    with_roles("delivery_not_chief", async |roles| {
+async fn postgres_delegated_delivery_uses_the_members_endpoint_and_reports_the_call()
+-> anyhow::Result<()> {
+    with_roles("personal_delivery", async |roles| {
+        let pool = &roles.state.pool;
+        let context = &roles.delivery;
+        let thread = context.resource_id.expect("delivery thread");
+        let model = "mlx-community/Qwen4-35B-A3B-oQ6e-mtp";
+        let endpoint = Uuid::new_v4();
+        // Database cases run in separate processes.
+        unsafe {
+            std::env::set_var("STUDIO_HARNESS_SERVICE_SECRET", "isolated-delivery-test-authority-00000000");
+        }
+        roles.save("system", "instance-default").await?;
+        roles.save("discovery", "instance-discovery").await?;
+        sqlx::query("INSERT INTO provider_connections(id,tenant_id,library_id,method,slot,scope,owner_user_id,created_by,label,provider_name,profile_name,state,selected,public_config)
+                     VALUES($1,'model-settings-test','openai-compatible','api-key','openai','personal',$2,$2,'Mine','personal-endpoint','personal-endpoint','active',true,$3)")
+            .bind(endpoint).bind(roles.actor)
+            .bind(json!({"endpoint":"https://models.example/v1","models":model}))
+            .execute(pool).await?;
+        save_default(&roles.state, roles.actor, false, Save {
+            scope: "personal".into(), role: "discovery".into(),
+            connection_id: Some(endpoint), model_id: Some(model.into()),
+        }).await?;
+        sqlx::query("INSERT INTO team_delegations(conversation_id,operation_id,request_sha256,thread_id) VALUES($1,'delegate','fixture',$2)")
+            .bind(roles.chief.conversation_id).bind(thread).execute(pool).await?;
+        sqlx::query("UPDATE team_delivery_environments SET phase='requested' WHERE thread_id=$1")
+            .bind(thread).execute(pool).await?;
+        assert_eq!(roles.model(context).await?.as_deref(), Some(model));
+        // Chief in the shared workspace never runs on a personal choice.
+        assert_eq!(roles.model(&roles.chief).await?.as_deref(), Some("instance-discovery"));
+        sqlx::query("UPDATE team_delivery_environments SET phase='active' WHERE thread_id=$1")
+            .bind(thread).execute(pool).await?;
+        let selection = handed(roles, context).await?;
+        assert_eq!(selection["provider"], "openai-compatible");
+        assert_eq!(selection["connectionId"], json!(endpoint));
+        assert_eq!(selection["modelId"], model);
+        assert_eq!(selection["baseUrl"], "https://models.example/v1");
+
+        let scope = json!({"organizationId":context.organization_id,"conversationId":context.conversation_id,
+            "actorId":roles.actor,"externalGrantId":context.external_grant_id,"sessionId":"delivery-session"});
+        let call = Uuid::new_v4();
+        let request = json!({"scope":scope,"callId":call,"provider":"openai.chat","modelId":selection["modelId"],
+            "requestHash":"a".repeat(64),"inputBytes":500,"requestedOutputTokens":100});
+        let admitted = budgets::try_execute_scoped(&roles.state, "budget.reserve", &request, Some((&roles.state, context)))
+            .await?.expect("direct provider admission");
+        assert_eq!(admitted["policy"]["connectionId"], selection["connectionId"]);
+        let status = async || crate::team_work::status(&roles.state, roles.actor, context.organization_id, thread).await;
+        assert!(status().await?["codingModel"].is_null(), "a reservation alone is not a call");
+        budgets::try_execute(&roles.state, "budget.settle", &json!({"scope":scope,"callId":call,"outputBytes":42}))
+            .await?.expect("direct call receipt");
+
+        // A changed setting affects the next call, never the last call on the thread.
+        sqlx::query("UPDATE provider_connections SET selected=false WHERE id=$1")
+            .bind(endpoint).execute(pool).await?;
+        assert_eq!(roles.model(context).await?.as_deref(), Some("instance-discovery"));
+        let status = status().await?;
+        assert_eq!(status["codingModel"], selection["modelId"]);
+        assert_eq!(status["codingProvider"], selection["provider"]);
+        assert_eq!(status["deliveryModel"]["connectionId"], selection["connectionId"]);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn postgres_delivery_without_a_personal_choice_uses_the_instance_default()
+-> anyhow::Result<()> {
+    with_roles("delivery_instance_default", async |roles| {
+        roles.save("system", "instance-default").await?;
+        let selection = handed(roles, &roles.delivery).await?;
+        assert_eq!(selection["connectionId"], json!(roles.connection));
+        assert_eq!(selection["modelId"], "instance-default");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn postgres_a_saved_delivery_choice_is_ignored_and_hidden() -> anyhow::Result<()> {
+    with_roles("delivery_row_ignored", async |roles| {
         roles.save("system", "default-model").await?;
+        // A row saved before the Delivery job was removed.
         roles.save("delivery", "delivery-model").await?;
         assert_eq!(
             roles.model(&roles.chief).await?.as_deref(),
@@ -646,7 +1012,33 @@ async fn postgres_a_delivery_model_does_not_change_chief() -> anyhow::Result<()>
         );
         assert_eq!(
             roles.model(&roles.delivery).await?.as_deref(),
-            Some("delivery-model")
+            Some("default-model"),
+            "a delivery reads the Discovery job, then Default, never a saved Delivery row"
+        );
+        let shown = settings::settings_for(&roles.state, roles.actor, true).await?;
+        assert!(
+            shown["defaults"]
+                .as_array()
+                .expect("defaults")
+                .iter()
+                .all(|row| row["role"] != "delivery"),
+            "{shown}"
+        );
+        let refused = save_default(
+            &roles.state,
+            roles.actor,
+            true,
+            Save {
+                scope: "instance".into(),
+                role: "delivery".into(),
+                connection_id: Some(roles.connection),
+                model_id: Some("another".into()),
+            },
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(AppError::Invalid(ref m)) if m == settings::REMOVED_DELIVERY),
+            "{refused:?}"
         );
         Ok(())
     })
@@ -983,3 +1375,5 @@ fn hosted_provider_predicate_distinguishes_all_three_outcomes() -> anyhow::Resul
     }
     Ok(())
 }
+
+mod coding_job;

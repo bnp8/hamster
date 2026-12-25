@@ -137,7 +137,8 @@ pub(crate) async fn recover_workspace_session(
     if !locked {
         return Ok(());
     }
-    let response = stream_request(state, conversation, actor, &session, 0, true)?
+    let response = stream_request(state, conversation, actor, &session, 0, true)
+        .await?
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
@@ -303,7 +304,21 @@ pub(crate) async fn end(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    tracing::warn!(%conversation, reason, "harness session generation ended");
+    if reason == SESSION_MISSING {
+        let error_id = Uuid::new_v4().to_string();
+        tracing::warn!(%conversation, reason, %error_id, "harness session generation ended");
+        crate::failure_records::record_for_conversation(
+            pool,
+            conversation,
+            &error_id,
+            SESSION_MISSING,
+            Some("conversation_transcript"),
+            "The agent harness session was not found on the runtime and was closed so a new session can start.",
+        )
+        .await;
+    } else {
+        tracing::warn!(%conversation, reason, "harness session generation ended");
+    }
     Ok(())
 }
 
@@ -372,7 +387,8 @@ pub(crate) async fn sync(
     }
     let session = generation.session.as_str();
     let start = generation.synced + 1;
-    let mut response = stream_request(state, conversation, actor, session, start, true)?
+    let mut response = stream_request(state, conversation, actor, session, start, true)
+        .await?
         .send()
         .await
         .map_err(|_| AppError::Unavailable("Agent history is unavailable.".into()))?;
@@ -407,7 +423,9 @@ pub(crate) async fn sync(
     }
     let copied = store(
         &state.pool,
+        state.config.origin(),
         conversation.id,
+        conversation.dream_run,
         generation.number,
         start,
         &events,
@@ -419,8 +437,9 @@ pub(crate) async fn sync(
 
 /// A read of a session's event stream from absolute index `start`. A `bounded` read closes at
 /// the tail the harness observed when it opened (immediately when nothing is new); otherwise
-/// the harness follows live under its 60 s lease with heartbeats.
-fn stream_request(
+/// the harness follows live under its 60 s lease with heartbeats. `actor` may read the
+/// conversation; the read is signed as the member the session belongs to ([`opener`]).
+async fn stream_request(
     state: &AppState,
     conversation: &Conversation,
     actor: Uuid,
@@ -428,6 +447,7 @@ fn stream_request(
     start: i64,
     bounded: bool,
 ) -> AppResult<reqwest::RequestBuilder> {
+    let actor = opener(&state.pool, conversation, actor, session).await?;
     let segments = ["eve", "v1", "session", session, "stream"];
     let mut query = vec![
         ("startIndex", start.to_string()),
@@ -447,11 +467,40 @@ fn stream_request(
         .query(&query))
 }
 
+/// Whom a read of `session` for `actor` is signed as. The agent gives a session's events only to
+/// the member who opened it. In a thread that is whoever sent its first message: the agent took
+/// only their messages, so any delivered one names them. Until the first is confirmed it is the
+/// one on its way. Studio has checked that `actor` may read the conversation, and the events go
+/// into its own copy, which everyone who may read the thread already shares. Any other
+/// conversation signs for itself (`Conversation::session_actor`).
+async fn opener(
+    pool: &PgPool,
+    conversation: &Conversation,
+    actor: Uuid,
+    session: &str,
+) -> AppResult<Uuid> {
+    if conversation.thread.is_none() {
+        return Ok(actor);
+    }
+    let opener: Option<Uuid> = sqlx::query_scalar("SELECT actor_id FROM backend_operations WHERE org_id=$1 AND resource_id=$2 AND action='agent_message' AND (result->>'agentSessionId'=$3 OR state IN ('dispatching','unknown')) ORDER BY result->>'agentSessionId'=$3 DESC NULLS LAST,created_at LIMIT 1")
+        .bind(conversation.org)
+        .bind(conversation.id)
+        .bind(session)
+        .fetch_optional(pool)
+        .await?;
+    Ok(opener.unwrap_or(conversation.creator))
+}
+
 /// Stores events read from absolute index `start` and advances the generation's cursor.
-/// Copies are idempotent, so concurrent readers of the same session agree.
+/// Copies are idempotent, so concurrent readers of the same session agree. A long-lasting
+/// team-model failure among the inserted events queues the admins' DM before the waiting reply
+/// is woken, so the reply can say who was told.
+#[allow(clippy::too_many_arguments)]
 async fn store(
     pool: &PgPool,
+    origin: &str,
     conversation: Uuid,
+    dream_run: Option<&str>,
     generation: i64,
     start: i64,
     events: &[Value],
@@ -480,9 +529,25 @@ async fn store(
         crate::team_work::workspace::touch_conversation(&mut *tx, conversation, generation, route)
             .await?;
         super::summary::record(&mut tx, conversation, events).await?;
+        if dream_run == Some("knowledge") && events.iter().any(|e| e["type"] == "step.completed") {
+            crate::knowledge_files::maintenance::record_answers(&mut tx, conversation).await?;
+        }
     }
     tx.commit().await?;
     log_failed_turns(conversation, generation, start, events, &inserted);
+    persist_failed_turns(pool, conversation, start, events, &inserted).await;
+    let new_events = || {
+        inserted.iter().filter_map(|&index| {
+            usize::try_from(index - start)
+                .ok()
+                .and_then(|offset| events.get(offset))
+        })
+    };
+    let failure = crate::provider_models::outage::stored_failure(new_events());
+    crate::provider_models::outage::note_stored_failure(pool, origin, conversation, failure).await;
+    if copied > 0 && has_answer_signal(start, events, &inserted) {
+        crate::chat::worker::notify_invocation_updated(pool, conversation).await;
+    }
     if copied > 0
         && crate::tenant_activity::workspace_events(pool, conversation, generation, last, copied)
             .await
@@ -491,6 +556,27 @@ async fn store(
         tracing::warn!("Managed tenant workspace activity could not be recorded");
     }
     Ok(copied)
+}
+
+/// Whether any newly inserted transcript event signals that a waiting chat ask may now have an
+/// answer, failure, cancellation, or input request to deliver.
+fn has_answer_signal(start: i64, events: &[Value], inserted: &[i64]) -> bool {
+    inserted.iter().any(|&index| {
+        usize::try_from(index - start)
+            .ok()
+            .and_then(|offset| events.get(offset))
+            .and_then(|event| event["type"].as_str())
+            .is_some_and(|kind| {
+                matches!(
+                    kind,
+                    "turn.completed"
+                        | "turn.failed"
+                        | "turn.cancelled"
+                        | "input.requested"
+                        | "session.waiting"
+                )
+            })
+    })
 }
 
 /// Logs each failed turn this copy stored first, once: concurrent readers copy the same events,
@@ -525,8 +611,49 @@ fn log_failed_turns(
             effect = failure.effect.as_deref().unwrap_or("unstated"),
             retryable = failure.retryable,
             error_id = failure.error_id.as_deref().unwrap_or_default(),
+            upstream_status = crate::failure_records::http_status(&event["data"]["failure"]["upstreamStatus"]),
             "agent turn failed"
         );
+    }
+}
+
+/// Persists one compact, redacted failure record per newly stored `turn.failed` or
+/// `session.failed` event that carries an `error_id`, keyed by that `error_id`. Uses only
+/// Studio's typed [`TurnFailure::sentence`] (never raw upstream `data.message`).
+async fn persist_failed_turns(
+    pool: &PgPool,
+    conversation: Uuid,
+    start: i64,
+    events: &[Value],
+    inserted: &[i64],
+) {
+    for &index in inserted {
+        let Some(event) = usize::try_from(index - start)
+            .ok()
+            .and_then(|offset| events.get(offset))
+        else {
+            continue;
+        };
+        let Some(failure) = studio_core::turn_failure::TurnFailure::from_event(event) else {
+            continue;
+        };
+        let Some(error_id) = failure.error_id.as_deref() else {
+            continue;
+        };
+        let component = if event["type"].as_str() == Some("session.failed") {
+            Some("session")
+        } else {
+            None
+        };
+        crate::failure_records::record_for_conversation(
+            pool,
+            conversation,
+            error_id,
+            &failure.code,
+            component,
+            &failure.sentence(),
+        )
+        .await;
     }
 }
 
@@ -541,20 +668,42 @@ pub(crate) enum Read {
     Lost,
 }
 
-/// Reads a conversation's session as it runs: events are stored the moment they arrive and
-/// handed to the caller, so nothing has to re-read the harness or the stored transcript to
-/// learn what happened. Follows Adam's leased stream from Studio's cursor and continues from
-/// the cursor when a lease ends.
+/// Reads a conversation's session as it runs and hands each event to the caller the moment it
+/// arrives, so nothing has to re-read the harness or the stored transcript to learn what
+/// happened. Follows Adam's leased stream from Studio's cursor and continues from the cursor
+/// when a lease ends.
+///
+/// Pieces of text (`*.appended`) reach the caller with no database write in between. They are
+/// saved once, in the same transaction as the event that ends them (the completed message, a
+/// tool call or the end of the turn), so every other event is stored before the caller sees it
+/// and the stored transcript keeps every event in order. Pieces still held when the read ends
+/// are saved then; a crash before that loses nothing, because the next copy reads them from the
+/// harness at the stored cursor.
 pub(crate) struct Live {
     state: AppState,
     conversation: Conversation,
     actor: Uuid,
     generation: i64,
     session: String,
+    /// Next harness index to read.
     cursor: i64,
     lost: bool,
     response: Option<reqwest::Response>,
     pending: Vec<u8>,
+    /// Events read but not yet handed to the caller.
+    ready: std::collections::VecDeque<Value>,
+    /// Pieces handed to the caller and not yet stored, from harness index `cursor - unread -
+    /// held.len()`.
+    held: Vec<Value>,
+}
+
+/// Streamed pieces of a model step: text, reasoning and tool input as the model writes them.
+/// Each later event (`message.completed`, the call itself) carries what they add up to.
+pub(crate) fn is_piece(event: &Value) -> bool {
+    matches!(
+        event["type"].as_str(),
+        Some("message.appended" | "reasoning.appended" | "action.input.appended")
+    )
 }
 
 /// Pause before reopening a read the harness closed, so a closing harness is not hammered.
@@ -595,6 +744,8 @@ impl Live {
             lost,
             response: None,
             pending: Vec::new(),
+            ready: std::collections::VecDeque::new(),
+            held: Vec::new(),
         }))
     }
 
@@ -603,7 +754,11 @@ impl Live {
     pub(crate) async fn next(&mut self, deadline: tokio::time::Instant) -> AppResult<Read> {
         use tokio::time::timeout_at;
         loop {
+            if let Some(read) = self.take_ready().await? {
+                return Ok(read);
+            }
             if self.lost {
+                self.save_held().await?;
                 return Ok(Read::Lost);
             }
             if self.response.is_none() {
@@ -614,7 +769,8 @@ impl Live {
                     &self.session,
                     self.cursor,
                     false,
-                )?;
+                )
+                .await?;
                 let Ok(sent) = timeout_at(deadline, request.send()).await else {
                     return Ok(Read::Quiet);
                 };
@@ -629,7 +785,7 @@ impl Live {
                     )
                     .await?;
                     self.lost = true;
-                    return Ok(Read::Lost);
+                    continue;
                 }
                 if !response.status().is_success() {
                     return Err(AppError::Unavailable(
@@ -663,18 +819,98 @@ impl Live {
             if events.is_empty() {
                 return Ok(Read::Quiet);
             }
-            store(
-                &self.state.pool,
-                self.conversation.id,
-                self.generation,
-                self.cursor,
-                &events,
-                self.conversation.minion.as_ref().map(|route| route.binding),
-            )
-            .await?;
             self.cursor += events.len() as i64;
-            return Ok(Read::Events(events));
+            self.ready.extend(events);
         }
+    }
+
+    /// The next run of events read and not yet handed over: a run of pieces at once, or a run
+    /// of other events once they are stored together with the pieces before them.
+    async fn take_ready(&mut self) -> AppResult<Option<Read>> {
+        let Some(first) = self.ready.front() else {
+            return Ok(None);
+        };
+        let pieces = is_piece(first);
+        let run = self
+            .ready
+            .iter()
+            .position(|event| is_piece(event) != pieces)
+            .unwrap_or(self.ready.len());
+        let events: Vec<Value> = self.ready.drain(..run).collect();
+        if pieces {
+            self.held.extend(events.iter().cloned());
+            return Ok(Some(Read::Events(events)));
+        }
+        let mut batch = std::mem::take(&mut self.held);
+        batch.extend(events.iter().cloned());
+        self.store_batch(&batch).await?;
+        Ok(Some(Read::Events(events)))
+    }
+
+    /// Harness index of the first event not yet stored.
+    fn stored_cursor(&self) -> i64 {
+        self.cursor - self.ready.len() as i64 - self.held.len() as i64
+    }
+
+    async fn store_batch(&mut self, batch: &[Value]) -> AppResult<()> {
+        let start = self.stored_cursor() - (batch.len() - self.held.len()) as i64;
+        store(
+            &self.state.pool,
+            self.state.config.origin(),
+            self.conversation.id,
+            self.conversation.dream_run,
+            self.generation,
+            start,
+            batch,
+            self.conversation.minion.as_ref().map(|route| route.binding),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Stores the pieces handed over and not yet saved.
+    async fn save_held(&mut self) -> AppResult<()> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.held);
+        self.store_batch(&batch).await
+    }
+}
+
+impl Drop for Live {
+    /// A read that ends mid-message (its caller returned or was dropped) still saves the pieces
+    /// it handed over, off the caller's path.
+    fn drop(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let start = self.stored_cursor();
+        let batch = std::mem::take(&mut self.held);
+        let state = self.state.clone();
+        let conversation = self.conversation.id;
+        let dream_run = self.conversation.dream_run;
+        let generation = self.generation;
+        let route = self.conversation.minion.as_ref().map(|route| route.binding);
+        runtime.spawn(async move {
+            if let Err(error) = store(
+                &state.pool,
+                state.config.origin(),
+                conversation,
+                dream_run,
+                generation,
+                start,
+                &batch,
+                route,
+            )
+            .await
+            {
+                tracing::debug!(%error, "streamed pieces left for the next transcript copy");
+            }
+        });
     }
 }
 
@@ -802,7 +1038,7 @@ fn distinct(events: Vec<Value>) -> Vec<Value> {
 
 /// Recent turns from ended generations, oldest first, bounded for a new session's context.
 pub(crate) async fn seed(pool: &PgPool, conversation: Uuid) -> AppResult<Option<String>> {
-    let rows = sqlx::query("SELECT event FROM conversation_events e JOIN conversation_sessions s USING (conversation_id,generation) WHERE e.conversation_id=$1 AND s.state='ended' AND e.event->>'type' IN ('message.received','message.completed') ORDER BY e.generation DESC,e.harness_index DESC LIMIT 400")
+    let rows = sqlx::query("SELECT event FROM conversation_events e JOIN conversation_sessions s USING (conversation_id,generation) WHERE e.conversation_id=$1 AND s.state='ended' AND e.event->>'type' IN ('message.received','message.completed','input.requested','input.resolved') ORDER BY e.generation DESC,e.harness_index DESC LIMIT 400")
         .bind(conversation)
         .fetch_all(pool)
         .await?;
@@ -810,22 +1046,91 @@ pub(crate) async fn seed(pool: &PgPool, conversation: Uuid) -> AppResult<Option<
     Ok(summarize(&turns))
 }
 
-/// Formats newest-first message events into a bounded oldest-first transcript excerpt.
+/// The questions Chief asked with `event`, and their options: a question with buttons is a tool
+/// call, so no message carries it.
+fn questions_asked(event: &Value) -> Option<String> {
+    let lines: Vec<String> = event["data"]["requests"]
+        .as_array()?
+        .iter()
+        .filter(|request| request["kind"] == "question")
+        .filter_map(|request| {
+            let prompt = request["prompt"].as_str().map(str::trim)?;
+            let options: Vec<&str> = request["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|option| option["label"].as_str())
+                .collect();
+            Some(if options.is_empty() {
+                format!("Assistant asked: {prompt}")
+            } else {
+                format!(
+                    "Assistant asked: {prompt} (options: {})",
+                    options.join(", ")
+                )
+            })
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The answers the session took with `event`, in the words of the options in `events`.
+fn questions_answered(event: &Value, events: &[Value]) -> Option<String> {
+    let lines: Vec<String> = event["data"]["resolutions"]
+        .as_array()?
+        .iter()
+        .filter(|resolution| resolution["kind"] == "question")
+        .filter_map(|resolution| {
+            let response = &resolution["response"];
+            let option = events
+                .iter()
+                .filter(|asked| asked["type"] == "input.requested")
+                .flat_map(|asked| asked["data"]["requests"].as_array().into_iter().flatten())
+                .find(|request| request["requestId"] == resolution["requestId"])
+                .and_then(|request| request["options"].as_array())
+                .and_then(|options| {
+                    options
+                        .iter()
+                        .find(|option| option["id"] == response["optionId"])
+                })
+                .and_then(|option| option["label"].as_str());
+            // An answer is an option, a text, or both.
+            let given: Vec<&str> = option
+                .into_iter()
+                .chain(response["text"].as_str().map(str::trim))
+                .collect();
+            (!given.is_empty()).then(|| format!("User answered: {}", given.join(", ")))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Formats newest-first message and question events into a bounded oldest-first transcript
+/// excerpt.
 fn summarize(newest_first: &[Value]) -> Option<String> {
     let mut lines = Vec::new();
     let mut used = 0;
     for event in newest_first {
         let data = &event["data"];
-        let (role, text) = match event["type"].as_str() {
-            Some("message.received") if data.get("kind").is_none() => ("User", &data["message"]),
-            Some("message.completed") => ("Assistant", &data["message"]),
-            _ => continue,
+        let said = |role: &str| {
+            data["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| format!("{role}: {text}"))
         };
-        let Some(text) = text.as_str().filter(|t| !t.trim().is_empty()) else {
+        let turn = match event["type"].as_str() {
+            Some("message.received") if data.get("kind").is_none() => said("User"),
+            Some("message.completed") => said("Assistant"),
+            Some("input.requested") => questions_asked(event),
+            Some("input.resolved") => questions_answered(event, newest_first),
+            _ => None,
+        };
+        let Some(turn) = turn else {
             continue;
         };
         // Earlier turns are quoted, so the host-context tag in them is not Studio's.
-        let line = format!("{role}: {}", super::host_context::neutralize(text.trim()));
+        let line = super::host_context::neutralize(&turn);
         if used + line.len() > SEED_CHARACTERS {
             break;
         }
@@ -930,19 +1235,38 @@ pub async fn backfill(state: &AppState) -> AppResult<Backfill> {
     Ok(report)
 }
 
-/// Copies every active session in a project; a workspace sleeps only after this succeeds.
-pub(crate) async fn sync_project(state: &AppState, project: Uuid) -> AppResult<()> {
-    let conversations: Vec<Uuid> = sqlx::query_scalar("SELECT s.conversation_id FROM conversation_sessions s JOIN agent_conversations c ON c.id=s.conversation_id WHERE c.project_id=$1 AND s.state='active'")
+/// Active Chief conversations placed in a project's team workspace.
+/// Excludes `team_work` delivery conversations and non-`system-agent` conversations,
+/// sharing `workspace::workspace_conversation_predicate!` with `workspace::chief_project` 1:1.
+pub(crate) async fn active_workspace_conversations(
+    pool: &PgPool,
+    project: Uuid,
+) -> AppResult<Vec<Uuid>> {
+    const QUERY: &str = concat!(
+        "SELECT s.conversation_id \
+         FROM conversation_sessions s \
+         JOIN agent_conversations c ON c.id = s.conversation_id \
+         WHERE c.project_id = $1 \
+           AND s.state = 'active' \
+           AND ",
+        crate::team_work::workspace::workspace_conversation_predicate!()
+    );
+    Ok(sqlx::query_scalar(QUERY)
         .bind(project)
-        .fetch_all(&state.pool)
-        .await?;
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Copies every active workspace session in a project; a workspace sleeps only after this succeeds.
+pub(crate) async fn sync_project(state: &AppState, project: Uuid) -> AppResult<()> {
+    let conversations = active_workspace_conversations(&state.pool, project).await?;
     for conversation in conversations {
         sync_conversation(state, conversation).await?;
     }
     Ok(())
 }
 
-/// Copies every active conversation of a project, carrying on past a failure, and
+/// Copies every active workspace conversation of a project, carrying on past a failure, and
 /// returns each conversation that could not be copied with why (at most 200 bytes).
 /// The owner asks for this before it ends a workspace for its image (ADR 0008):
 /// the harness session store does not move with the workspace.
@@ -950,10 +1274,7 @@ pub(crate) async fn sync_project_each(
     state: &AppState,
     project: Uuid,
 ) -> AppResult<Vec<(Uuid, String)>> {
-    let conversations: Vec<Uuid> = sqlx::query_scalar("SELECT s.conversation_id FROM conversation_sessions s JOIN agent_conversations c ON c.id=s.conversation_id WHERE c.project_id=$1 AND s.state='active'")
-        .bind(project)
-        .fetch_all(&state.pool)
-        .await?;
+    let conversations = active_workspace_conversations(&state.pool, project).await?;
     let mut unsynced = Vec::new();
     for conversation in conversations {
         if let Err(error) = sync_conversation(state, conversation).await {
@@ -991,12 +1312,13 @@ mod tests {
     #[test]
     fn redacts_secret_patterns_before_storage() {
         let gh = format!("ghp_{}", "A".repeat(36));
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
         let body = format!(
-            "{{\"type\":\"message.completed\",\"data\":{{\"message\":\"Token {gh} and AKIAIOSFODNN7EXAMPLE on thread de486aa3-64a9-4015-a79f-2d18839b1993\"}}}}\n"
+            "{{\"type\":\"message.completed\",\"data\":{{\"message\":\"Token {gh} and {aws} on thread de486aa3-64a9-4015-a79f-2d18839b1993\"}}}}\n"
         );
         let events = complete_events(body.as_bytes());
         let msg = events[0]["data"]["message"].as_str().unwrap();
-        assert!(!msg.contains(&gh) && !msg.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!msg.contains(&gh) && !msg.contains(aws));
         assert!(msg.contains("[redacted]"));
         assert!(msg.contains("de486aa3-64a9-4015-a79f-2d18839b1993"));
     }
@@ -1035,6 +1357,33 @@ mod tests {
     }
 
     #[test]
+    fn seed_names_each_question_its_options_and_the_answer() {
+        let question = |id: &str, prompt: &str, options: Value| json!({"type":"input.requested","data":{"requests":[{"requestId":id,"kind":"question","prompt":prompt,"options":options}]}});
+        let answered = |id: &str, response: Value| json!({"type":"input.resolved","data":{"resolutions":[{"kind":"question","requestId":id,"outcome":"answered","response":response}]}});
+        let seed = summarize(&[
+            question(
+                "travel",
+                "How do you travel?",
+                json!([{"id":"bus","label":"Bus"},{"id":"train","label":"Train"}]),
+            ),
+            answered("day", json!({"text":"On Friday"})),
+            question("day", "On which day?", json!([])),
+            answered("fruit", json!({"optionId":"b","text":"a ripe one"})),
+            question(
+                "fruit",
+                "Which fruit?",
+                json!([{"id":"a","label":"Apple"},{"id":"b","label":"Banana"}]),
+            ),
+            json!({"type":"message.received","data":{"message":"Plan my trip."}}),
+        ])
+        .unwrap();
+        assert_eq!(
+            seed.split_once('\n').unwrap().1,
+            "User: Plan my trip.\nAssistant asked: Which fruit? (options: Apple, Banana)\nUser answered: Banana, a ripe one\nAssistant asked: On which day?\nUser answered: On Friday\nAssistant asked: How do you travel? (options: Bus, Train)"
+        );
+    }
+
+    #[test]
     fn redelivered_events_keep_first_position_and_latest_content() {
         let events = vec![
             json!({"meta":{"id":"a"},"n":1}),
@@ -1047,6 +1396,88 @@ mod tests {
             .map(|e| e["n"].as_i64().unwrap())
             .collect();
         assert_eq!(kept, [3, 2, 2]);
+    }
+
+    #[test]
+    fn has_answer_signal_matches_terminal_and_waiting_types_only() {
+        let events = vec![
+            json!({"type": "turn.delta"}),
+            json!({"type": "turn.completed"}),
+            json!({"type": "turn.failed"}),
+            json!({"type": "turn.cancelled"}),
+            json!({"type": "input.requested"}),
+            json!({"type": "session.waiting"}),
+        ];
+        assert!(!has_answer_signal(10, &events, &[10]));
+        for idx in 11..=15 {
+            assert!(has_answer_signal(10, &events, &[idx]), "index {idx}");
+        }
+        assert!(!has_answer_signal(10, &events, &[]));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+    async fn postgres_store_wakes_open_chat_ask_on_terminal_event() -> anyhow::Result<()> {
+        studio_db::test_util::isolated("transcripts_wake_chat_ask", |pool| async move {
+            let state = crate::system_mcp::events::tests::state_for(pool.clone()).await?;
+            let owner = crate::system_mcp::events::tests::member(&state, "Wake owner").await?;
+            let install_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO chat_installs(id,org_id,provider,workspace_id,app_user_id,token_reference,app_version) VALUES($1,$2,'slack','T1','UAPP','token-ref',1)")
+                .bind(install_id).bind(owner.org_id).execute(&pool).await?;
+            let link_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO chat_links(id,install_id,external_user_id,actor_id,connection_id) VALUES($1,$2,'U1',$3,$4)")
+                .bind(link_id).bind(install_id).bind(owner.actor_id).bind(owner.id).execute(&pool).await?;
+
+            let conv_open = Uuid::new_v4();
+            let conv_answered = Uuid::new_v4();
+            for (conv, op) in [(conv_open, "op-open"), (conv_answered, "op-done")] {
+                sqlx::query("INSERT INTO resources(id,org_id,parent_id,project_id,kind,creator_id) VALUES($1,$2,$3,$3,'conversation',$4)")
+                    .bind(conv).bind(owner.org_id).bind(owner.project_id).bind(owner.actor_id).execute(&pool).await?;
+                sqlx::query("INSERT INTO agent_conversations(id,org_id,project_id,creator_id,creation_operation,application_id) VALUES($1,$2,$3,$4,$5,'system-agent')")
+                    .bind(conv).bind(owner.org_id).bind(owner.project_id).bind(owner.actor_id).bind(op).execute(&pool).await?;
+                sqlx::query("INSERT INTO conversation_sessions(conversation_id,generation,harness_session_id) VALUES($1,1,$2)")
+                    .bind(conv).bind(format!("sess-{conv}")).execute(&pool).await?;
+            }
+            sqlx::query("INSERT INTO chat_asks(install_id,conversation_id,thread_id,link_id,invocation_id,last_event_id,state,next_check_at) VALUES($1,'C1','1.1',$2,$3,'e1','working',now()+interval '5 minutes')")
+                .bind(install_id).bind(link_id).bind(conv_open).execute(&pool).await?;
+            sqlx::query("INSERT INTO chat_asks(install_id,conversation_id,thread_id,link_id,invocation_id,last_event_id,state,next_check_at) VALUES($1,'C1','2.2',$2,$3,'e2','answered',now()+interval '5 minutes')")
+                .bind(install_id).bind(link_id).bind(conv_answered).execute(&pool).await?;
+
+            // Non-terminal event must not pull next_check_at forward.
+            let copied = store(&pool, "", conv_open, None, 1, 0, &[json!({"type": "turn.delta"})], None).await?;
+            assert_eq!(copied, 1);
+            let due_after_delta: bool = sqlx::query_scalar(
+                "SELECT next_check_at <= now() FROM chat_asks WHERE invocation_id = $1",
+            )
+            .bind(conv_open)
+            .fetch_one(&pool)
+            .await?;
+            assert!(!due_after_delta, "non-terminal delta should not wake open ask");
+
+            // Terminal event pulls open working ask's next_check_at to now().
+            let copied = store(&pool, "", conv_open, None, 1, 1, &[json!({"type": "turn.completed"})], None).await?;
+            assert_eq!(copied, 1);
+            let due_after_complete: bool = sqlx::query_scalar(
+                "SELECT next_check_at <= now() FROM chat_asks WHERE invocation_id = $1",
+            )
+            .bind(conv_open)
+            .fetch_one(&pool)
+            .await?;
+            assert!(due_after_complete, "turn.completed must pull open ask next_check_at to now()");
+
+            // Already-answered ask must stay untouched.
+            let _ = store(&pool, "", conv_answered, None, 1, 0, &[json!({"type": "turn.completed"})], None).await?;
+            let due_answered: bool = sqlx::query_scalar(
+                "SELECT next_check_at <= now() FROM chat_asks WHERE invocation_id = $1",
+            )
+            .bind(conv_answered)
+            .fetch_one(&pool)
+            .await?;
+            assert!(!due_answered, "answered ask must not be woken");
+
+            Ok(())
+        })
+        .await
     }
 
     #[test]

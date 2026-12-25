@@ -1,4 +1,7 @@
-use super::{AppError, AppResult, AppState, Clients, CurrentUser, private, scope, signal_releases};
+use super::{
+    AppError, AppResult, AppState, Clients, CurrentUser, private, scope, signal_releases,
+    trace_errors,
+};
 use crate::integrations::clients::signals_scope;
 use axum::{
     Json, Router,
@@ -18,6 +21,10 @@ pub(super) fn router() -> Router<AppState> {
         .route(&format!("{BASE}/sources"), get(sources))
         .route(&format!("{BASE}/traces"), get(traces))
         .route(&format!("{BASE}/traces/{{trace}}"), get(trace))
+        .route(
+            &format!("{BASE}/traces/{{trace}}/errors"),
+            get(errors_of_trace),
+        )
         .route(&format!("{BASE}/metrics"), get(metrics))
         .route(&format!("{BASE}/errors"), get(errors))
         .route(&format!("{BASE}/metrics/series"), get(metric_series))
@@ -32,6 +39,7 @@ pub(super) fn router() -> Router<AppState> {
 pub(crate) const WINDOW: &[&str] = &["start", "end", "scope", "environment"];
 pub(crate) const TRACE_QUERY: &[&str] = &["q", "cursor", "service", "status", "min_duration_ms"];
 pub(crate) const TRACE_DETAIL_QUERY: &[&str] = &["cursor"];
+pub(crate) const TRACE_ERRORS_QUERY: &[&str] = &[];
 pub(crate) const METRIC_QUERY: &[&str] = &["q", "cursor", "service"];
 pub(crate) const ERROR_QUERY: &[&str] = &[
     "cursor",
@@ -41,6 +49,7 @@ pub(crate) const ERROR_QUERY: &[&str] = &[
     "cohort",
     "track",
     "code",
+    "error_id",
 ];
 pub(crate) const SERIES_QUERY: &[&str] = &[
     "name",
@@ -100,6 +109,8 @@ async fn read(
 pub(crate) enum Browse<'a> {
     Traces,
     Trace(&'a str),
+    /// The type, message and stack of the errors an application recorded in a trace.
+    TraceErrors(&'a str),
     Metrics,
     MetricSeries,
     Errors,
@@ -149,14 +160,31 @@ pub(crate) async fn browse(
             check_trace_id(trace)?;
             (vec!["v1", "telemetry", "traces", trace], TRACE_DETAIL_QUERY)
         }
+        Browse::TraceErrors(trace) => {
+            check_trace_id(trace)?;
+            (
+                vec!["v1", "telemetry", "traces", trace, "errors"],
+                TRACE_ERRORS_QUERY,
+            )
+        }
         Browse::Metrics => (vec!["v1", "telemetry", "metrics"], METRIC_QUERY),
         Browse::MetricSeries => (vec!["v1", "telemetry", "metrics", "series"], SERIES_QUERY),
         Browse::Errors => (vec!["v1", "telemetry", "errors"], ERROR_QUERY),
     };
     let pinned = matches!(what, Browse::Traces | Browse::Trace(_) | Browse::Errors);
-    let query = window(query, pinned, Utc::now());
+    let mut query = window(query, pinned, Utc::now());
+    let details = matches!(what, Browse::TraceErrors(_));
+    if details && query.entry("scope".into()).or_insert("product".into()) != "product" {
+        return Err(AppError::Invalid(
+            "Error details are available for Product telemetry only. Choose Product.".into(),
+        ));
+    }
     let query = pairs(&query, extra)?;
-    read(state, actor, org, project, &path, &query).await
+    let data = read(state, actor, org, project, &path, &query).await?;
+    if details {
+        return trace_errors::shown(&data);
+    }
+    Ok(data)
 }
 
 /// The window Signals accepts: an `end` after now reads up to now, since Signals refuses a
@@ -207,6 +235,17 @@ async fn trace(
     Query(query): Query<Search>,
 ) -> AppResult<Response> {
     let what = Browse::Trace(&trace);
+    let data = browse(&state, user.user_id, org, project, what, &query).await?;
+    Ok(private(data))
+}
+
+async fn errors_of_trace(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((org, project, trace)): Path<(Uuid, Uuid, String)>,
+    Query(query): Query<Search>,
+) -> AppResult<Response> {
+    let what = Browse::TraceErrors(&trace);
     let data = browse(&state, user.user_id, org, project, what, &query).await?;
     Ok(private(data))
 }
@@ -293,14 +332,14 @@ pub(crate) async fn work_for(
     if let Some(summary) = link.analysis_summary {
         work["analysis_summary"] = json!(summary);
     }
-    match shipping_for(state, actor, org, project, incident).await {
-        Ok(shipping) => work["shipping"] = shipping,
-        Err(error) => {
-            tracing::warn!(%error, %id, "Incident failing revision merge verification unavailable");
-            work["merge_verification_unavailable"] = json!(true);
-        }
-    }
     let Some(thread) = link.thread_id else {
+        match shipping_for(state, actor, org, project, incident).await {
+            Ok(shipping) => work["shipping"] = shipping,
+            Err(error) => {
+                tracing::warn!(%error, %id, "Incident failing revision merge verification unavailable");
+                work["merge_verification_unavailable"] = json!(true);
+            }
+        }
         return Ok(work);
     };
     work["thread_id"] = json!(thread);
@@ -310,15 +349,25 @@ pub(crate) async fn work_for(
     let environment = incident["environment"]
         .as_str()
         .ok_or_else(|| AppError::Unavailable("Incident environment is unavailable.".into()))?;
-    let (fix_merge_commit, fix_merge_unavailable, releases) =
-        match signal_releases::for_thread(state, actor, org, project, thread, environment).await {
-            Ok(evidence) => (
-                evidence.fix_merge_commit,
-                evidence.fix_merge_unavailable,
-                evidence.releases,
-            ),
-            Err(error) => (None, true, Err(error)),
-        };
+    let (shipping_result, thread_evidence_result) = tokio::join!(
+        shipping_for(state, actor, org, project, incident),
+        signal_releases::for_thread(state, actor, org, project, thread, environment),
+    );
+    match shipping_result {
+        Ok(shipping) => work["shipping"] = shipping,
+        Err(error) => {
+            tracing::warn!(%error, %id, "Incident failing revision merge verification unavailable");
+            work["merge_verification_unavailable"] = json!(true);
+        }
+    }
+    let (fix_merge_commit, fix_merge_unavailable, releases) = match thread_evidence_result {
+        Ok(evidence) => (
+            evidence.fix_merge_commit,
+            evidence.fix_merge_unavailable,
+            evidence.releases,
+        ),
+        Err(error) => (None, true, Err(error)),
+    };
     if let Some(commit) = fix_merge_commit {
         work["fix_merge_commit"] = json!(commit);
     }
@@ -536,6 +585,83 @@ async fn investigate(
 }
 
 #[cfg(test)]
+async fn thread_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: Uuid,
+    project: Uuid,
+    actor: Uuid,
+    title: &str,
+    brief: &str,
+) -> anyhow::Result<Uuid> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO resources(id,org_id,project_id,parent_id,kind,creator_id)
+         VALUES($1,$2,$3,$3,'thread',$4)",
+    )
+    .bind(id)
+    .bind(org)
+    .bind(project)
+    .bind(actor)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("INSERT INTO workspace_threads(id,title,brief) VALUES($1,$2,$3)")
+        .bind(id)
+        .bind(title)
+        .bind(brief)
+        .execute(&mut **tx)
+        .await?;
+    Ok(id)
+}
+
+#[cfg(test)]
+async fn approved_merge(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project: Uuid,
+    thread: Uuid,
+    repository: Uuid,
+    actor: Uuid,
+    commit: &str,
+    tree: &str,
+    branch: &str,
+    approved: bool,
+) -> anyhow::Result<()> {
+    let submission = Uuid::new_v4();
+    let approver = if approved { Some(actor) } else { None };
+    sqlx::query(
+        "INSERT INTO source_submissions(
+            id, project_id, thread_id, repository_id, base_sha, head_sha, tree_sha,
+            state, requested_by, approved_by, approved_at, merge_sha
+         ) VALUES($1,$2,$3,$4,$5,$5,$6,'merged',$7,$8,$9,$5)",
+    )
+    .bind(submission)
+    .bind(project)
+    .bind(thread)
+    .bind(repository)
+    .bind(commit)
+    .bind(tree)
+    .bind(actor)
+    .bind(approver)
+    .bind(approved.then(chrono::Utc::now))
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO source_merged_revisions(
+            project_id, provider, repository_id, branch_ref, commit_sha, tree_sha,
+            approval_reference, merged_at
+         ) VALUES($1,'our_git',$2,$3,$4,$5,$6,now())",
+    )
+    .bind(project)
+    .bind(repository.to_string())
+    .bind(branch)
+    .bind(commit)
+    .bind(tree)
+    .bind(format!("our_git:{submission}"))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use super::{approved_merge, thread_row};
@@ -552,6 +678,11 @@ mod tests {
         }
         assert!(check_trace_id("00000000000000000000000000000000").is_err());
         assert!(check_trace_id("12345678123456781234567812345678").is_ok());
+        let error_filter = Search::from([
+            ("scope".into(), "system".into()),
+            ("error_id".into(), "err-123".into()),
+        ]);
+        assert!(pairs(&error_filter, ERROR_QUERY).is_ok());
     }
 
     #[test]
@@ -1260,81 +1391,4 @@ mod tests {
         })
         .await
     }
-}
-
-#[cfg(test)]
-async fn thread_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    org: Uuid,
-    project: Uuid,
-    actor: Uuid,
-    title: &str,
-    brief: &str,
-) -> anyhow::Result<Uuid> {
-    let id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO resources(id,org_id,project_id,parent_id,kind,creator_id)
-         VALUES($1,$2,$3,$3,'thread',$4)",
-    )
-    .bind(id)
-    .bind(org)
-    .bind(project)
-    .bind(actor)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query("INSERT INTO workspace_threads(id,title,brief) VALUES($1,$2,$3)")
-        .bind(id)
-        .bind(title)
-        .bind(brief)
-        .execute(&mut **tx)
-        .await?;
-    Ok(id)
-}
-
-#[cfg(test)]
-async fn approved_merge(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    project: Uuid,
-    thread: Uuid,
-    repository: Uuid,
-    actor: Uuid,
-    commit: &str,
-    tree: &str,
-    branch: &str,
-    approved: bool,
-) -> anyhow::Result<()> {
-    let submission = Uuid::new_v4();
-    let approver = if approved { Some(actor) } else { None };
-    sqlx::query(
-        "INSERT INTO source_submissions(
-            id, project_id, thread_id, repository_id, base_sha, head_sha, tree_sha,
-            state, requested_by, approved_by, approved_at, merge_sha
-         ) VALUES($1,$2,$3,$4,$5,$5,$6,'merged',$7,$8,$9,$5)",
-    )
-    .bind(submission)
-    .bind(project)
-    .bind(thread)
-    .bind(repository)
-    .bind(commit)
-    .bind(tree)
-    .bind(actor)
-    .bind(approver)
-    .bind(approved.then(chrono::Utc::now))
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO source_merged_revisions(
-            project_id, provider, repository_id, branch_ref, commit_sha, tree_sha,
-            approval_reference, merged_at
-         ) VALUES($1,'our_git',$2,$3,$4,$5,$6,now())",
-    )
-    .bind(project)
-    .bind(repository.to_string())
-    .bind(branch)
-    .bind(commit)
-    .bind(tree)
-    .bind(format!("our_git:{submission}"))
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }

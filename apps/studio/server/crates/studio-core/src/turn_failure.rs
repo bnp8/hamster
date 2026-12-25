@@ -3,8 +3,8 @@
 //!
 //! The agent harness records a typed failure (ADR 0014's envelope) on `turn.failed`. Studio
 //! reads it here, once, for every reader: a Discovery ask over MCP, Slack, the thread status
-//! line and the operator log. The web app's Chief page reads the same table
-//! (`apps/studio/web/src/turn-failures.json`, checked against [`READER_SENTENCES`]).
+//! line and the operator log. Studio and the web app share the sentences in
+//! `apps/studio/web/src/turn-failures.json`.
 //!
 //! The agent writes the event, and its free `message` may be a provider's upstream text, so it
 //! is never shown. What is shown comes from Studio's own sentences, or from the envelope's
@@ -14,86 +14,29 @@ use serde_json::{Value, json};
 
 use crate::error::ModelRefusal;
 
-/// Studio's sentences for each failure code it knows: the code, what happened, and the one
-/// step the reader can take. A code the harness adds later that is missing here still reads,
-/// with the envelope's own sentences; a row here only improves its wording.
-///
-/// Where the harness sentence could be read as the model's fault when it is not, Studio's
-/// sentence says who failed: a call that did not start never reached the model.
-pub const READER_SENTENCES: &[(&str, &str, &str)] = &[
-    (
-        "model_call_not_started",
-        "Hamster could not start the model call, so the model was not asked.",
-        "Ask the people who run this Hamster installation to check Hamster, then send your message again.",
-    ),
-    (
-        "model_call_unavailable",
-        "The model did not answer.",
-        "The work before it stands. Send a message to continue.",
-    ),
-    (
-        "model_reply_empty",
-        "The model gave an empty reply.",
-        "The work before it stands. Send a message to continue.",
-    ),
-    (
-        "model_call_outcome_unknown",
-        "The reply to a model call did not arrive.",
-        "The work before it stands. Send a message to continue.",
-    ),
-    (
-        "model_call_failed",
-        "A model call failed.",
-        "The work before it stands. Send a message to continue.",
-    ),
-    (
-        "model_reply_unusable",
-        "The model replied, but Chief could not use the reply.",
-        "The work before it stands. Send a message to continue.",
-    ),
-    (
-        "model_reply_filtered",
-        "The model provider blocked the reply.",
-        "Change the request, then send it again.",
-    ),
-    (
-        "model_request_refused",
-        "The model refused this request.",
-        "Start a new conversation, or select another model.",
-    ),
-    (
-        "model_configuration_invalid",
-        "The model settings on this installation are not valid.",
-        "Ask the people who run this Hamster installation to check the model settings.",
-    ),
-    (
-        "model_access_refused",
-        "Hamster did not permit the model call.",
-        "Check the model access and its allowance, then send a message to continue.",
-    ),
-    (
-        "credential_unavailable",
-        "This installation’s model access was unavailable, so the work stopped.",
-        "Send a message to try again. If it fails again, ask the people who run this Hamster installation.",
-    ),
-    (
-        "tool_execution_failed",
-        "A tool that Chief ran failed and stopped the turn.",
-        "Send a message to continue.",
-    ),
-    (
-        "subagent_execution_failed",
-        "A helper agent that Chief started failed.",
-        "Send a message to continue.",
-    ),
-];
+#[derive(serde::Deserialize)]
+struct Sentences {
+    reason: String,
+    next: String,
+}
 
-/// The code and sentences of a failed turn that says nothing Studio can read.
-pub const UNKNOWN: (&str, &str, &str) = (
-    "turn_failed",
-    "Chief stopped before it finished.",
-    "Send a message to continue.",
-);
+#[derive(serde::Deserialize)]
+struct Unknown {
+    code: String,
+    #[serde(flatten)]
+    sentences: Sentences,
+}
+
+#[derive(serde::Deserialize)]
+struct ReaderSentences {
+    failures: std::collections::HashMap<String, Sentences>,
+    unknown: Unknown,
+}
+
+static READER: std::sync::LazyLock<ReaderSentences> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../../web/src/turn-failures.json"))
+        .expect("valid turn-failures.json")
+});
 
 /// The longest envelope sentence Studio passes on as written.
 const MAX_SENTENCE: usize = 300;
@@ -115,6 +58,10 @@ pub struct TurnFailure {
     /// The harness's error id for the failure (else the event's id), shown to readers and
     /// logged by Studio and the agent, so an operator can find both log lines.
     pub error_id: Option<String>,
+    /// The model the sentence names, as the turn's `step.started` recorded it with its
+    /// router (`bedrock/us.anthropic.claude-sonnet-4-6`), so a reader that knows the
+    /// model's display name can put it in place of the id ([`TurnFailure::name_model`]).
+    pub model: Option<String>,
 }
 
 impl TurnFailure {
@@ -122,10 +69,54 @@ impl TurnFailure {
     /// `session.failed` when the turn recorded none. A `session.failed` that follows a
     /// `turn.failed` carries no envelope, so the turn's event is the one that says why.
     pub fn latest(events: &[Value]) -> Option<Self> {
-        let failed = |kind: &str| events.iter().rev().find(|e| e["type"] == kind);
-        failed("turn.failed")
-            .or_else(|| failed("session.failed"))
-            .and_then(Self::from_event)
+        if let Some(event) = events.iter().rev().find(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("turn.failed" | "session.failed")
+            )
+        }) && let Some(failure) = Self::from_event(event)
+            && failure.code == "session_effect_outcome_unknown"
+        {
+            return Some(failure);
+        }
+        let failed = |kind: &str| events.iter().rposition(|e| e["type"] == kind);
+        let at = failed("turn.failed").or_else(|| failed("session.failed"))?;
+        let mut failure = Self::from_event(&events[at])?;
+        if failure.code == ModelRefusal::ModelProviderRateLimited.code()
+            && let Some(reference) = turn_model(&events[..at], &events[at]["data"]["turnId"])
+        {
+            failure.reason = failure
+                .reason
+                .replacen(SELECTED_MODEL, model_id(&reference), 1);
+            failure.model = Some(reference);
+        }
+        Some(failure)
+    }
+
+    /// The provider and model id of the model the sentence names, for a reader that looks up
+    /// its display name: `("bedrock", "us.anthropic.claude-sonnet-4-6")`.
+    pub fn model_reference(&self) -> Option<(&str, &str)> {
+        let reference = self.model.as_deref()?;
+        Some(reference.split_once('/').unwrap_or(("", reference)))
+    }
+
+    /// Names the model by `name`, the display name Settings shows for it, in place of its id.
+    /// The provider's part of a name (`Anthropic: Claude Sonnet 4.6`) is dropped, and a name
+    /// that is not one short plain line leaves the id.
+    pub fn name_model(&mut self, name: &str) {
+        let Some(reference) = self.model.as_deref() else {
+            return;
+        };
+        let name = name.split_once(": ").map_or(name, |(_, name)| name).trim();
+        if name.is_empty()
+            || name.chars().count() > 80
+            || name
+                .chars()
+                .any(|c| c.is_control() || "<>`*_[]".contains(c))
+        {
+            return;
+        }
+        self.reason = self.reason.replacen(model_id(reference), name, 1);
     }
 
     /// The failure one `turn.failed` or `session.failed` event records; `None` for any other
@@ -175,11 +166,40 @@ impl TurnFailure {
 
     /// Studio's sentences for `code`, if it has its own.
     pub fn known(code: &str) -> Option<(&'static str, &'static str)> {
-        READER_SENTENCES
-            .iter()
-            .find(|(known, _, _)| *known == code)
-            .map(|(_, reason, next)| (*reason, *next))
+        READER
+            .failures
+            .get(code)
+            .map(|s| (s.reason.as_str(), s.next.as_str()))
     }
+}
+
+/// How a rate-limit sentence names the model when its reader has only the failed event.
+const SELECTED_MODEL: &str = "the selected model";
+
+/// The model the failed turn last asked, as its `step.started` recorded it with its outer
+/// router (`openrouter/particle-ai/particle-1`). `None` when the turn recorded none or the
+/// value is not a plain model id: the agent writes the event, so nothing else is shown.
+fn turn_model(before: &[Value], turn: &Value) -> Option<String> {
+    let step = before.iter().rev().find(|event| {
+        event["type"] == "step.started" && (turn.is_null() || event["data"]["turnId"] == *turn)
+    })?;
+    let reference = step["data"]["modelId"].as_str()?;
+    let model = model_id(reference);
+    (!model.is_empty()
+        && model != "dynamic"
+        && reference.len() <= 160
+        && reference
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c)))
+    .then(|| reference.to_owned())
+}
+
+/// A model reference without its outer router (`openrouter/particle-ai/particle-1` is
+/// `particle-ai/particle-1`), the same model id a reply shows under it.
+fn model_id(reference: &str) -> &str {
+    reference
+        .split_once('/')
+        .map_or(reference, |(_, model)| model)
 }
 
 fn failure(code: &str, reason: &str, next: &str, retryable: bool) -> TurnFailure {
@@ -190,6 +210,7 @@ fn failure(code: &str, reason: &str, next: &str, retryable: bool) -> TurnFailure
         retryable,
         effect: None,
         error_id: None,
+        model: None,
     }
 }
 
@@ -209,6 +230,12 @@ fn refusal(data: &Value) -> Option<TurnFailure> {
         let (reason, next) = TurnFailure::known(code)?;
         return Some(failure(code, reason, next, true));
     }
+    if let Some(refused) = data["message"]
+        .as_str()
+        .and_then(ModelRefusal::from_sentence)
+    {
+        return Some(failure(refused.code(), sentence, "", refused.retryable()));
+    }
     Some(failure("model_access_refused", sentence, "", false))
 }
 
@@ -219,20 +246,22 @@ fn envelope(envelope: &Value) -> Option<TurnFailure> {
     let (reason, next) = match TurnFailure::known(code) {
         Some((reason, next)) => (reason.to_owned(), next.to_owned()),
         None => (
-            plain(&envelope["reason"]).unwrap_or_else(|| UNKNOWN.1.to_owned()),
-            plain(&envelope["next"]).unwrap_or_else(|| UNKNOWN.2.to_owned()),
+            plain(&envelope["reason"]).unwrap_or_else(|| READER.unknown.sentences.reason.clone()),
+            plain(&envelope["next"]).unwrap_or_else(|| READER.unknown.sentences.next.clone()),
         ),
     };
     Some(TurnFailure {
         code: code.to_owned(),
         reason,
         next,
-        retryable: envelope["retryable"].as_bool().unwrap_or(false),
+        retryable: code != "session_effect_outcome_unknown"
+            && envelope["retryable"].as_bool().unwrap_or(false),
         effect: envelope["effect"]
             .as_str()
             .filter(|effect| matches!(*effect, "none" | "unknown" | "done"))
             .map(str::to_owned),
         error_id: None,
+        model: None,
     })
 }
 
@@ -244,9 +273,17 @@ fn uncoded(data: &Value) -> TurnFailure {
         .as_str()
         .map(str::to_ascii_lowercase)
         .filter(|code| is_code(code))
-        .unwrap_or_else(|| UNKNOWN.0.to_owned());
-    let (reason, next) = TurnFailure::known(&code).unwrap_or((UNKNOWN.1, UNKNOWN.2));
-    failure(&code, reason, next, true)
+        .unwrap_or_else(|| READER.unknown.code.clone());
+    let (reason, next) = TurnFailure::known(&code).unwrap_or((
+        &READER.unknown.sentences.reason,
+        &READER.unknown.sentences.next,
+    ));
+    failure(
+        &code,
+        reason,
+        next,
+        code != "session_effect_outcome_unknown",
+    )
 }
 
 fn is_code(code: &str) -> bool {
@@ -285,6 +322,43 @@ mod tests {
         json!({"type":"turn.failed","meta":{"id":"01JDXV7Q2R9K"},"data":data})
     }
 
+    /// People read these sentences in Slack and Studio: they name the product, never the
+    /// internal agent name.
+    #[test]
+    fn no_failure_sentence_names_the_internal_agent() {
+        let table: Value =
+            serde_json::from_str(include_str!("../../../../web/src/turn-failures.json")).unwrap();
+        let mut sentences = vec![&table["unknown"]];
+        sentences.extend(table["failures"].as_object().unwrap().values());
+        for sentence in sentences {
+            for part in ["reason", "next"] {
+                let text = sentence[part].as_str().unwrap();
+                assert!(!text.contains("Chief"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stopped_workflow_offers_the_saved_conversation() {
+        let event = json!({"type":"session.failed","data":{
+            "code":"WORKFLOW_EXECUTION_FAILED",
+            "message":"The prior Session usage handoff could not be verified.",
+            "details":{"errorId":"9de8bf72-f777-4167-803b-000aaf8cf7ff"}
+        }});
+        let failure = TurnFailure::from_event(&event).unwrap();
+        println!("restart failure replay: {}", failure.sentence_with_id());
+        assert_eq!(
+            failure.reason,
+            "Hamster's conversation stopped unexpectedly."
+        );
+        assert_eq!(
+            failure.next,
+            "Send a message to continue from the saved conversation."
+        );
+        assert!(failure.retryable);
+        assert!(!failure.sentence().contains("handoff"));
+    }
+
     /// Foundry, 25 November 2026: the database pool refused model admission, and the
     /// agent reported a call that did not start. The reader learns Hamster failed, not the model.
     #[test]
@@ -307,6 +381,193 @@ mod tests {
         assert_eq!(failure.error_id.as_deref(), Some("01JDXV7Q2R9K"));
         assert!(failure.sentence_with_id().ends_with("(Error 01JDXV7Q2R9K)"));
         assert!(!failure.sentence().contains("broker"));
+    }
+
+    /// Foundry, 17 December 2026 (error 20384375-17d9-4942-819e-a9d0dd8b9db8): OpenRouter
+    /// answered particle-1 with 429 until the agent's wait was used up. An agent before the
+    /// typed reason reported a call that did not start, so the reader was told Hamster failed
+    /// and to ask the operator, not retryable. The agent now passes the reason on, and the
+    /// reader learns the provider is rate limiting and that a later message can succeed.
+    #[test]
+    fn a_rate_limited_call_says_the_provider_is_rate_limiting_and_can_be_retried() {
+        let earlier = TurnFailure::from_event(&turn_failed(json!({
+            "code":"MODEL_CALL_FAILED",
+            "message":"The model provider is rate limiting calls, so the model call did not run. Try again in a few minutes.",
+            "details":{"errorId":"20384375-17d9-4942-819e-a9d0dd8b9db8"},
+            "failure":{"success":false,"code":"model_call_not_started",
+                "reason":"The model call did not start.","effect":"none","retryable":false,
+                "next":"Send a message to try again. If it fails again, ask an administrator."}
+        })))
+        .unwrap();
+        assert_eq!(
+            earlier.sentence(),
+            "Hamster could not start the model call, so the model was not asked. Ask the people who run this Hamster installation to check Hamster, then send your message again."
+        );
+        assert!(!earlier.retryable);
+
+        for (reason, sentence) in [
+            (
+                "model_provider_rate_limited",
+                "The model provider is rate limiting the selected model, so the model was not asked. Try again in a few minutes, or choose another model in Settings.",
+            ),
+            (
+                "team_model_calls_full",
+                "I can't run this right now: too many questions are running at once in your team. Try again in a few minutes.",
+            ),
+            (
+                "installation_credit_held",
+                "I can't run this right now: the questions already running in your team are using the rest of your credit. Try again in a few minutes.",
+            ),
+        ] {
+            let failure = TurnFailure::from_event(&turn_failed(json!({
+                "code":"MODEL_CALL_FAILED",
+                "message":"The model provider is rate limiting calls, so the model call did not run. Try again in a few minutes.",
+                // The agent keeps it from the harness's retries; the reader may try again.
+                "details":{"errorId":"20384375-17d9-4942-819e-a9d0dd8b9db8",
+                    "personFacingReason":reason,"retryable":false},
+                "failure":{"success":false,"code":"model_access_refused",
+                    "reason":"The model call was refused.","effect":"none","retryable":false,
+                    "next":"Send a message to continue."}
+            })))
+            .unwrap();
+            assert_eq!(failure.code, reason);
+            assert_eq!(
+                failure.sentence_with_id(),
+                format!("{sentence} (Error 20384375-17d9-4942-819e-a9d0dd8b9db8)")
+            );
+            assert!(failure.retryable, "{reason}");
+            assert!(!failure.sentence().contains("people who run"), "{reason}");
+        }
+    }
+
+    /// Rolling deploy: a Studio that does not know the agent's reason yet (before
+    /// agent-harness level 7) reads the harness's own code for the refusal. It names a
+    /// refused call and to send a message again, never an empty line or "ask the people who
+    /// run this installation". Here an unknown reason stands for the new one.
+    #[test]
+    fn a_reason_studio_does_not_know_yet_reads_as_the_harness_refusal() {
+        let failure = TurnFailure::from_event(&turn_failed(json!({
+            "code":"MODEL_CALL_FAILED",
+            "message":"The model provider is rate limiting calls, so the model call did not run. Try again in a few minutes.",
+            "details":{"personFacingReason":"a_reason_this_studio_does_not_know","retryable":false},
+            "failure":{"success":false,"code":"model_access_refused",
+                "reason":"The model call was refused.","effect":"none","retryable":false,
+                "next":"Send a message to continue."}
+        })))
+        .unwrap();
+        assert_eq!(failure.code, "model_access_refused");
+        assert_eq!(
+            failure.sentence(),
+            "Hamster did not permit the model call. Check the model access and its allowance, then send a message to continue."
+        );
+        assert!(!failure.sentence().contains("people who run"));
+    }
+
+    #[test]
+    fn a_team_model_credit_failure_says_the_account_is_out_of_credit() {
+        let failure = TurnFailure::from_event(&turn_failed(json!({
+            "code":"MODEL_CALL_FAILED",
+            "message":"The team's model did not answer.",
+            "details":{"personFacingReason":"team_model_out_of_credit","retryable":false}
+        })))
+        .unwrap();
+        assert_eq!(
+            failure.reason,
+            "I can't run this right now: the team's model account is out of credit."
+        );
+        assert!(!failure.reason.contains("OpenRouter"));
+        assert!(!failure.retryable);
+    }
+
+    /// A reader with the turn's events names the model the turn asked, as a reply shows it;
+    /// a model id that is not plain, or another turn's step, leaves "the selected model".
+    #[test]
+    fn a_rate_limit_names_the_model_its_turn_asked() {
+        let step = |turn: &str, model: &str| json!({"type":"step.started","data":{"turnId":turn,"stepIndex":0,"modelId":model}});
+        let failed = |reason: &str| {
+            json!({"type":"turn.failed","data":{"turnId":"turn_1","code":"MODEL_CALL_FAILED",
+                "details":{"personFacingReason":reason,"errorId":"e1"}}})
+        };
+        let read = |events: Vec<Value>| TurnFailure::latest(&events).unwrap().sentence();
+        assert_eq!(
+            read(vec![
+                step("turn_1", "openrouter/particle-ai/particle-1"),
+                failed("model_provider_rate_limited")
+            ]),
+            "The model provider is rate limiting particle-ai/particle-1, so the model was not asked. Try again in a few minutes, or choose another model in Settings."
+        );
+        let generic = ModelRefusal::ModelProviderRateLimited.sentence();
+        for events in [
+            vec![failed("model_provider_rate_limited")],
+            vec![
+                step("turn_0", "openrouter/other/model"),
+                failed("model_provider_rate_limited"),
+            ],
+            vec![
+                step("turn_1", "openrouter/<b>x</b>"),
+                failed("model_provider_rate_limited"),
+            ],
+            vec![
+                step("turn_1", "dynamic"),
+                failed("model_provider_rate_limited"),
+            ],
+        ] {
+            assert_eq!(read(events), generic);
+        }
+        assert_eq!(
+            read(vec![
+                step("turn_1", "openrouter/particle-ai/particle-1"),
+                failed("team_model_calls_full")
+            ]),
+            ModelRefusal::TeamModelCallsFull.sentence()
+        );
+
+        // A reader that knows the display name shows it, without the provider's part.
+        let mut named = TurnFailure::latest(&[
+            step("turn_1", "bedrock/us.anthropic.claude-sonnet-4-6"),
+            failed("model_provider_rate_limited"),
+        ])
+        .unwrap();
+        assert_eq!(
+            named.model_reference(),
+            Some(("bedrock", "us.anthropic.claude-sonnet-4-6"))
+        );
+        let by_id = named.clone();
+        named.name_model("Anthropic: Claude Sonnet 4.6");
+        assert_eq!(
+            named.sentence(),
+            "The model provider is rate limiting Claude Sonnet 4.6, so the model was not asked. Try again in a few minutes, or choose another model in Settings."
+        );
+        for odd in ["", "Anthropic: ", "<b>x</b>", &"x".repeat(81)] {
+            let mut kept = by_id.clone();
+            kept.name_model(odd);
+            assert_eq!(kept.sentence(), by_id.sentence(), "{odd}");
+        }
+    }
+
+    /// Foundry, 16 December 2026: something on the route answered a model call with a bare 403.
+    /// The reader learns the call was rejected, never the status the harness names.
+    #[test]
+    fn a_rejected_call_reads_in_plain_words_not_its_status() {
+        let event = turn_failed(json!({
+            "code":"MODEL_CALL_FAILED",
+            "message":"HTTP 403",
+            "details":{"errorId":"c6fe0ae5-c801-4344-85b3-b0918191996c"},
+            "failure":{"success":false,"code":"model_call_rejected",
+                "reason":"Model call failed: HTTP 403 Forbidden from the model route.",
+                "effect":"none","retryable":false,"upstreamStatus":403,
+                "next":"Send a message to try again. If it fails again, ask an administrator."}
+        }));
+        let failure = TurnFailure::from_event(&event).unwrap();
+        assert_eq!(failure.code, "model_call_rejected");
+        assert_eq!(
+            failure.sentence_with_id(),
+            "The model call was rejected before the model answered. Ask the people who run this Hamster installation to check the model connection, then send your message again. (Error c6fe0ae5-c801-4344-85b3-b0918191996c)"
+        );
+        assert!(!failure.retryable);
+        for internal in ["403", "HTTP", "route"] {
+            assert!(!failure.sentence().contains(internal), "{internal}");
+        }
     }
 
     /// A code a later harness adds reads with the envelope's own sentences, no change here.
@@ -338,7 +599,7 @@ mod tests {
         let odd = TurnFailure::from_event(&turn_failed(json!({"code":"X","message":upstream,
             "failure":{"code":"model_new","reason":"line one\nline two","retryable":false}})))
         .unwrap();
-        assert_eq!(odd.reason, UNKNOWN.1);
+        assert_eq!(odd.reason, READER.unknown.sentences.reason);
     }
 
     #[test]
@@ -374,7 +635,7 @@ mod tests {
         assert_eq!(failure.code, "tool_execution_failed");
         assert_eq!(
             failure.reason,
-            "A tool that Chief ran failed and stopped the turn."
+            "A tool that Hamster ran failed and stopped the turn."
         );
         let unknown = TurnFailure::latest(&[json!({"type":"session.failed","data":{}})]).unwrap();
         assert_eq!(unknown.code, "turn_failed");
@@ -388,15 +649,97 @@ mod tests {
     /// Every sentence follows the user-messages rules: short sentences, no internals.
     #[test]
     fn sentences_are_short_and_plain() {
-        for (code, reason, next) in READER_SENTENCES.iter().chain([&UNKNOWN]) {
+        for (code, sentences) in READER
+            .failures
+            .iter()
+            .chain([(&READER.unknown.code, &READER.unknown.sentences)])
+        {
             assert!(is_code(code), "{code}");
-            for sentence in [reason, next] {
+            for sentence in [&sentences.reason, &sentences.next] {
                 assert!(sentence.ends_with('.'), "{code}: {sentence}");
                 assert!(!sentence.contains('_'), "{code}: {sentence}");
                 for part in sentence.split(". ") {
                     assert!(part.split_whitespace().count() <= 20, "{code}: {part}");
                 }
             }
+        }
+    }
+
+    /// An outside agent's message that Studio did not admit fails with its sentence as the
+    /// `message`. A refusal is final; a check that got no answer can be tried again.
+    #[test]
+    fn an_outside_agent_that_was_not_admitted_reads_why_and_whether_to_try_again() {
+        for refused in [
+            ModelRefusal::OutsideAgentNotAllowed,
+            ModelRefusal::OutsideAgentCheckFailed,
+        ] {
+            let failure = TurnFailure::from_event(&turn_failed(json!({
+                "code": "MODEL_SELECTION_FAILED",
+                "message": refused.sentence(),
+                "failure": {"success": false, "code": "model_choice_failed",
+                    "reason": "The model for this conversation could not be chosen.",
+                    "effect": "none", "retryable": true, "next": "Send a message to continue."}
+            })))
+            .unwrap();
+            assert_eq!(failure.code, refused.code());
+            assert_eq!(failure.sentence(), refused.sentence());
+            assert_eq!(
+                failure.retryable,
+                refused == ModelRefusal::OutsideAgentCheckFailed
+            );
+        }
+    }
+
+    /// The agent could not settle its model, or could not write its own files, before a model
+    /// call. The turn may already have done work, so the reader continues and does not resend.
+    #[test]
+    fn a_step_that_could_not_be_prepared_says_what_failed_and_that_the_work_stands() {
+        for (harness_code, code, reason) in [
+            (
+                "MODEL_SELECTION_FAILED",
+                "model_choice_failed",
+                "Hamster could not choose the model for this conversation.",
+            ),
+            (
+                "SANDBOX_PREPARATION_FAILED",
+                "sandbox_files_not_written",
+                "Hamster could not write its working files to its sandbox.",
+            ),
+        ] {
+            let failure = TurnFailure::from_event(&turn_failed(json!({
+                "code": harness_code,
+                "message": "private detail",
+                "failure": {"success": false, "code": code, "reason": "The agent's sentence.",
+                    "effect": "none", "retryable": true, "next": "The agent's next step."}
+            })))
+            .unwrap();
+            assert_eq!(failure.code, code);
+            assert_eq!(
+                failure.sentence(),
+                format!("{reason} The work before it stands. Send a message to continue.")
+            );
+            assert!(failure.retryable);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_effect_overrides_an_earlier_retryable_turn_failure() {
+        for data in [
+            json!({"code":"SESSION_EFFECT_OUTCOME_UNKNOWN"}),
+            json!({"code":"session_effect_outcome_unknown"}),
+            json!({"code":"SESSION_FAILED", "failure":{"code":"session_effect_outcome_unknown","retryable":true}}),
+        ] {
+            let mut data = data;
+            data["message"] = json!("private provider detail");
+            data["details"] = json!({"errorId":"interrupted-operation"});
+            let event = json!({"type":"session.failed","data":data});
+            let failure =
+                TurnFailure::latest(&[turn_failed(json!({"code":"MODEL_CALL_FAILED"})), event])
+                    .unwrap();
+            assert_eq!(failure.code, "session_effect_outcome_unknown");
+            assert!(!failure.retryable);
+            assert!(failure.next.contains("check the interrupted operation"));
+            assert!(!failure.sentence().contains("private provider detail"));
         }
     }
 }

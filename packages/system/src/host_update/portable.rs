@@ -4,6 +4,7 @@ use super::{
     engine::{Engine, Hold, Host, UpdateConfig},
     model::{MAX_MANIFEST_BYTES, identifier},
     portable_source::GithubStorage,
+    portable_trust::{extend_trust_locked, running_selected_helper},
     source::Storage,
     state::MaintenanceLease,
 };
@@ -17,8 +18,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) const PUBLIC_KEY: &str =
-    include_str!("../../../../distribution/native/release-public-key.pem");
+// The publisher can inspect the exact reader bundle without executing an
+// untrusted or foreign-platform binary. Keep the markers outside the PEM.
+static RELEASE_TRUST: &str = concat!(
+    "SYSTEM-RELEASE-TRUST-V1-BEGIN\n",
+    include_str!("../../../../distribution/native/release-public-key.pem"),
+    "SYSTEM-RELEASE-TRUST-V1-END\n"
+);
+pub(crate) const PUBLIC_KEY: &str = RELEASE_TRUST
+    .split_at(RELEASE_TRUST.len() - "SYSTEM-RELEASE-TRUST-V1-END\n".len())
+    .0
+    .split_at("SYSTEM-RELEASE-TRUST-V1-BEGIN\n".len())
+    .1;
 const CONFIG_FILE: &str = "native-update.json";
 
 #[derive(Debug)]
@@ -205,7 +216,7 @@ pub(super) fn supported() -> bool {
     platform() != "unsupported"
 }
 
-fn private_read(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn private_read(path: &Path) -> Result<Vec<u8>> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
@@ -331,7 +342,7 @@ fn adopt(
         source.fetch_uri(&uri, MAX_MANIFEST_BYTES as u64, &mut envelope)?,
         "signed baseline release is unavailable"
     );
-    let manifest = super::verify_envelope(&envelope, public_key)?;
+    let manifest = super::verify::verify_active_envelope(&envelope, public_key)?;
     ensure!(
         manifest.release_id == *release && manifest.platform == platform(),
         "baseline identity or platform does not match this installation"
@@ -357,7 +368,7 @@ fn adopt_verified(
         .version
         .as_ref()
         .context("baseline release required")?;
-    let manifest = super::verify_envelope(envelope, public_key)?;
+    let manifest = super::verify::verify_active_envelope(envelope, public_key)?;
     ensure!(
         manifest.release_id == *release && manifest.platform == platform(),
         "baseline identity or platform does not match this installation"
@@ -431,7 +442,7 @@ pub(crate) fn register_install(
     }
     let envelope = private_read(&envelope_path)?;
     let catalog = private_read(&catalog_path)?;
-    let manifest = super::verify_envelope(&envelope, PUBLIC_KEY)?;
+    let manifest = super::verify::verify_active_envelope(&envelope, PUBLIC_KEY)?;
     let source: Box<dyn Storage> = match &input.source {
         crate::install::ReleaseSource::Directory(root) => {
             Box::new(super::portable_install::DirectoryStorage::new(root)?)
@@ -475,10 +486,6 @@ pub(crate) fn refresh_install(
         "native update scope differs from the installed scope"
     );
     let engine_config = engine_config(state, &config)?;
-    ensure!(
-        private_read(&engine_config.trusted_public_key)? == PUBLIC_KEY.as_bytes(),
-        "native update trust anchor differs from this System release"
-    );
     let private_config = input
         .config
         .as_ref()
@@ -491,7 +498,12 @@ pub(crate) fn refresh_install(
         scope: &input.scope,
         private_config: private_config.as_deref(),
     };
-    Engine::new(engine_config, &source, &host)?.maybe_apply_track()
+    let mut engine = Engine::new(engine_config, &source, &host)?;
+    {
+        let _lease = MaintenanceLease::acquire(state)?;
+        extend_trust_locked(&mut engine, PUBLIC_KEY, running_selected_helper)?;
+    }
+    engine.maybe_apply_track()
 }
 
 fn register_poller(input: &crate::install::InstallOptions, state: &Path) -> Result<()> {
@@ -509,11 +521,33 @@ fn register_poller(input: &crate::install::InstallOptions, state: &Path) -> Resu
         scope: &input.scope,
         private_config: private_config.as_deref(),
     };
-    let engine = Engine::new(engine_config(state, &config)?, &source, &host)?;
+    let mut engine = Engine::new(engine_config(state, &config)?, &source, &host)?;
+    register_engine_poller(
+        &mut engine,
+        input,
+        private_config.as_deref(),
+        PUBLIC_KEY,
+        running_selected_helper,
+    )
+}
+
+/// Every reader path uses the validated anchor and extension, never the anchor alone: a
+/// track receipt signed only by an added key would otherwise fail to verify.
+fn register_engine_poller(
+    engine: &mut Engine<'_>,
+    input: &crate::install::InstallOptions,
+    private_config: Option<&Path>,
+    authority: &str,
+    selected_helper: impl FnOnce(&Path, &Value) -> Result<bool>,
+) -> Result<()> {
+    {
+        let _lease = MaintenanceLease::acquire(&engine.config.state_dir)?;
+        extend_trust_locked(engine, authority, selected_helper)?;
+    }
     if engine.state.selection()?.track.is_none() || input.track.is_some() {
         engine.select_track(input.track.unwrap_or_default())?;
     }
-    super::portable_poller::register(&engine, &input.scope, private_config.as_deref())
+    super::portable_poller::register(engine, &input.scope, private_config)
 }
 
 fn selected_command(launcher: &Path, args: &[String]) -> std::process::Command {
@@ -587,22 +621,19 @@ pub(crate) fn dispatch(args: &[String]) -> Result<()> {
         None => GithubStorage::public(&scope)?,
     };
     let config = engine_config(&state, &config)?;
-    ensure!(
-        private_read(&config.trusted_public_key)? == PUBLIC_KEY.as_bytes(),
-        "native update trust anchor differs from this System release"
-    );
     let host = PortableHost {
         state: &state,
         scope: &scope,
         private_config: None,
     };
-    let engine = Engine::new(config, &source, &host)?;
+    let mut engine = Engine::new(config, &source, &host)?;
     // The background poll never queues behind a person's command; the next one retries.
     let lease = if action == "update" && args.iter().any(|arg| arg == "--poll") {
         MaintenanceLease::try_acquire(&state)?
     } else {
         MaintenanceLease::acquire(&state)?
     };
+    extend_trust_locked(&mut engine, PUBLIC_KEY, running_selected_helper)?;
     let selected = engine.controller_catalog_locked()?;
     let baseline: Value = serde_json::from_slice(&fs::read(&engine.config.catalog_path)?)?;
     // Legacy baseline helpers predate portable updates; the bootstrap remains their controller.
@@ -698,10 +729,6 @@ fn run_with_key(args: &[String], public_key: &str) -> Result<Value> {
         "native update scope differs from the installed scope"
     );
     let engine_config = engine_config(&state, &config)?;
-    ensure!(
-        private_read(&engine_config.trusted_public_key)? == public_key.as_bytes(),
-        "native update trust anchor differs from this System release"
-    );
     let host = PortableHost {
         state: &state,
         scope: &options.scope,
@@ -710,7 +737,11 @@ fn run_with_key(args: &[String], public_key: &str) -> Result<Value> {
             .as_deref()
             .or(config.private_config.as_deref()),
     };
-    let engine = Engine::new(engine_config, &source, &host)?;
+    let mut engine = Engine::new(engine_config, &source, &host)?;
+    {
+        let _lease = MaintenanceLease::acquire(&state)?;
+        extend_trust_locked(&mut engine, public_key, running_selected_helper)?;
+    }
     if options.update.action == Action::InstallReader {
         return engine.install_reader(
             options

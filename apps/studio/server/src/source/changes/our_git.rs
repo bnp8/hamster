@@ -193,6 +193,7 @@ async fn list_threads(
     // The member's access and the repository's state are the same for every thread bound
     // to it, so each binding is checked once per list. A failed check is not remembered.
     let mut checked: Vec<(RepositoryBinding, bool)> = Vec::new();
+    let sharing = state.sharing_revision();
     for (thread, title) in threads {
         let bindings = match by_thread.remove(&thread) {
             Some(Ok(bindings)) => bindings,
@@ -217,7 +218,7 @@ async fn list_threads(
                 }
             };
             let access = crate::source::require_repository_access_in(
-                state, &mut tx, actor, org, project, &binding, "git_read",
+                &sharing, &mut tx, actor, org, project, &binding, "git_read",
             )
             .await;
             match access {
@@ -315,6 +316,7 @@ fn project_submission(row: &Value) -> Change {
         url: row["url"].as_str().map(str::to_owned),
         author: row["author"].as_str().map(str::to_owned),
         state: state.into(),
+        reason: None,
         merge_sha: row["merge"].as_str().map(str::to_owned),
         blockers,
         can_review: state == "pending",
@@ -326,6 +328,7 @@ fn project_submission(row: &Value) -> Change {
         merge: None,
         checks: Vec::new(),
         evidence_check: None,
+        checks_wait: None,
         files: None,
         diff: None,
     }
@@ -492,7 +495,7 @@ pub(super) async fn submission(
         let heads = crate::source::follow::previous_heads(state, org, id, &change.head_sha).await?;
         change.previous_heads = (!heads.is_empty()).then_some(heads);
     }
-    // A rejected change's thread branch is retired; its record stands without a diff.
+    // A rejected change's record stands without a diff.
     if detail && change.state != "rejected" {
         let id = change
             .repository_id
@@ -1118,6 +1121,7 @@ fn project_thread_change(
         url: None,
         author: None,
         state: "available".into(),
+        reason: None,
         merge_sha: None,
         blockers: Vec::new(),
         can_review: true,
@@ -1129,6 +1133,7 @@ fn project_thread_change(
         merge: None,
         checks: Vec::new(),
         evidence_check: None,
+        checks_wait: None,
         files: None,
         diff: None,
     };

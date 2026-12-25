@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { Box, CircleCheck, Copy, FilePen, FileText, GitMerge, GitPullRequest, GitPullRequestClosed, MessageCircleQuestion, MessageSquare, MessagesSquare, Share2, UserMinus, UserPlus } from "lucide-react";
+import { Box, CircleCheck, Copy, FilePen, FileText, GitMerge, GitPullRequest, GitPullRequestClosed, MessageCircleQuestion, MessageSquare, MessagesSquare, PauseCircle, Share2, UserMinus, UserPlus } from "lucide-react";
 import { MarkdownView } from "./MarkdownView";
 import { TimelineRow } from "./components/TimelineRail";
+import { TimelineFold } from "./TimelineFold";
 import { EvidenceDisclosure } from "./components/EvidenceDisclosure";
 import { useAgentConversation } from "./useAgentConversation";
 import { paragraphs } from "./sandbox-summary.mjs";
@@ -13,6 +14,7 @@ import { cn } from "cn";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusRegion } from "./components/StatusRegion";
+import { Shimmer } from "./components/Shimmer";
 
 const ICONS = {
   origin: MessagesSquare, person: UserPlus, sandbox: Box, result: CircleCheck, knowledge: FileText, question: MessageCircleQuestion, conversation: MessageSquare,
@@ -20,14 +22,15 @@ const ICONS = {
 /** A conversation entry's own icon, by what happened. */
 const ENTRY_ICONS: Record<string, typeof Box> = {
   participant_removed: UserMinus, revision: FilePen, review_requested: GitPullRequest, shared: Share2, decision: FileText,
-  overlap: Copy,
+  overlap: Copy, hold: PauseCircle,
 };
 
 /**
  * One line of the thread's timeline among its messages: what happened and a link or a
  * disclosure where there is more. Lines are quieter than messages, so the conversation stays first.
+ * `working` shimmers a sandbox line while the work in that sandbox is still moving: its detail, else its title.
  */
-export function TimelineEventLine({ event, onOpenArtifact, answering }: { event: TimelineEvent; onOpenArtifact: (id: string) => void; answering?: QuestionAnswering }) {
+export function TimelineEventLine({ event, onOpenArtifact, answering, working = false }: { event: TimelineEvent; onOpenArtifact: (id: string) => void; answering?: QuestionAnswering; working?: boolean }) {
   const entry = "entry" in event ? event.entry : undefined;
   const Icon = event.kind === "change" ? changeIcon(event.state) : (entry && ENTRY_ICONS[entry]) || ICONS[event.kind];
   // System activity reads muted; people's words, proposals and outcomes in full ink, at the same size.
@@ -35,11 +38,18 @@ export function TimelineEventLine({ event, onOpenArtifact, answering }: { event:
   const link = (label: string, artifactId?: string | null, href?: string | null) => artifactId
     ? <Button variant="link" size="inline" nativeButton={false} render={<span />} className={cn("timeline-event-link", LINK)} onClick={() => onOpenArtifact(artifactId)}>{label}</Button>
     : href ? <a className={LINK} href={href}>{label}</a> : <span>{label}</span>;
+  if (event.kind === "conversation" && event.overlaps) {
+    return <TimelineFold summary={event.text}>
+      {event.overlaps.map((item, index) => <TimelineRow key={`${item.href ?? "private"}-${index}`} icon={<Icon aria-hidden="true" />}>
+        <span className="wrap-anywhere" dir="auto">{link(item.title, null, item.href)}</span>
+      </TimelineRow>)}
+    </TimelineFold>;
+  }
   return (
     <TimelineRow icon={<Icon aria-hidden="true" />} system={!!system}
       data-kind={event.kind} data-level={system ? "system" : "full"} data-quiet={"quiet" in event && event.quiet ? "true" : undefined}>
         <p className="timeline-event-line m-0 wrap-anywhere" title={event.at ? exactTime(event.at, event.kind === "change" ? event.since : null) : undefined}>
-          <span dir="auto">{event.kind === "question" ? "The delivery sandbox asked a question" : event.text}</span>
+          <Shimmer active={working && !("detail" in event && event.detail)}><span dir="auto">{event.kind === "question" ? "The delivery sandbox asked a question" : event.text}</span></Shimmer>
           {event.kind === "change" && <> · {link(event.change, null, event.href)}</>}
           {event.kind === "change" && event.status && <> · <span>{event.status}</span></>}
           {event.kind === "knowledge" && <> · {link(event.change, event.artifactId, event.href)}</>}
@@ -54,7 +64,7 @@ export function TimelineEventLine({ event, onOpenArtifact, answering }: { event:
           <ClampedText lines={1}>{plainLines(event.description)}</ClampedText>
         </div>}
         {event.kind === "change" && event.results.length > 0 && <ChangeResults results={event.results} onOpenArtifact={onOpenArtifact} />}
-        {(event.kind === "sandbox" || event.kind === "person") && event.detail && <p className={DETAIL} title={event.title}>{event.detail}</p>}
+        {(event.kind === "sandbox" || event.kind === "person") && event.detail && <p className={DETAIL} title={event.title}><Shimmer active={working}>{event.detail}</Shimmer></p>}
         {(event.kind === "knowledge" || event.kind === "conversation") && event.detail && <p className={DETAIL}>{event.detail}</p>}
         {/* A comment's, review note's or decision reason's own words. */}
         {event.kind === "conversation" && event.quote && <div className={QUOTE}><MarkdownView compact frontmatter={false} content={event.quote} /></div>}
@@ -74,7 +84,7 @@ const DETAIL = "m-0 text-xs text-muted-foreground wrap-anywhere";
 const QUOTE = "grid gap-2 border-l-2 border-border pl-3 text-foreground";
 const LIST = "m-0 mt-2 grid list-none gap-1 p-0 [&_code]:text-xs";
 
-const changeIcon = (state: string | null) => state === "merged" ? GitMerge : state === "rejected" ? GitPullRequestClosed : GitPullRequest;
+const changeIcon = (state: string | null) => state === "merged" ? GitMerge : state === "rejected" || state === "closed" ? GitPullRequestClosed : GitPullRequest;
 
 /** Group separators carry visible time; the event keeps its exact time for assistive readers and hover. */
 function EventTime({ at, since }: { at: string; since: string | null }) {
@@ -177,7 +187,7 @@ function ConversationTranscript({ id }: { id: string }) {
     <ol className="m-0 grid list-none gap-3 p-0 text-foreground" aria-label="Conversation with Chief">
       {shown.map(message => <li key={message.id} className="grid gap-0.5">
         <span className="block text-xs font-medium text-muted-foreground uppercase">{message.role === "assistant" ? "Chief" : message.author || "You"}</span>
-        <MarkdownView compact frontmatter={false} content={message.text} />
+        <MarkdownView compact frontmatter={false} linkifySettings={message.role === "assistant"} content={message.text} />
       </li>)}
     </ol>
   </div>;

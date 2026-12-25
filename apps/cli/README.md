@@ -4,47 +4,66 @@
 
 ## Local development
 
-`cargo dev` needs two settings for the cloud you develop against: the Vertex AI
-project for Chief and delivery sandboxes (`GOOGLE_CLOUD_PROJECT`) and a role-less
-service account that enrolls the local workspace (`SUPABUILD_SANDBOX_PROVISIONER`).
-It pulls the pinned Zitadel image from the public `ghcr.io/gethamster/zitadel`;
-`SYSTEM_DEV_ZITADEL_REPOSITORY` names another repository that serves the same digest.
-Put them in `~/.config/supabuild/dev.env`, which
-every checkout reads, or in a checkout's `.env`; `.env.example` lists them. A
-missing setting stops `cargo dev` before it builds anything and names the setting.
-Hamster team members copy the team's ready file from the private operations
-repository (`dev/dev.env`) and join the developer group it names.
+`cargo dev` needs no cloud account. With no model setting it starts with no
+installation model, and Studio asks you to connect a provider and choose Chief's
+model on first sign-in, as a Standalone install does (an API key, a Claude or
+ChatGPT subscription, or a local model).
 
-Your account needs Vertex AI access in that project, permission to impersonate the
-provisioner. Then sign in:
+To run Chief and delivery sandboxes on AWS Bedrock with your own AWS sign-in
+instead, through a model broker the stack runs on this machine as hosted installs
+do, name the AWS profile you sign in with in `~/.config/supabuild/dev.env` (every
+checkout reads it) or a checkout's `.env`, and sign in before you start. Bedrock is
+the default whenever an AWS sign-in is configured:
 
 ```sh
-gcloud auth login
-gcloud auth configure-docker <registry host>
-gcloud auth application-default login
+# ~/.config/supabuild/dev.env
+AWS_PROFILE=<your profile>   # `aws configure list-profiles` lists them
 ```
 
-The first two commands let Docker pull the Zitadel image. The third writes the
-Application Default Credentials that the model gateway uses. Without registry
-access, `cargo dev` stops with `the identity service did not start: docker
-run failed (exit 125)`.
+```sh
+aws sso login --profile <your profile>
+```
+
+The profile needs `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream`
+on the model (by default `us.anthropic.claude-sonnet-4-6` in `us-west-2`;
+`DEV_BEDROCK_MODEL_ID` and `DEV_BEDROCK_REGION` choose others). Only the broker
+process gets the credential: the AWS CLI hands it the profile's short-lived keys
+as they are needed, and nothing is copied into the stack's files. Keys exported in
+the shell (`AWS_ACCESS_KEY_ID` and the rest) work instead of a profile. A missing
+or expired sign-in stops a Bedrock `cargo dev` before it builds anything and says
+which command signs in again. `DEV_MODEL_PROVIDER=bedrock` asks for Bedrock
+explicitly; `DEV_MODEL_PROVIDER=none` asks for the first-run choice even with AWS
+configured. A model chosen in Studio on a start without one stays saved and outranks
+Bedrock or OpenRouter on a later start; that start says so and names the Settings
+choice that hands Chief to the installation model.
+
+To use OpenRouter instead, set `DEV_MODEL_PROVIDER=openrouter` and your own key in
+`MODEL_BROKER_INSTALL_OPENROUTER_API_KEY`; the stack then serves
+`particle-ai/particle-1`, as hosted OpenRouter installs do. With that key set on a
+Bedrock stack, it serves only Jev chat decisions.
+
+The pinned Zitadel image comes from the public `ghcr.io/gethamster/zitadel` and
+needs no registry sign-in; `SYSTEM_DEV_ZITADEL_REPOSITORY` names another repository
+that serves the same digest, which may need its own `docker login`. When Docker
+cannot pull the image, `cargo dev` stops with `the identity service did not start:
+docker run failed (exit 125)`.
 
 To push, point `origin` at Foundry and sign Git in with your own Git credential:
 
 ```sh
-git remote set-url origin https://foundry.tryhamster.dev/git/gethamster/oss-system.git
+git remote set-url origin https://foundry.tryhamster.com/git/gethamster/oss-system.git
 ```
 
 With the Hamster OSS agent kit installed, its Git helper signs Git in on the first
 `git fetch` or `git push`: it opens the browser once and keeps the credential in
 your keychain. On a machine with no browser it prints a code to enter at
-<https://foundry.tryhamster.dev/device> from any other device. Without the kit,
+<https://foundry.tryhamster.com/device> from any other device. Without the kit,
 create a Git credential in Hamster under Settings → Agents → Git connections and
 store it with your system's credential helper:
 
 ```sh
-git config --global credential.https://foundry.tryhamster.dev/git.username hamster-oss
-git config --global credential.https://foundry.tryhamster.dev/git.helper osxkeychain
+git config --global credential.https://foundry.tryhamster.com/git.username hamster-oss
+git config --global credential.https://foundry.tryhamster.com/git.helper osxkeychain
 ```
 
 The next `git fetch` or `git push` asks once for the password: paste the `hog_`
@@ -84,8 +103,7 @@ instead of rebuilt. A change to any input rebuilds it.
 
 `cargo dev up --no-sandboxes` is the quick start for checks that need no sandbox:
 Studio, Postgres, sign-in, RustFS, Chief and the System MCP start, and sandbox
-images, the OpenShell gateway, sandbox access, the lifecycle owner and the
-`gcloud` provisioner sign-in are skipped. Setup and source paths over the MCP work.
+images, the OpenShell gateway, sandbox access and the lifecycle owner are skipped. Setup and source paths over the MCP work.
 Anything that places a sandbox (threads, Discovery, Delivery, team workspaces) and
 provider sign-in or GitHub App access held by sandbox access fails until you restart
 without the option.
@@ -103,13 +121,15 @@ Setting the identity variables (`SYSTEM_*_IDENTITY_FILE` and the
 `STUDIO_ZITADEL_*`/`STUDIO_OIDC_*` settings from another helper's `backend.env`)
 in your shell or `.env` uses that identity service instead.
 
-Requires Docker (OrbStack or Docker Desktop) and Node. It downloads
-OpenShell 0.1.11-system.1 on first run (the CLI, the gateway and the Docker
-compute driver the gateway starts from its own directory), verifying the
-published archive digests.
+Requires Docker (OrbStack or Docker Desktop) and Node. On first run it downloads
+the signed native OpenShell 0.1.11-system.17 component that local installs use
+(Mac arm64 and Linux x86_64), verifying its catalog digest. It carries the CLI,
+the P384 gateway, the Docker compute driver the gateway starts from its own
+directory, and the verified sandbox and supervisor runtime images, which the
+launcher loads into Docker, so no registry login is needed.
 The tools live in a versioned state directory. `SUPABUILD_OPENSHELL_BIN` can select
-an explicit directory containing all three tools at that qualified version; an
-older binary on `PATH` is not selected.
+an explicit directory containing all three tools at that qualified version and
+its `runtime-images` bundle; an older binary on `PATH` is not selected.
 For local gateway development, `SUPABUILD_OPENSHELL_GATEWAY` can select a gateway
 binary independently while keeping the pinned CLI; put a matching
 `openshell-driver-docker` beside it. The launcher reports its actual development
@@ -127,20 +147,18 @@ copy `.env.example` to start. Variables already set in your shell take precedenc
 then `.env`; sandboxes only ever see placeholders.
 
 The first start enrolls the local tenant (`local-team`) with sandbox access using
-the platform's own provisioner check: a Google service-account ID token. `cargo dev`
-mints it with `gcloud auth print-identity-token --impersonate-service-account`
-for the role-less provisioner that `SUPABUILD_SANDBOX_PROVISIONER` names, as the
-account signed in with `gcloud auth login`. The token never leaves the machine;
-it only proves the enrollment caller to local sandbox access.
+a local provisioner token, as a Standalone install does: a random token made once
+in the stack's state (`access-provisioner-token`, owner-only), which loopback
+sandbox access accepts in its local profile only. It never leaves the machine.
 
 A stack created before sandbox access placed its sandboxes in the old
 `supabuild-dev` workspace without placement authority; run `cargo dev reset` once.
 
-- `GOOGLE_CLOUD_PROJECT`: Google Agent Platform project for Chief and delivery sandboxes
-  (required; global location, `gemini-4-hydrogen`). It uses
-  the Application Default Credentials from the setup above. OpenShell's `google-vertex-ai`
-  provider stores the ADC refresh grant in the local gateway and refreshes
-  short-lived tokens automatically. Sandboxes receive only token placeholders.
+- `AWS_PROFILE` (or `DEV_MODEL_PROVIDER=openrouter`): the optional installation model
+  for Chief and delivery sandboxes; see above. Without one, the provider connected in
+  Studio serves them. Studio meters each call with the stack's finite
+  local budget, and sandboxes reach the model only through the lifecycle owner's
+  relay to the broker, never with the credential.
 Connect Claude, Codex, Cursor, or API credentials in **Settings → Inference → Connections**.
 For an explicitly authorized local Codex import, start the stack with
 `SYSTEM_TEAM_IMPORT_CODEX=/absolute/path/to/auth.json cargo dev up --no-open`.
@@ -181,8 +199,9 @@ starts the Git service (WALGIT) as its own child process. `cargo dev` downloads
 the pinned Git service package for this machine from the System releases with the
 GitHub CLI (`gh auth login` first; macOS on Apple silicon only today) and checks
 its digest. The repositories are in the `supabuild-dev-our-git` bucket of the
-stack's RustFS. Git 2.47 or newer must be on `PATH`. It is optional: if it cannot
-be prepared, the stack runs without it. Choose
+stack's RustFS. Git 2.47 or newer must be on `PATH`. If the bundled GNU sort
+requires a newer macOS, the Git service uses `gsort` from `PATH`. Install it
+with `brew install coreutils` if needed. The stack can run without Our Git. Choose
 **Our Git** under a project's **Source** settings to create a
 repository or pick one, and its threads clone and push to it. Sandboxes cannot
 reach Studio's loopback address, and an Our Git credential may not go to a

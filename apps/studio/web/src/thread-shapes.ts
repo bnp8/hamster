@@ -8,6 +8,7 @@ import type { ThreadActivity } from "./thread-activity.mjs";
 import type { UndeliveredMessage } from "./api";
 import type { StartImage } from "./start-image.mjs";
 import type { ThreadPreview } from "./preview-line.mjs";
+import type { ThreadHold } from "./thread-timeline.mjs";
 import type { ThreadScreenshot } from "./walkthrough-line.mjs";
 import type { ThreadMedia } from "./media-card.mjs";
 
@@ -214,6 +215,9 @@ export interface ThreadLifecycle {
 
 /** A thread's team-work status (`team_work.rs::status_with`), as a thread's detail gives it. */
 export interface TeamWorkStatus {
+  /** Latest model call actually claimed by the built-in coding session; never Chief or a current default. */
+  codingModel?: string | null;
+  codingAttempts?: { harness: string; state: string; updatedAt: string }[];
   attention: TeamWorkAttention;
   activity?: ThreadActivity;
   state: string | null;
@@ -221,7 +225,9 @@ export interface TeamWorkStatus {
   /** Each change's state and branch (`team_work.rs` `show_changes`): a sandbox's own change is on
    * `threads/<threadId>`; a change raised from a person's branch names it, and who raised it. */
   sourceChanges?: {
-    id: string; repository: string; state: string; branch?: string; sourceBranch?: string | null; requestedBy?: string; raisedBy?: string | null;
+    id: string; repository: string; state: string; checksWait?: import('./change-labels.mjs').ChecksWait; provider?: string; title?: string; description?: string | null;
+    branch?: string; sourceBranch?: string | null; headSha?: string; mergeSha?: string | null;
+    requestedBy?: string; raisedBy?: string | null;
     approvedBy?: string; approvedAt?: string;
     /** The change's own summary: its first commit's subject (`our_git::kept_stats`), once Studio has read it. */
     subject?: string | null;
@@ -270,6 +276,10 @@ export interface TeamWorkStatus {
     recoveredAt: string;
     replaces: number[];
     filesLost: boolean;
+    /** The new sandbox holds a copy of the files (a step up in size or a move to Docker). */
+    filesCopied: boolean;
+    /** Nobody knows whether the files came along; the agent looks first. */
+    filesUnknown: boolean;
     checkpointId: string | null;
     checkpointSavedAt: string | null;
     restoreLostAt: string | null;
@@ -357,6 +367,10 @@ export const THREAD_SLOT = {
 
 /** A thread as its own read, a command or a create gives it. */
 export interface ThreadDetail extends ThreadFields {
+  /** Holds placed from this thread that are in force (`thread_holds.rs`); absent when none. */
+  holds?: ThreadHold[];
+  /** The thread's list of remaining work; present only when its "more coming" line is a list. */
+  moreComing?: import("./thread-timeline.mjs").MoreComing;
   approvedRevision: number | null;
   feedback: string;
   age: string;

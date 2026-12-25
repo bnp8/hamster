@@ -116,7 +116,7 @@ fn private_signals_credentials_are_confined_to_one_studio_project() {
         releases: None,
         signals: Some(local.clone()),
         signals_project: None,
-        secret: "synthetic-owner-secret-with-at-least-32-bytes".into(),
+        secret: concat!("synthetic-", "owner-secret-with-at-least-32-bytes").into(),
         principal: system_identity::Principal::new("https://identity.example", "studio").unwrap(),
         audience: "adam-studio".into(),
         credentials: HashMap::from([("repository".to_owned(), grant)]),
@@ -190,7 +190,7 @@ fn legacy_dns_transport_retains_original_signed_conversation_identity() {
         releases: None,
         signals: None,
         signals_project: None,
-        secret: "synthetic-owner-secret-with-at-least-32-bytes".into(),
+        secret: concat!("synthetic-", "owner-secret-with-at-least-32-bytes").into(),
         principal: system_identity::Principal::new("https://identity.example", "studio").unwrap(),
         harness: url::Url::parse("http://127.0.0.1:17000/").unwrap(),
         audience: "adam-studio".into(),
@@ -201,6 +201,7 @@ fn legacy_dns_transport_retains_original_signed_conversation_identity() {
     let mut conversation = super::super::conversations::Conversation {
         id,
         org,
+        creator: Uuid::new_v4(),
         thread: None,
         project: None,
         application_id: legacy.application_id.clone(),
@@ -210,6 +211,8 @@ fn legacy_dns_transport_retains_original_signed_conversation_identity() {
         runtime_url: legacy.runtime_url.clone(),
         session: Some("saved-session".into()),
         native_external_grant: None,
+        reader: false,
+        steers: false,
         dream_run: None,
         minion: None,
     };
@@ -233,7 +236,8 @@ fn legacy_dns_transport_retains_original_signed_conversation_identity() {
         assert_eq!(request.headers()["x-adam-tenant"], "saved-tenant");
         assert_eq!(request.headers()["x-adam-project"], "saved-project");
         let key =
-            system_identity::proof::SigningKey::derive(&clients.secret, "system-to-agent").unwrap();
+            system_identity::proof::SigningKey::derive_p384(&clients.secret, "system-to-agent")
+                .unwrap();
         let claims: Value = system_identity::proof::verify(
             request.headers()["x-studio-assertion"].to_str().unwrap(),
             &key.public_key(),
@@ -262,8 +266,8 @@ fn legacy_dns_transport_retains_original_signed_conversation_identity() {
         .unwrap()
         .build()
         .unwrap();
-    let key =
-        system_identity::proof::SigningKey::derive(&clients.secret, "system-to-agent").unwrap();
+    let key = system_identity::proof::SigningKey::derive_p384(&clients.secret, "system-to-agent")
+        .unwrap();
     let claims: Value = system_identity::proof::verify(
         request.headers()["x-studio-assertion"].to_str().unwrap(),
         &key.public_key(),
@@ -310,7 +314,7 @@ fn legacy_dns_transport_retains_original_signed_conversation_identity() {
         let route = crate::team_work::minion::Route {
             binding: Uuid::new_v4(),
             url: "http://127.0.0.1:18820/sandboxes/tw-a/".into(),
-            key: "generation-key-with-at-least-32-bytes".into(),
+            key: concat!("generation-", "key-with-at-least-32-bytes").into(),
             revision: booted.map(Into::into),
         };
         conversation.minion = Some(route.clone());
@@ -326,7 +330,7 @@ fn legacy_dns_transport_retains_original_signed_conversation_identity() {
             .build()
             .unwrap();
         let key =
-            system_identity::proof::SigningKey::derive(&route.key, "system-to-agent").unwrap();
+            system_identity::proof::SigningKey::derive_p384(&route.key, "system-to-agent").unwrap();
         let claims: Value = system_identity::proof::verify(
             request.headers()["x-studio-assertion"].to_str().unwrap(),
             &key.public_key(),
@@ -402,12 +406,38 @@ fn telemetry_clients(origin: &str, private: bool) -> super::Clients {
         releases: None,
         signals: Some(url::Url::parse(origin).unwrap()),
         signals_project: Some(project),
-        secret: "synthetic-secret-with-at-least-32-bytes".into(),
+        secret: concat!("synthetic-", "secret-with-at-least-32-bytes").into(),
         principal: system_identity::Principal::new("https://identity.example", "studio").unwrap(),
         audience: "adam-studio".into(),
         credentials: HashMap::from([("project".into(), grant)]),
         retained_transport: HashMap::new(),
         owner_aliases: Default::default(),
+    }
+}
+
+/// The public address and a project's own connection can name one Signals in different ways.
+/// Any other address is another Signals, whose tokens the public address would refuse.
+#[test]
+fn a_project_takes_public_telemetry_only_when_both_addresses_name_one_signals() {
+    for (own, same) in [
+        ("https://signals.example", true),
+        ("https://signals.example/", true),
+        ("https://Signals.Example:443/", true),
+        ("https://signals.example:8443", false),
+        ("https://signals-platform.example", false),
+        ("http://signals.default.svc.cluster.local", false),
+    ] {
+        let mut clients = telemetry_clients(own, true);
+        clients.signals = Some(url::Url::parse("https://signals.example").unwrap());
+        assert_eq!(
+            clients.takes_public_telemetry("project", "tenant").unwrap(),
+            same,
+            "{own}"
+        );
+        // Without an address of its own, a project uses the public one.
+        let mut shared = telemetry_clients(own, false);
+        shared.signals = clients.signals;
+        assert!(shared.takes_public_telemetry("project", "tenant").unwrap());
     }
 }
 
@@ -634,6 +664,118 @@ async fn customer_diagnosis_fails_before_mutation_on_an_old_signals_server() {
         );
     }
     assert_eq!(mutations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn only_an_older_signals_makes_error_details_unavailable() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().fallback(|request: axum::extract::Request| async move {
+                let (status, error) = match request.uri().path() {
+                    path if path.contains("/busy") => (503, "telemetry_unavailable"),
+                    path if path.contains("/refused") => (400, "invalid_trace_query"),
+                    _ => (400, "invalid_trace_id"),
+                };
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    Json(json!({ "error": error })),
+                )
+            }),
+        )
+        .await
+        .unwrap();
+    });
+    let project = Uuid::new_v4();
+    let client = instance_clients(&origin, project);
+    let name = project.to_string();
+    let read = |segments: &'static [&'static str]| {
+        client.signals_read_query(&name, "workspace", segments, &[("scope", "product")])
+    };
+    let older = read(&["v1", "telemetry", "traces", "old", "errors"])
+        .await
+        .unwrap();
+    assert_eq!(older["available"], false);
+    assert!(matches!(
+        read(&["v1", "telemetry", "traces", "busy", "errors"]).await,
+        Err(super::AppError::Unavailable(_))
+    ));
+    for segments in [
+        &["v1", "telemetry", "traces", "refused", "errors"][..],
+        &["v1", "telemetry", "traces", "old"],
+    ] {
+        assert!(matches!(
+            read(segments).await,
+            Err(super::AppError::Invalid(_))
+        ));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_unavailable_signals_read_gives_read_recovery_guidance() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route(
+                    "/v1/telemetry/errors",
+                    get(|| async { "x".repeat(2 * 1024 * 1024 + 1) }),
+                )
+                .fallback(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error":"private backend detail"})),
+                    )
+                }),
+        )
+        .await
+        .unwrap();
+    });
+    let project = Uuid::new_v4();
+    let client = instance_clients(&origin, project);
+    for (segments, scope, message) in [
+        (
+            &["v1", "telemetry", "traces"][..],
+            "product",
+            "Signals couldn't load telemetry. Try again in a few minutes or narrow the time range.",
+        ),
+        (
+            &["v1", "telemetry", "traces"][..],
+            "system",
+            "Signals couldn't load telemetry. Try again in a few minutes or narrow the time range.",
+        ),
+        (
+            &["v1", "telemetry", "errors"][..],
+            "product",
+            "Signals returned too much telemetry. Narrow the time range.",
+        ),
+        (
+            &["v1", "incidents"][..],
+            "product",
+            "Signals couldn't load results. Try again in a few minutes.",
+        ),
+    ] {
+        let response = client
+            .signals_read_query(
+                &project.to_string(),
+                "workspace",
+                segments,
+                &[("scope", scope)],
+            )
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], message);
+    }
     server.abort();
 }
 

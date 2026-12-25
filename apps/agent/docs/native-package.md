@@ -80,9 +80,24 @@ path. The native check script builds an isolated copy through the same staging
 function and runs that copy's actual `adam-compile`, reusing the selected Cargo
 cache without a model invocation.
 
+Bedrock packages preserve `--model-provider bedrock` and the exact model or US
+inference profile ID, such as `us.anthropic.claude-sonnet-4-6`. Descriptor
+compilation needs no AWS credentials or broker secret. Runtime startup separately
+requires the configured hosted broker before the Agent can serve; the broker
+owns AWS credentials and model requests.
+
 The archive contains:
 
 - `bin/system-agent` and `bin/native_package.py`.
+- `bin/system-agent.revision`: the source commit, one line, written after compiling.
+  The agent and the thread owner read it once at startup, and `/version`, the trace
+  records and the owner's alerts report it. No build stamps the commit into the
+  executable, so a commit that changes no agent code leaves the executable, the
+  deployment ID, the application revision and the sandbox agent's digest as they were.
+  The owner writes its own commit beside the agent it delivers into a sandbox at each
+  start, as `/sandbox/.system-agent/bin/system-agent.revision`. A Mac takes that agent
+  from a component of its own, so there the file is not written. Packages built before
+  the file have none, and stay valid.
 - `app/` with Cargo manifests/lockfile, Rust application and authored native
   agents, extensions, and eval sources from the build snapshot.
 - Fresh `app/.adam/compile/` and `app/.adam/discovery/` artifacts, including

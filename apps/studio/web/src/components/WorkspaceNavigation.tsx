@@ -8,12 +8,14 @@ import {
   Library,
   Activity,
   Package,
+  Plug,
   X,
   MessagesSquare,
   MessageCircle,
 } from "lucide-react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Button } from "@/components/ui/button";
+import { Item } from "@/components/ui/item";
 import { preferenceSaved } from "../run-action";
 import type { PinTarget } from "../PinButton";
 import { pinKey } from "../pins.mjs";
@@ -30,6 +32,9 @@ import {
 import "./nav-row.css";
 import "./workspace-navigation.css";
 import { UncertainLines, UncertainLinesContext } from "../thread-action";
+import { useHoverPrefetch } from "../hooks/useHoverPrefetch";
+
+export type PrefetchableSection = "System" | "Threads" | "Knowledge" | "Signals" | "Releases";
 
 export function WorkspaceNavigation({
   systemActive,
@@ -51,6 +56,9 @@ export function WorkspaceNavigation({
   projects,
   projectId,
   onProjectChange,
+  onCreateProject,
+  onPrefetchSection,
+  connectPrompt,
 }: {
   systemActive: boolean;
   knowledgeActive?: boolean;
@@ -72,12 +80,26 @@ export function WorkspaceNavigation({
   projects: { id: string; name: string }[];
   projectId: string;
   onProjectChange: (id: string) => void;
+  onCreateProject?: () => void;
   onSystem: () => void;
   onThreads: () => void;
   onOpenPin: (target: PinTarget) => void;
   onUnpin: (target: PinTarget) => void;
+  onPrefetchSection?: (section: PrefetchableSection) => void;
+  connectPrompt?: {
+    onConnect: () => void;
+    onBrowserOnly: () => void;
+    busy?: boolean;
+  };
 }) {
   const mobileMenuId = useId();
+  const prefetch = useHoverPrefetch();
+  const prefetchHandlers = (section: PrefetchableSection) => onPrefetchSection ? {
+    onPointerEnter: () => prefetch.schedule(section, () => onPrefetchSection(section)),
+    onPointerLeave: () => prefetch.cancel(section),
+    onFocus: () => prefetch.schedule(section, () => onPrefetchSection(section)),
+    onBlur: () => prefetch.cancel(section),
+  } : {};
   // An unpin's uncertain outcome (`App.tsx` `pin`) shows under the pins, even when none is left.
   const pinsUncertain = useContext(UncertainLinesContext)?.lines.some(line => line.scope.kind === "pins") ?? false;
   const mobileTrigger = useRef<HTMLButtonElement>(null);
@@ -138,7 +160,9 @@ export function WorkspaceNavigation({
           title={compact ? "Chief" : undefined}
           variant={systemActive ? "secondary" : "ghost"}
           aria-current={systemActive ? "page" : undefined}
+          {...prefetchHandlers("System")}
           onClick={() => {
+            prefetch.cancel("System");
             navigate(onSystem);
           }}
         >
@@ -153,7 +177,8 @@ export function WorkspaceNavigation({
           className="nav-row nav-threads"
           variant={threadsActive ? "secondary" : "ghost"}
           aria-current={threadsActive ? "page" : undefined}
-          onClick={() => navigate(onThreads)}
+          {...prefetchHandlers("Threads")}
+          onClick={() => { prefetch.cancel("Threads"); navigate(onThreads); }}
         >
           <MessagesSquare size={16} aria-hidden="true" />
           {!compact && "Threads"}
@@ -165,14 +190,15 @@ export function WorkspaceNavigation({
           title={compact ? "Knowledge" : undefined}
           variant={knowledgeActive ? "secondary" : "ghost"}
           aria-current={knowledgeActive ? "page" : undefined}
-          onClick={() => navigate(onKnowledge)}
+          {...prefetchHandlers("Knowledge")}
+          onClick={() => { prefetch.cancel("Knowledge"); navigate(onKnowledge); }}
         >
           <Library size={16} aria-hidden="true" />
           {!compact && "Knowledge"}
         </Button>
       </nav>}
-      {onSignals && <nav aria-label="Signals"><Button aria-label="Signals" title={compact ? "Signals" : undefined} className="nav-row" variant="ghost" aria-current={signalsActive ? "page" : undefined} onClick={() => navigate(onSignals)}><Activity size={16} aria-hidden="true" />{!compact && "Signals"}</Button></nav>}
-      {onReleases && <nav aria-label="Releases"><Button aria-label="Releases" title={compact ? "Releases" : undefined} className="nav-row" variant="ghost" aria-current={releasesActive ? "page" : undefined} onClick={() => navigate(onReleases)}><Package size={16} aria-hidden="true" />{!compact && "Releases"}</Button></nav>}
+      {onSignals && <nav aria-label="Signals"><Button aria-label="Signals" title={compact ? "Signals" : undefined} className="nav-row" variant="ghost" aria-current={signalsActive ? "page" : undefined} {...prefetchHandlers("Signals")} onClick={() => { prefetch.cancel("Signals"); navigate(onSignals); }}><Activity size={16} aria-hidden="true" />{!compact && "Signals"}</Button></nav>}
+      {onReleases && <nav aria-label="Releases"><Button aria-label="Releases" title={compact ? "Releases" : undefined} className="nav-row" variant="ghost" aria-current={releasesActive ? "page" : undefined} {...prefetchHandlers("Releases")} onClick={() => { prefetch.cancel("Releases"); navigate(onReleases); }}><Package size={16} aria-hidden="true" />{!compact && "Releases"}</Button></nav>}
       {!compact && (pins.length > 0 || pinsUncertain) && <nav aria-label="Pinned">
         <div className="nav-section-label" aria-hidden="true">Pinned</div>
         {pins.map(({ target, title, description, active }) => (
@@ -193,7 +219,56 @@ export function WorkspaceNavigation({
   const accountMenu = <AccountMenu orgId={orgId}
     onOrganizationChange={id => navigate(() => onOrganizationChange(id))}
     onSettings={() => navigate(onSettings)} />;
-  const projectPicker = (compact = false) => <ProjectPicker projects={projects} value={projectId} onChange={onProjectChange} compact={compact} />;
+  const connectAffordance = (compact = false) => {
+    if (!connectPrompt) return null;
+    if (compact) {
+      return (
+        <div className="flex justify-center">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Connect your agent"
+            title="Connect your agent"
+            disabled={connectPrompt.busy}
+            onClick={() => navigate(connectPrompt.onConnect)}
+          >
+            <Plug size={16} aria-hidden="true" />
+          </Button>
+        </div>
+      );
+    }
+    return (
+      <Item variant="outline" size="xs" className="relative flex-col items-start gap-1 bg-surface-panel/70 text-xs hover:bg-hover-solid has-focus-visible:border-stroke-strong has-focus-visible:bg-hover-solid has-disabled:pointer-events-none has-disabled:opacity-50">
+        <button
+          type="button"
+          className="inline-flex max-w-full cursor-pointer items-center gap-1.5 text-left font-medium text-foreground outline-none after:absolute after:inset-0 after:rounded-lg"
+          disabled={connectPrompt.busy}
+          onClick={() => navigate(connectPrompt.onConnect)}
+        >
+          <Plug size={13} aria-hidden="true" className="shrink-0 text-muted-foreground" />
+          <span className="truncate">Connect your agent</span>
+        </button>
+        <button
+          type="button"
+          className="relative cursor-pointer text-left text-muted-foreground outline-none hover:text-foreground hover:underline focus-visible:text-foreground focus-visible:underline"
+          disabled={connectPrompt.busy}
+          onClick={connectPrompt.onBrowserOnly}
+        >
+          Browser only
+        </button>
+      </Item>
+    );
+  };
+  const projectPicker = (compact = false) => (
+    <ProjectPicker
+      projects={projects}
+      value={projectId}
+      onChange={onProjectChange}
+      onCreateProject={onCreateProject ? () => navigate(onCreateProject) : undefined}
+      compact={compact}
+    />
+  );
   return (
     <aside
       ref={navigation}
@@ -236,7 +311,10 @@ export function WorkspaceNavigation({
             </div>
             {projectPicker()}
             {navigationContent()}
-            {accountMenu}
+            <div className="mt-auto flex shrink-0 flex-col gap-2 pt-4">
+              {connectAffordance(false)}
+              {accountMenu}
+            </div>
           </Dialog.Popup>
         </Dialog.Portal>
       </Dialog.Root>
@@ -252,7 +330,10 @@ export function WorkspaceNavigation({
         )}
         {projectPicker(!showContent)}
         {navigationContent(!showContent)}
-        {accountMenu}
+        <div className={`mt-auto flex shrink-0 flex-col gap-2 pt-4${!showContent ? " items-center" : ""}`}>
+          {connectAffordance(!showContent)}
+          {accountMenu}
+        </div>
       </div>
       <ResizeHandle
         active={dragging}

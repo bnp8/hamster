@@ -16,6 +16,8 @@ pub(crate) enum TargetRef {
     Change(String),
     /// A Releases build id (64 hexadecimal characters).
     Release(String),
+    /// A Chief conversation (`conversation:<id>`). Never accepted by [`TargetRef::parse`].
+    Conversation(Uuid),
 }
 
 impl TargetRef {
@@ -27,10 +29,13 @@ impl TargetRef {
             )
         };
         let (kind, id) = target.split_once(':').ok_or_else(refused)?;
+        if kind == "conversation" {
+            return Err(refused());
+        }
         Self::from_parts(kind, id).ok_or_else(refused)
     }
 
-    fn from_parts(kind: &str, id: &str) -> Option<Self> {
+    pub(crate) fn from_parts(kind: &str, id: &str) -> Option<Self> {
         match kind {
             "thread" => id.parse().ok().map(Self::Thread),
             "change" => {
@@ -47,6 +52,7 @@ impl TargetRef {
             }
             "release" => (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 .then(|| Self::Release(id.to_ascii_lowercase())),
+            "conversation" => id.parse().ok().map(Self::Conversation),
             _ => None,
         }
     }
@@ -56,12 +62,13 @@ impl TargetRef {
             Self::Thread(_) => "thread",
             Self::Change(_) => "change",
             Self::Release(_) => "release",
+            Self::Conversation(_) => "conversation",
         }
     }
 
     pub(crate) fn id(&self) -> String {
         match self {
-            Self::Thread(id) => id.to_string(),
+            Self::Thread(id) | Self::Conversation(id) => id.to_string(),
             Self::Change(id) | Self::Release(id) => id.clone(),
         }
     }
@@ -106,6 +113,7 @@ pub(crate) enum Source {
     Walkthrough,
     Local,
     Composer,
+    Chief,
 }
 
 impl Source {
@@ -115,6 +123,7 @@ impl Source {
             Self::Walkthrough => "walkthrough",
             Self::Local => "local",
             Self::Composer => "composer",
+            Self::Chief => "chief",
         }
     }
 }
@@ -244,6 +253,86 @@ pub(crate) async fn allows(
             .permissions(actor, org, org, &["manage_org"])
             .await?
             .allows("manage_org")),
+        TargetRef::Conversation(conversation) => {
+            let owner: Option<(Uuid, Option<Uuid>, Uuid)> = sqlx::query_as(
+                "SELECT org_id,project_id,creator_id FROM agent_conversations WHERE id=$1",
+            )
+            .bind(conversation)
+            .fetch_optional(&state.pool)
+            .await?;
+            let Some((conv_org, conv_project, creator_id)) = owner else {
+                return Ok(false);
+            };
+            if conv_org != org || conv_project != Some(project) {
+                return Ok(false);
+            }
+            if actor != creator_id {
+                // Attaching or detaching conversation media stays strictly creator-only.
+                if access != Access::Read {
+                    return Ok(false);
+                }
+                // Only conversations proven shared in an active non-DM Slack channel for the
+                // same org may be read by teammates; private DMs (`D…`) and personal Studio
+                // Web Chief conversations (no `chat_asks` row) remain creator-only.
+                let shared_in_channel: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT 1
+                        FROM chat_asks a
+                        JOIN chat_installs i ON i.id = a.install_id
+                        WHERE a.invocation_id = $1
+                          AND i.org_id = $2
+                          AND i.revoked_at IS NULL
+                          AND i.provider = 'slack'
+                          AND LEFT(a.conversation_id, 1) <> 'D'
+                    )",
+                )
+                .bind(conversation)
+                .bind(org)
+                .fetch_one(&state.pool)
+                .await?;
+                if !shared_in_channel {
+                    return Ok(false);
+                }
+                // Fail closed unless the reader has an active, non-suspended org membership
+                // and `read` permission on the conversation's project.
+                let active_member: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT 1
+                        FROM memberships
+                        WHERE org_id = $1
+                          AND user_id = $2
+                          AND active
+                          AND suspended_at IS NULL
+                    )",
+                )
+                .bind(org)
+                .bind(actor)
+                .fetch_one(&state.pool)
+                .await?;
+                if !active_member {
+                    return Ok(false);
+                }
+                return Ok(state
+                    .authz
+                    .permissions(actor, org, project, &["read"])
+                    .await?
+                    .allows("read"));
+            }
+            let action = match access {
+                Access::Read => "read",
+                Access::Comment => "comment",
+            };
+            Ok(state
+                .authz
+                .permissions(actor, org, *conversation, &[action])
+                .await?
+                .allows(action)
+                && state
+                    .authz
+                    .permissions(actor, org, project, &["read"])
+                    .await?
+                    .allows("read"))
+        }
     }
 }
 
@@ -302,6 +391,7 @@ pub(crate) async fn attach(
     }
     let targets = with_change_thread(state, actor, &item, target).await?;
     let mut tx = state.pool.begin().await?;
+    lock_organization(&mut tx, &[media]).await?;
     let mut made = Vec::with_capacity(targets.len());
     // Take the thread quota lock before the media row, as a direct thread attach does, then restore the requested order.
     for target in targets.iter().rev() {
@@ -322,7 +412,7 @@ pub(crate) async fn attach(
 
 /// `target`, checked for `actor`, and for an Our Git submission its recorded head and,
 /// where `actor` may comment, an attachment to its thread.
-pub(super) async fn with_change_thread(
+pub(crate) async fn with_change_thread(
     state: &AppState,
     actor: Uuid,
     item: &Item,
@@ -367,38 +457,68 @@ pub(super) async fn with_change_thread(
         ));
     }
     let mut targets = vec![];
-    if let TargetRef::Change(change) = &target.target
-        && let Some(submission) = change
+    if let TargetRef::Change(change) = &target.target {
+        if let Some(submission) = change
             .strip_prefix("submission:")
             .and_then(|id| id.parse::<Uuid>().ok())
-    {
-        let recorded: Option<(Uuid, String)> = sqlx::query_as(
-            "SELECT thread_id,head_sha FROM source_submissions WHERE id=$1 AND project_id=$2",
-        )
-        .bind(submission)
-        .bind(item.project)
-        .fetch_optional(&state.pool)
-        .await?;
-        if let Some((thread, head)) = recorded {
-            if target.head_sha.is_none() {
-                target.head_sha = kind::head_sha(&head).ok();
-            }
-            let thread = TargetRef::Thread(thread);
-            if allows(
-                state,
-                actor,
-                item.org,
-                item.project,
-                &thread,
-                Access::Comment,
+        {
+            let recorded: Option<(Uuid, String)> = sqlx::query_as(
+                "SELECT thread_id,head_sha FROM source_submissions WHERE id=$1 AND project_id=$2",
             )
-            .await?
-            {
-                targets.push(Target {
-                    target: thread,
-                    head_sha: None,
-                    ..target.clone()
-                });
+            .bind(submission)
+            .bind(item.project)
+            .fetch_optional(&state.pool)
+            .await?;
+            if let Some((thread, head)) = recorded {
+                if target.head_sha.is_none() {
+                    target.head_sha = kind::head_sha(&head).ok();
+                }
+                let thread = TargetRef::Thread(thread);
+                if allows(
+                    state,
+                    actor,
+                    item.org,
+                    item.project,
+                    &thread,
+                    Access::Comment,
+                )
+                .await?
+                {
+                    targets.push(Target {
+                        target: thread,
+                        head_sha: None,
+                        ..target.clone()
+                    });
+                }
+            }
+        } else if let Some((provider, repo_id, change_id)) = external_change_key(change) {
+            let recorded: Option<Uuid> = sqlx::query_scalar(
+                "SELECT thread_id FROM thread_external_changes WHERE project_id=$1 AND provider=$2 AND external_repository_id=$3 AND external_change_id=$4",
+            )
+            .bind(item.project)
+            .bind(provider)
+            .bind(repo_id)
+            .bind(change_id)
+            .fetch_optional(&state.pool)
+            .await?;
+            if let Some(thread) = recorded {
+                let thread = TargetRef::Thread(thread);
+                if allows(
+                    state,
+                    actor,
+                    item.org,
+                    item.project,
+                    &thread,
+                    Access::Comment,
+                )
+                .await?
+                {
+                    targets.push(Target {
+                        target: thread,
+                        head_sha: None,
+                        ..target.clone()
+                    });
+                }
             }
         }
     }
@@ -406,9 +526,22 @@ pub(super) async fn with_change_thread(
     Ok(targets)
 }
 
+/// Parses an external change id (`<provider>:<repositoryId>:<changeId>`) when its provider is
+/// an external Git host.
+fn external_change_key(change: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = change.split(':');
+    let (Some(provider), Some(repo), Some(number), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    (provider == "github" && !repo.is_empty() && !number.is_empty())
+        .then_some((provider, repo, number))
+}
+
 /// Inserts the attachment (or returns the live one) inside `conn`'s transaction. A thread
 /// keeps at most [`kind::THREAD_ITEMS`] live items and [`kind::THREAD_BYTES`] bytes.
-pub(super) async fn attach_in_tx(
+pub(crate) async fn attach_in_tx(
     conn: &mut PgConnection,
     item: &Item,
     actor: Uuid,
@@ -430,6 +563,24 @@ pub(super) async fn attach_in_tx(
         if items >= kind::THREAD_ITEMS || bytes + item.size > kind::THREAD_BYTES {
             return Err(AppError::Invalid(
                 "This thread holds its limit of 500 media items or 2 GiB. Remove an item from the thread first.".into(),
+            ));
+        }
+    }
+    if let TargetRef::Conversation(conversation) = &target.target {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(format!("media-conversation:{conversation}"))
+            .execute(&mut *conn)
+            .await?;
+        let items: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM media_attachments a JOIN media m ON m.id=a.media_id WHERE a.target_kind='conversation' AND a.target_id=$1 AND a.removed_at IS NULL AND m.state<>'deleted' AND m.id<>$2",
+        )
+        .bind(&id)
+        .bind(item.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if items >= super::chief::CONVERSATION_ITEMS {
+            return Err(AppError::Invalid(
+                "This conversation holds its limit of 20 prototypes. Start a new conversation to create more.".into(),
             ));
         }
     }
@@ -465,6 +616,9 @@ pub(super) async fn attach_in_tx(
     .bind(actor)
     .fetch_optional(&mut *conn)
     .await?;
+    if inserted.is_some() && item.state == State::Ready {
+        super::layout::changed(conn, &[item.id]).await?;
+    }
     let row = match inserted {
         Some(row) => row,
         None => sqlx::query(&format!(
@@ -497,6 +651,82 @@ pub(crate) struct Detached {
     /// The item lost its last attachment: it is deleted now, every link to it stops working,
     /// and the sweeper deletes its stored files within 24 hours.
     pub(crate) media_deleted: bool,
+}
+
+/// Locks the organization row of each of `ids` as a foreign key check does (`FOR KEY SHARE`),
+/// before the transaction locks a media row, a thread's media quota or a project's clock.
+///
+/// A second update of a media row in one transaction checks its organization again, which
+/// waits for a guarded change (`check_in_tx`, `FOR UPDATE`). A guarded change may itself attach
+/// or detach media, so every writer takes the organization first and neither waits for the
+/// other's later locks.
+pub(super) async fn lock_organization(conn: &mut PgConnection, ids: &[Uuid]) -> AppResult<()> {
+    sqlx::query("SELECT 1 FROM organizations WHERE id IN (SELECT org_id FROM media WHERE id=ANY($1)) ORDER BY id FOR KEY SHARE")
+        .bind(ids)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Removes `media`'s live attachments, or only `attachment`, and deletes the item when none is
+/// left. Returns what it was detached from.
+async fn remove(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    media: Uuid,
+    attachment: Option<Uuid>,
+) -> AppResult<Vec<TargetRef>> {
+    lock_organization(conn, &[media]).await?;
+    // Lock separately so the next statement sees attachments committed while this one waits.
+    sqlx::query("SELECT state FROM media WHERE id=$1 FOR UPDATE")
+        .bind(media)
+        .execute(&mut *conn)
+        .await?;
+    let removed: Vec<(String, String)> = sqlx::query_as(
+        "UPDATE media_attachments SET removed_at=now(),removed_by=$2 WHERE media_id=$1 AND ($3::uuid IS NULL OR id=$3) AND removed_at IS NULL RETURNING target_kind,target_id",
+    )
+    .bind(media)
+    .bind(actor)
+    .bind(attachment)
+    .fetch_all(&mut *conn)
+    .await?;
+    let deleted = sqlx::query(
+        "UPDATE media SET state='deleted',deleted_at=now(),expires_at=NULL WHERE id=$1 AND state<>'deleted' AND NOT EXISTS(SELECT 1 FROM media_attachments WHERE media_id=$1 AND removed_at IS NULL)",
+    )
+    .bind(media)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        > 0;
+    super::layout::changed(conn, &[media]).await?;
+    if deleted {
+        tracing::info!(%media, "A media item loses its last attachment and is deleted");
+    }
+    Ok(removed
+        .iter()
+        .filter_map(|(kind, id)| TargetRef::from_parts(kind, id))
+        .collect())
+}
+
+/// Detaches `media` from everything inside `conn`'s transaction, which deletes it, for a
+/// caller that replaces it and has checked `actor`'s access. A [`detach`] here would run on a
+/// second connection and wait for the locks this transaction holds. Once committed, the caller
+/// passes what this returns to [`after_detach`].
+pub(crate) async fn detach_all_in_tx(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    media: Uuid,
+) -> AppResult<Vec<TargetRef>> {
+    remove(conn, actor, media, None).await
+}
+
+/// Follows a committed detach of `media` from `targets`: a copy of it in Slack goes too.
+pub(crate) fn after_detach(state: &AppState, media: Uuid, targets: &[TargetRef]) {
+    for target in targets {
+        if let TargetRef::Thread(thread) = target {
+            crate::chat::thread_list::spawn_media_cleanup(state, *thread, media);
+        }
+    }
 }
 
 /// Removes one attachment, for the item's uploader or anyone who may comment on the
@@ -534,36 +764,13 @@ pub(crate) async fn detach(state: &AppState, actor: Uuid, attachment: Uuid) -> A
         );
     }
     let mut tx = state.pool.begin().await?;
-    sqlx::query("SELECT state FROM media WHERE id=$1 FOR UPDATE")
-        .bind(media)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "UPDATE media_attachments SET removed_at=now(),removed_by=$2 WHERE id=$1 AND removed_at IS NULL",
-    )
-    .bind(attachment)
-    .bind(actor)
-    .execute(&mut *tx)
-    .await?;
-    let deleted = sqlx::query(
-        "UPDATE media SET state='deleted',deleted_at=now(),expires_at=NULL WHERE id=$1 AND state<>'deleted' AND NOT EXISTS(SELECT 1 FROM media_attachments WHERE media_id=$1 AND removed_at IS NULL)",
-    )
-    .bind(media)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        > 0;
+    remove(&mut tx, actor, media, Some(attachment)).await?;
     let gone: bool = sqlx::query_scalar("SELECT state='deleted' FROM media WHERE id=$1")
         .bind(media)
         .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
-    if deleted {
-        tracing::info!(%media, "A media item lost its last attachment and was deleted");
-    }
-    if let TargetRef::Thread(thread_id) = target {
-        crate::chat::thread_list::spawn_media_cleanup(state, thread_id, media);
-    }
+    after_detach(state, media, &[target]);
     Ok(Detached {
         attachment_id: attachment,
         media_id: media,

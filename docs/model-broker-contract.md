@@ -2,7 +2,98 @@
 
 The trusted broker in team systems is the only hosted component that exchanges Google identities for provider credentials. Dashboard backends and tenant Systems call it with current Studio authority. Sandbox guests receive neither its service credentials nor cloud or provider credentials. Guest model tools require a separate, bounded runtime-issued capability; direct guest access is not enabled by this implementation.
 
-A Google issuer registration is reusable across Google Cloud projects. Platform inference uses the broker's dedicated Google service account. Customer-funded API connections require a tenant-specific Google identity and an exact, operator-enrolled provider binding. The broker may generate an ID token for that enrolled identity through IAM Credentials; its Google principal needs only the exact target identity-token permission. Wildcard impersonation and guest metadata access are prohibited.
+A Google issuer registration is reusable across Google Cloud projects. Platform inference uses the broker's dedicated Google service account. Customer-funded federated API connections require a tenant-specific Google identity and an exact, operator-enrolled provider binding. The broker may generate an ID token for that enrolled identity through IAM Credentials; its Google principal needs only the exact target identity-token permission. Wildcard impersonation and guest metadata access are prohibited. Customer OpenAI-compatible endpoints use their own API key and the address restrictions below.
+
+## OpenAI-compatible endpoints
+
+Studio stores the endpoint, `transport` (`chat` by default, or `responses`) and an
+optional comma-separated `models` allowlist on the existing provider connection.
+The key remains in its OpenShell provider profile. Selection metadata is not added
+to the profile recipe, so existing sandbox-access versions accept the same profile.
+Settings filters hosted compatible connections and the connection offer unless
+`STUDIO_OPENAI_COMPATIBLE_ENDPOINTS=1`, credential export is configured and the
+broker advertises both transports. The operator switch is a complete-runtime
+rollout assertion; it must stay off until Studio, the agent and broker expansions
+are published. Its prerequisites are `agent-harness` 5, `studio-agent-api` 33,
+`studio-model-access` 3 and `model-broker-api` 4. The later oss-sre change owns
+that assertion and outbound policy. Consumer level moves and activation follow
+provider publication; this expansion leaves current consumer levels unchanged.
+Direct installations retain existing Chat Completions connections; the new
+Responses choice is hidden until the same operator switch is enabled.
+
+Studio's model-selection expansion accepts `endpointCapable` and returns optional
+`transport`. An agent without that capability cannot receive hosted endpoints or
+Responses selections. The broker's claim expansion accepts `endpoint_capable`;
+only that broker receives `provider_endpoint` with the existing `provider_credential`. An old broker
+claiming an endpoint is refused before its permit is consumed. Fixed-provider
+claims and selections retain their existing shape.
+
+The agent gives OpenAI a digest of the signed-in person as `safety_identifier`, and
+leaves it out for a compatible endpoint, which may refuse a field it does not know. An
+older agent sends it as `safetyIdentifier` on every `openai` call; the broker renames it
+for OpenAI and removes it for an endpoint, so the field never refuses a call.
+
+Each Responses call carries the whole conversation. For a compatible endpoint the broker
+completes the earlier items that a strict server cannot read: the model's own text gets
+`"type":"message"`, and reasoning from a server that encrypts none goes back as `content`
+instead of `summary`. OpenAI's own requests keep their exact bytes.
+
+Compatible endpoints reuse the same credential relay as selected OpenRouter and
+Anthropic providers: Studio resolves `OPENAI_API_KEY` through the installation's
+credential source and passes it to the broker as `provider_credential`.
+Standalone keeps `STUDIO_PROVIDER_CREDENTIALS_CONFIG` and its existing `Primary`
+source unchanged.
+
+Hosted operators set `STUDIO_PROVIDER_CREDENTIALS_SOURCE=sandbox-access` only after
+publishing sandbox-access's `sandbox-access-provider-credentials` level 1 expansion.
+The source uses Studio's existing sandbox-access URL, CA and tenant service identity;
+it never receives the shared gateway's operator certificate. This opt-in expansion
+leaves default consumers unchanged. SRE owns tenant activation after provider rollout.
+
+`POST /v1/provider-credentials` accepts exactly `{"provider":"system-provider-<32 hex digits>",
+"key":"OPENROUTER_API_KEY"}`. Other supported keys are `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY` and `TUARA_API_KEY`. Sandbox access verifies the bearer identity,
+requires the enrolled Studio role, and derives the workspace from its live enrollment;
+the request cannot select a tenant or workspace. It reads only that key through the
+primary gateway's credential export, asking for 300 seconds of remaining life.
+The response is `{"value":"<credential>"}` with `Cache-Control: no-store`.
+Credential errors carry fixed codes, never values or upstream error text.
+
+Studio retains its existing connection authorization before and after export and its
+bounded claim timeout. HTTP connections and identity tokens are reused; provider key
+values are never cached. Rotation/deletion is checked on the next admitted call.
+Saved OpenRouter Decisions keys and compatible model discovery use the same source.
+The broker's existing claim contract and credential handling remain unchanged.
+
+An operator-enrolled connection may replace `federation` or `google` with
+`endpoint: {"base_url":"https://models.example/v1","api_key_file":"/run/models/key","transport":"chat"}`.
+Exactly one credential source is required. `transport` is `chat` or `responses`;
+the connection's existing `models` list remains an exact allowlist. The key file
+has the same private-file requirements and reload behavior as authority files.
+Endpoint connections are customer-funded: their usage settles in Studio, and
+the broker creates no platform inference charge.
+
+`GET` or `POST /capabilities`, authenticated with the enrolled Studio authority,
+advertises `openaiCompatible.transports` and `publicAddressesOnly`. The same
+authority may `POST /endpoints/models` with `base_url` and `api_key`; the broker
+returns up to 500 model IDs from the endpoint's `/models`, with an eight-second
+deadline and a one-MiB response limit. No key is returned.
+
+For a selected connection, a new caller marks its Responses request with
+`x-model-endpoint-capable: 1`; Chat Completions uses `/openai/v1/chat/completions`.
+The broker then advertises `endpoint_capable` on its Studio claim. Only that
+authenticated claim may return `provider_endpoint` beside `provider_credential`;
+request bodies cannot choose an upstream. Ordinary fixed-provider calls retain
+the prior claim shape for older Studio releases.
+
+Every endpoint request requires HTTPS, resolves DNS once, refuses any non-public
+answer, and pins the admitted addresses into a fresh client. Redirects and ambient
+proxies are disabled. Private, metadata, loopback, special-use and translation
+addresses are refused. The top-level operator setting `allow_loopback_endpoints`
+defaults to false and permits local model servers only for a local installation;
+hosted tenant configuration must leave it false. A tenant entry or a claim cannot
+enable it. Studio must expose this feature only after the broker, agent and
+credential path support it; hosted publication follows in the separate installation change.
 
 ## Tenant enrollment
 
@@ -45,9 +136,31 @@ A connection names exactly one credential source, `federation` or `google`. The 
 
 Claude federation uses the existing reusable library's `anthropic` provider shape: `organization_id`, `federation_rule_id`, `service_account_id`, and `workspace_id`. Customer ownership is `{"kind":"tenant","tenant":"example-tenant"}` with that tenant's dedicated Google subject/email. A customer identity cannot be shared across tenants or equal the platform identity.
 
-For a brokered platform Vertex binding (`STUDIO_VERTEX_TRANSPORT=broker`), Studio creates the connection row itself at the organization's first model call, with the derived id in [Native Vertex model access](native-vertex-models.md#hosted-and-self-hosted-installations), and nothing enrolls it; a hosted production or release-test broker entry carries that id at revision 1. An enrolled connection belongs to Studio's `STUDIO_MODEL_*` mode ([Studio model admission](model-studio-admission.md#operator-configuration)), which production runs until the switch to the derived binding (oss-sre `model-broker/README.md`, "Install order", step 4); after the switch nothing sets that mode. Whoever enrolls one must verify real exchange and inference, attest the matching Studio connection UUID/revision through `/internal/models/connections/enroll`, and mount the exact reviewed configuration. Nothing calls that route outside Studio's own tests. For every instance the platform job (oss-sre's tenant sync) renders, the broker's entry holds only that instance's derived Vertex connection, so the broker serves such an instance no Claude or OpenAI connection; an entry the job cannot render is kept as it was written. `verified:true` is an operator attestation, not a runtime self-check. Parent release/deployment gates must prevent unverified enrollment. Updating or revoking a Studio connection changes its revision; mismatched broker configuration denies access until reconciled. The broker loads a changed configuration without a restart (below), so a provisioner that rewrites the files the broker reads interrupts no tenant. A provisioner that restarts the broker after a change, as `scripts/release_tenant_setup.py` does, still works: the restart loads the file as at start, and ends the calls in progress as any restart does.
+Hosted instances run on AWS, where the default is Particle-1 through OpenRouter: the tenant manager applies `hosted_model_provider=openrouter`, the blueprint gives Studio `STUDIO_OPENROUTER_BINDING_JSON` with `STUDIO_MODEL_*`, and every call goes through `POST /openrouter/v1/chat/completions` below. Such an instance has no Vertex binding and asks for no Vertex session. An instance whose blueprint applies `hosted_model_provider=bedrock` works the same way with `STUDIO_BEDROCK_BINDING_JSON`. Studio takes exactly one of these bindings, and none of them beside a Vertex binding (`apps/studio/server/src/model_access/platform.rs`); it derives the connection's id as below, for the binding's own provider.
+
+The brokered platform Vertex binding is for an instance whose blueprint applies `hosted_model_provider=vertex`, and for the self-hosted profile. For it (`STUDIO_VERTEX_TRANSPORT=broker`), Studio creates the connection row itself at the organization's first model call, with the derived id in [Native Vertex model access](native-vertex-models.md#hosted-and-self-hosted-installations), and nothing enrolls it; a hosted production or release-test broker entry carries that id at revision 1. An enrolled connection belongs to Studio's `STUDIO_MODEL_*` mode without one of these bindings ([Studio model admission](model-studio-admission.md#operator-configuration)); the hosted blueprint always sets a binding beside it. Whoever enrolls one must verify real exchange and inference, attest the matching Studio connection UUID/revision through `/internal/models/connections/enroll`, and mount the exact reviewed configuration. Nothing calls that route outside Studio's own tests. For every instance the platform job (oss-sre's tenant sync) renders, the broker's entry holds only that instance's derived platform connection, so the broker serves such an instance no operator-enrolled connection; an entry the job cannot render is kept as it was written. `verified:true` is an operator attestation, not a runtime self-check. Parent release/deployment gates must prevent unverified enrollment. Updating or revoking a Studio connection changes its revision; mismatched broker configuration denies access until reconciled. The broker loads a changed configuration without a restart (below), so a provisioner that rewrites the files the broker reads interrupts no tenant. A provisioner that restarts the broker after a change, as `scripts/release_tenant_setup.py` does, still works: the restart loads the file as at start, and ends the calls in progress as any restart does.
 
 The tenant System ingress credential and broker-to-Studio authority credential are distinct random secrets. Only the trusted broker and owning Studio receive the latter. Rotate them independently through the runtime secret store. Secret files and the configuration must have no group/other permissions. Materialize projected Kubernetes Secret files as private regular files in a memory-backed volume before startup, and keep those copies current for a reload to see a change; final symlink paths are rejected. Replace each file whole, by rename: write a temporary file in the same directory, then rename it over the old one, as the tenant sync's materializer and Standalone's writer do. A file rewritten in place (truncated, then written) is not supported: a read that overlaps the rewrite can join the start of one version to the rest of the next, and such a join can still be valid JSON. The broker's own private directories (its runtime files and its outbox directories, mode 0700, written only by the broker, the copy step and the tenant sync) are trusted: anyone who can write inside them already holds every instance's credentials, so the broker does not defend against such a writer. Do not change those directories under a running broker: replacing an outbox directory by a symlink, or putting anything but the broker's own receipt files inside one, is not detected (below).
+
+### Share of one tenant
+
+One tenant may run 50 calls at once and start 1,000 a minute, across all routes. A call over
+either gets 429 and no other tenant waits for it. Two optional top-level fields lower both
+numbers for every tenant:
+
+```json
+{ "calls_at_once": 20, "calls_per_minute": 400, "tenants": [] }
+```
+
+- `calls_at_once` is 1 to 50, `calls_per_minute` 1 to 1,000. Any other value refuses the whole
+  file. A higher number needs a new load test (`packages/model-broker/tests/share_load.rs`)
+  and a release.
+- They apply with the next reload, within 5 seconds and without a restart. Calls that already
+  run go on, and count against the new number.
+- A broker from before these fields refuses a file that has them. Add them only after the
+  broker that reads them is out, and remove them before you go back to an older one.
+
+They protect the broker. They are for the people who run it, not a setting in Hamster.
 
 ### Configuration reload
 
@@ -112,10 +225,13 @@ Successful reservation retains the existing response shape and adds a real opaqu
 {
   "callId":"uuid", "callPermit":"<opaque secret>",
   "connectionId":"uuid", "connectionRevision":1,
+  "personalConnection":false, "personalModel":false,
   "outputTokens":4096, "outputBytes":65536,
   "policy":{"kind":"bounded_calls","deadlineUnixMs":123,"maxInputBytes":65536,"maxOutputBytes":65536}
 }
 ```
+
+`personalConnection` says the connection is a person's own, and `personalModel` that their own default chose the model. The agent reads both only to name whose provider failed; an earlier Studio sends neither.
 
 `policy.maxInputBytes` is the call's input reservation, the request's own `inputBytes`; it is not a ceiling. The claim may raise the reservation to the measured wire size when the conversation and the instance have room, and refuses with 403 otherwise. The lease's `max_input_bytes` is the bound the broker enforces. The refusal is 403 like every other refused claim: the broker answers any claim Studio refuses (other than 502-504) with its own 403 and no lease, so nothing is sent or settled, and a 409 would reach the agent the same way.
 
@@ -153,17 +269,25 @@ Studio consumes the permit atomically and records the wire digest. This digest i
 }
 ```
 
-Broker requires exact enrolled connection UUID/revision, provider, model allowlist, tenant, nonempty scope, and finite limits. Hard pilot maxima are 2 MiB request bytes, 16 MiB response bytes, 64,000 output tokens, 30 minutes per call, four concurrent calls per tenant, and 60 admitted attempts per tenant per minute. Incoming headers and internal credentials are stripped. Upstream provider auth is created inside the broker. One provider 401 refresh is allowed internally; other uncertain upstream sends are not retried.
+Broker requires exact enrolled connection UUID/revision, provider, model allowlist, tenant, nonempty scope, and finite limits. Hard pilot maxima are 2 MiB request bytes, 16 MiB response bytes, 64,000 output tokens, 30 minutes per call, 50 calls at once per tenant, and 1,000 admitted attempts per tenant per minute. Operators can lower the last two without a release ([Share of one tenant](#share-of-one-tenant)). Incoming headers and internal credentials are stripped. Upstream provider auth is created inside the broker. One provider 401 refresh is allowed internally; other uncertain upstream sends are not retried.
 
-A send the provider may have received without a response the broker can relay (a failure or cancellation after the connection was made, or a success without an event stream) gets 502 with the error type `model_relay_outcome_unknown` and settles `unknown`. The native client reports that call to Adam's harness as a failed call whose effect is `unknown`. Neither its wait nor the harness retry sends the same call again on its permit; the harness reissues the step as a new call with a new reservation (see [An outcome-unknown call is reissued](#an-outcome-unknown-call-is-reissued)). A provider error status (an overload, a 5xx), or a request that never left (no provider credential, not buildable, no connection), gets a plain 502 (`model_broker_error`) and settles `failed`; the harness may retry it with a fresh permit.
+A send the provider may have received without a response the broker can relay (a failure or cancellation after the connection was made, or a success without an event stream) gets 502 with the error type `model_relay_outcome_unknown` and settles `unknown`. The native client reports that call to Adam's harness as a failed call whose effect is `unknown`. Neither its wait nor the harness retry sends the same call again on its permit; the harness reissues the step as a new call with a new reservation (see [An outcome-unknown call is reissued](#an-outcome-unknown-call-is-reissued)). A provider error status (an overload, a 5xx), or a request that never left (no provider credential, not buildable, no connection), gets a plain 502 (`model_broker_error`) and settles `failed`; the harness may retry it with a fresh permit. Level 6 adds `error.class`: `credit` (provider 402, direct OpenAI's `insufficient_quota`, or direct Anthropic's 400 for a credit balance that is too low), `key` (401, or 403 except from OpenRouter, whose 403 refuses one request and is `other`), `busy` (a rate limit), `provider` (5xx or timeout), `model_not_found`, or `other`. The broker's own billing refusal stays HTTP 402 with `error.class` `billing`. An old client ignores `class` and keeps today's generic sentence. A new client does not retry a long-lasting class (`credit`, `key`, `model_not_found`).
 
-A provider rate limit, a 429 or a 503 with `Retry-After`, gets a 429 typed `model_provider_rate_limited` and settles `failed`. When the provider sent `Retry-After` (seconds or an HTTP date), the body carries the wait as `error.retryAfterMs` and the broker sends its own `Retry-After`, rounded up to whole seconds; the body is what crosses the owner's relay. The native client is the one layer that waits it out, reserving a fresh permit for each new send: it waits as long as the provider asked, and without a hint it draws each wait from zero up to a ceiling that starts at 2 seconds, doubles and stops at 45 seconds. It waits at most 120 seconds in total and at most 8 times. A wait that does not fit fails the call at once. When the budget is used up the call fails as one that did not run, effect `none` and not retryable ("The model provider is rate limiting calls, so the model call did not run. Try again in a few minutes."), so the harness neither retries nor reissues it. The broker's own 429 (the tenant's 4 calls at once or 60 a minute) is waited out the same way, with its own message. This follows OpenRouter's guidance: honour `Retry-After` and otherwise back off exponentially ([errors](https://openrouter.ai/docs/api-reference/errors), [limits](https://openrouter.ai/docs/api-reference/limits)). A client from before this treats the 429 as it treated the 502: a provider error the harness retries.
+A provider rate limit gets a 429 typed `model_provider_rate_limited` and settles `failed`: a 429 (except direct OpenAI's `insufficient_quota`, which no wait clears), a 503 that sent `Retry-After`, or a 402 that sent `Retry-After` or is OpenRouter's `openrouter_in_flight_budget`. Rate-limit headers alone never make a 402 or a 503 a rate limit, so a 402 for credit used up stays a provider error. The wait is the provider's `Retry-After` (seconds or an HTTP date), else the `X-RateLimit-Reset` of a limit whose `X-RateLimit-Remaining` is 0 or absent (OpenRouter's own limits send these without `Retry-After`). The wait is cut to 121 seconds, just over the native client's whole budget of 120, so a reset further away fails the call at once instead of waiting two minutes first. When there is one, the body carries it as `error.retryAfterMs` and the broker sends its own `Retry-After`, rounded up to whole seconds; the body is what crosses the owner's relay. The broker adds no wait of its own. On each provider error it logs the status, the provider's error code and name, the rate-limit headers, and, for a rate limit from a named provider, the provider's message cut to 160 plain characters with any `Bearer` token, `sk-`, `sk_live_` or `AIza` key and `key=` or `token=` value masked, plus whether it is OpenRouter's new-account limit. The native client is the one layer that waits it out, reserving a fresh permit for each new send: it waits as long as the provider asked, and without a hint it draws each wait from the upper half of a ceiling that starts at 4 seconds, doubles and stops at 45 seconds. It waits at most 120 seconds in total and at most 8 times. A wait that does not fit fails the call at once. When the budget is used up the turn fails with `personFacingReason` `team_model_busy`, not retryable for the harness, so it neither retries nor reissues it; Studio tells the person the team's model is busy right now ([model admission](model-studio-admission.md)). The broker's own 429 (the tenant's 50 calls at once or 1,000 a minute, each refusal logged at info) is waited out the same way and fails with `team_model_calls_full`. So is its 429 of class `credit_held` (calls that still run hold the rest of the credit), which fails with `installation_credit_held`. This follows OpenRouter's guidance: honour `Retry-After` and otherwise back off exponentially ([errors](https://openrouter.ai/docs/api-reference/errors), [limits](https://openrouter.ai/docs/api-reference/limits)). A client from before this treats the 429 as it treated the 502: a provider error the harness retries.
 
 Every admitted call ends with one `model_call` line at info level: `call_id`, `provider`, `model`, `outcome`, `error`, the provider's `status`, `generation_id`, `trace_id` (the trace id of the `traceparent` sent upstream), `retry_after_ms` and `elapsed_ms`. The inference span carries the same id as `gen_ai.response.id`, with `http.response.status_code` and `http.response.retry_after_ms`. The generation id is OpenRouter's `X-Generation-Id` header, or else the `id` of the first stream chunk or of the error body ([streaming](https://openrouter.ai/docs/api-reference/streaming)); for other providers it is the response or message id. It is the id OpenRouter's support and its [generation endpoint](https://openrouter.ai/docs/api-reference/get-a-generation) take. A provider error status also writes a `provider_error` warning with the status, the provider's error code (`error.metadata.provider_code` or `error_type`, never the message) and the trace id. Ids and codes are recorded only when they are 1 to 128 letters, digits, `-`, `_`, `.` or `:`.
 
 A connection that breaks before response headers follows the same split as the relay owner's `is_connect`. Once the native client's connection to the broker (or to the sandbox relay) was made, the broker may have the call, so the client reports it as outcome unknown. If the connection was never made, nothing was sent, and the client waits it out with a fresh permit like a 503. Adam reports both as one network error, so each call uses its own client, which records whether its connection was made. The cost is that broker connections are not pooled: each hosted call opens its own connection and TLS session.
 
-After response headers the same rule holds for the body. A failure the provider reports in its own event (`error`, `response.failed`, or a Google `error` that is not null) is relayed as written, the body ends cleanly, and the call settles `failed`; the client classifies it as the provider reported it, so the harness may retry an overload. An OpenAI `response.incomplete` (the output-token limit or a content filter) is not a failure: like `response.completed`, a Google `MAX_TOKENS` or an Anthropic `message_stop`, it is a terminal receipt. The body ends cleanly, the call settles `completed` with the usage the provider billed, and the client reads it as a finish with a length or content-filter reason, not as an error. Every other Google `finishReason` is a terminal receipt too, because the client reads any non-empty one as a finish: `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` and `IMAGE_SAFETY` as a content filter, `MALFORMED_FUNCTION_CALL` as an error finish, any other as `Other`. So is a prompt Google blocked before any candidate (`promptFeedback.blockReason`). Google leaves out `candidatesTokenCount` when it generated nothing; the broker reads it as zero only when `totalTokenCount` proves it, so a blocked prompt settles `completed` with its billed input. Adam's own Google receipt still requires the count, so the client records no verified usage for such a call, though it reads it as a finish. Any other unfinished body (the upstream breaks or ends without a terminal receipt, an output overrun, revocation, the deadline) is interrupted with a body error and settles `unknown`, `failed` or `cancelled`. The native client cannot tell that from a dropped connection, so it reports the call as outcome unknown, and the harness reissues the step.
+After response headers the same rule holds for the body. A failure the provider reports in its own event (`error`, `response.failed`, or a Google `error` that is not null) is relayed as written, the body ends cleanly, and the call settles `failed`; the client classifies it as the provider reported it, so the harness may retry an overload. An OpenAI `response.incomplete` (the output-token limit or a content filter) is not a failure: like `response.completed`, a Google `MAX_TOKENS` or an Anthropic `message_stop`, it is a terminal receipt. The body ends cleanly, the call settles `completed` with the usage the provider billed, and the client reads it as a finish with a length or content-filter reason, not as an error. Every other Google `finishReason` is a terminal receipt too, because the client reads any non-empty one as a finish: `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` and `IMAGE_SAFETY` as a content filter, `MALFORMED_FUNCTION_CALL` as an error finish, any other as `Other`. So is a prompt Google blocked before any candidate (`promptFeedback.blockReason`). Google leaves out `candidatesTokenCount` when it generated nothing; the broker reads it as zero only when `totalTokenCount` proves it, so a blocked prompt settles `completed` with its billed input. Adam's own Google receipt still requires the count, so the client records no verified usage for such a call, though it reads it as a finish. Any other unfinished body (the upstream breaks or ends without a terminal receipt, revocation, the deadline) is interrupted with a body error and settles `unknown`, `failed` or `cancelled`. The native client cannot tell that from a dropped connection, so it reports the call as outcome unknown, and the harness reissues the step.
+
+### A reply that reaches a limit
+
+`max_output_bytes` limits what the model writes: its text, its reasoning (once, also when OpenRouter sends it under two names) and the names and arguments of its tool calls. The provider's framing does not count. The raw stream has a separate ceiling the broker works out from the lease, 1 MiB plus 1,024 bytes for each output token, which only a provider that sends events without content reaches. The broker checks both after each whole event, wherever the network split it.
+
+When a reply crosses either limit, the broker relays the event that crossed it and then ends the body the way that provider ends a reply at its output limit: `finish_reason: "length"` and `[DONE]`, `stop_reason: "max_tokens"` and `message_stop`, `response.incomplete` with `max_output_tokens`, or `finishReason: "MAX_TOKENS"`. A tool call the stream had started is closed with a sentence in place of the rest of its arguments. The sentence is not JSON, so no client runs the call, and the model reads why. In a chat stream this holds for every call of the reply, because the stream does not say which calls are complete. The call settles `failed` with the bytes written and no token counts, and `output_budget_exceeded` as its error. Because the client reads a finished reply, it keeps the text and nothing is sent again. This needs no newer client: each one already reads these endings. A client beside an older broker still gets an interrupted body for an overrun and reports the call as outcome unknown.
+
+The agent treats a length finish the same whoever ended the reply. Under a reply that stopped in its text it adds one sentence for the person, and it refuses a tool call that was cut before its first argument, which would otherwise read as a call without input.
 
 Hosted Google long decode is not supported. A `CONTINUATION` finish settles that part `completed` with its usage like any other finish. The client then asks for the rest by sending the request again with a `continuationToken`, on the permit the first part already spent. The broker's Google policy admits no `continuationToken`, so it refuses that request with 400 before any claim, and neither Studio nor the provider sees it. The native client reports that call with the effect `done`: the provider finished and billed the first part, and only its reply cannot be used. The harness never makes a call again that was done, so it is not reissued and the first part is paid for once: a conversation parks the turn, and a task run fails with the failure as its output. The broker relays that billed first part in full, but the native client fails the call on the continuation error, so the turn or task stops with only that error; the first part's text may already have streamed as message deltas but is never kept in the conversation or the task result.
 
@@ -196,7 +320,21 @@ Ids and addresses are escaped and cut after 64 characters, as in `tenant_skipped
 
 These failures before any send do not end a session. The client waits out the 503 as above. When that wait runs out, and for the 403, a conversation parks the turn and a task run fails with the failure as its output. The harness does not reissue either, and Adam's durable step retry does not run the step again: the client already waited for a Studio that restarts, and a refused call would be refused the same way. A reservation for the same request (the same request hash) from the same session replaces that session's earlier unclaimed reservation for it when that reservation has more than 60 seconds left, and takes over its expiry, so an attempt of the client's wait adds no call count and never extends the hold. Otherwise the earlier reservation is not replaced: it keeps its call count and holds no more bytes, and the new one gets a fresh 110 seconds. A permit that is never claimed is never settled but expires on its own: it holds bytes only until its expiry (at most 110 seconds after it was issued) or its deadline, whichever is first, and uses one call count until it is replaced or its window ends. A lease Studio claimed but nothing settled charges its actual wire input and holds output bytes only until its deadline. A lease settled `failed` with no output byte (every refusal in this section after the claim) counts nothing: no call, no input and no output. All of this is in `apps/studio/server/src/model_access/permits.rs`: `permit_expires_at` on issue, the replacement in `reserve_owned`, `wire_input_bytes` on claim, and the usage query.
 
-A platform-funded call then reserves payment with the billing authority. An unreachable billing authority (no connection, or a 502-504) also gets 503; a refusal or a late reply gets 402. Either way the claimed lease settles as failed with no output byte, which counts nothing, and nothing is sent upstream.
+A platform-funded call then reserves payment with the billing authority. Its answer decides what the caller gets:
+
+| Billing answers | The broker answers | Why |
+|---|---|---|
+| 402, or 409 with the code `no_credit` | 402, class `billing` | The person is told to add credit. |
+| 409 with the code `credit_held` | 429, class `credit_held` | Model calls that still run hold the credit. It is free again when they end, so the client waits as for a full share, then fails the call as `installation_credit_held`. |
+| 409 without a code whose `error` starts with "Add funds" | 429, class `credit_held`, while another call of the tenant holds credit, otherwise 402, class `billing` | An account site from before the codes does not say which of the two it is. |
+| Any other 409, for example a reservation number it already has; 401, 404, 408, 429 | 503 | A fault of ours, not of the customer. The next try has a new number. |
+| 403 with the code `billing_ended` | 403, class `billing_ended` | Billing has ended for an instance that still runs, and credit does not help. The client fails the call as `installation_billing_ended`. |
+| Any other 4xx | 403 | The same call is refused again. |
+| No connection, a late reply, a 5xx | 503 | The authority failed. |
+
+Only the body of a 409 or a 403 is read, for at most one second and 16 KiB, and nothing of it is passed on; without a readable code or text it is "any other" one. Either way the claimed lease settles as failed with no output byte, which counts nothing, and nothing is sent upstream.
+
+A platform-funded call that ends without verified terminal usage, for whatever reason, is not charged. The broker posts `{"resourceId":"<tenant>","reservationId":"<call id>"}` to `/api/internal/billing/reservations/release` of the same billing authority, through the billing outbox below, and the authority frees the credit it holds for the call. A release the authority refuses (a 4xx other than 401, 408 and 429, which say nothing about the release and leave it pending) is logged once and not sent again: it would be refused the same way, and the authority frees that hold itself, as below. A late reply to the reservation can hide a hold, and so can a proxy's 408, so a call refused for that reason is released too. A broker that dies with a call sends nothing; the authority releases such a hold itself once the call's 30 minutes are over.
 
 Only on the direct transport is a late reservation not waited out: there the client's 75-second timeout already outlasts the 45-second wait. On the relay transport the host relay turns its own 30-second upstream timeout into 503 (`apps/agent/src/sandbox_owner/relay.rs`), and the guest relay answers 504 after 40 seconds with no reply (`apps/agent/src/system_relay.rs`). Neither can tell "not taken" from "taken, reply late", so a relayed late reservation is waited out and reserved again. That adds no call while the unclaimed permit has more than 60 seconds left: the next attempt sends the same request hash, which replaces it, as above. An attempt adds a call when its replacement runs, after Studio holds its locks, with 60 seconds (`CLAIM_FLOOR_SECONDS`) or less left on the earlier permit: more than 50 seconds into the first reservation's 110 (`UNCLAIMED_LIFETIME_SECONDS`), time spent waiting on a lock included.
 
@@ -210,7 +348,7 @@ Every 20 seconds, including while waiting for upstream headers or stalled bodies
 {"tenant_id":"example-tenant","call_id":"uuid","lease_id":"uuid","connection_id":"uuid","connection_revision":1}
 ```
 
-Only `{"authorized":true}` continues. Studio rechecks live Casbin authority, grant state, policy, deadline and connection revision. Authority requests, including their bodies, time out after five seconds. Denial/outage, hard deadline, output overrun, or client disconnect closes the upstream connection. The 20+5 second schedule remains within the 30-second requirement.
+Only `{"authorized":true}` continues. Studio rechecks live Casbin authority, grant state, policy, deadline and connection revision. Authority requests, including their bodies, time out after five seconds. Denial/outage, hard deadline, a reached output limit, or client disconnect closes the upstream connection. The 20+5 second schedule remains within the 30-second requirement.
 
 `POST /internal/models/complete` adds to the same binding:
 
@@ -218,9 +356,9 @@ Only `{"authorized":true}` continues. Studio rechecks live Casbin authority, gra
 {"outcome":"completed","output_bytes":123,"input_tokens":12,"output_tokens":34}
 ```
 
-Outcomes are `completed`, `cancelled`, `failed`, or `unknown`; missing verified terminal usage is `null`. Complete is broker-authorized, idempotent and accepted after access revocation for the existing binding. Successful response is `{"settled":true}`. Only actual terminal provider receipts establish usage; no token estimates or refunds are fabricated. Studio retains conservative accounting when completion cannot be recorded. Broker replacement or unknown send requires operator reconciliation; automated replay is prohibited.
+`output_bytes` counts what the model wrote, and is 0 only when the provider sent no body byte. Outcomes are `completed`, `cancelled`, `failed`, or `unknown`; missing verified terminal usage is `null`. Complete is broker-authorized, idempotent and accepted after access revocation for the existing binding. Successful response is `{"settled":true}`. Only actual terminal provider receipts establish usage; no token estimates or refunds are fabricated. Studio retains conservative accounting when completion cannot be recorded. Broker replacement or unknown send requires operator reconciliation; automated replay is prohibited.
 
-The completion receipt itself is sent again until Studio answers it, because Studio accepts the same receipt more than once. The broker first writes it to the tenant's completion outbox: a directory of the tenant's own under `MODEL_BROKER_OUTBOX_DIR`, or `completions` beside the tenant's billing outbox when that variable is not set. Every 5 seconds a delivery round sends each loaded tenant's pending receipts, all tenants at once, so a receipt outlasts a Studio restart and, where the directory outlasts the process, a broker restart. Where it does not (on hosted, the outbox directory is a volume that ends with the Pod), a receipt still pending when the process ends is lost. A tenant's share of a round stops at the first delivery its authority does not answer (no connection, a timeout, a 5xx): that receipt and the rest stay pending, so an authority that is down is not asked again in that round. It starts no new delivery after 10 seconds, so one stalled authority cannot hold the others for longer than that; a delivery in flight is never cut short. A receipt the authority refuses (a 4xx) does not stop the share: a completion receipt Studio refuses is not sent again and is logged for reconciliation, and a billing receipt the billing authority refuses is logged for reconciliation against its own call once, when it is first refused (again only if its refusal status changes, and when the authority later takes it or it leaves the outbox), stays pending and is tried again, without holding back the receipts behind it. The broker remembers, in memory and per outbox, which billing receipts the authority refused in this process, and a share tries them after every receipt not known to be refused: receipts already known to be refused never hold back the others. After a restart nothing is known yet, so each refused receipt can take one request of a flush's budget once before it goes last: the first round may spend its 10 seconds on refused receipts, and when there are more of them than one round reaches (about 200 at 50 ms a request), the next rounds may too, until each has been tried once. Receipts known to be refused are still tried again, after the others, in every flush that has budget left: the round's flush, and also the flush each call runs when it writes its own billing receipt, which runs before the call's stream ends. So while an instance has about 200 or more refused billing receipts pending, each of its platform-funded calls can end about 30 seconds late, holding one of the instance's 4 concurrent call slots until then: writing its receipt waits for a round's flush already under way (up to 10 seconds, plus one delivery in flight of up to 5), and its own flush then takes as long again. One the authority later takes is delivered as usual. The broker never removes a refused billing receipt: an operator may remove it, once reconciled, from the entry's `billing.outbox_dir`, where each pending receipt is `<call id>.json` (a delivered one is kept as `<call id>.settled`). Removing reconciled refused receipts is what ends their cost to rounds and calls. Each instance's share has its own outbox, order and deadline, and the shares run at once, so one instance's refused receipts never take another's budget. They can make every round last its full 10 seconds, and the next round, for every instance, starts only after the slowest share and the 5-second pause. Before this broker, each outbox had a loop of its own with no time bound: a refused receipt also cost one request every 5 seconds, and every receipt behind it was still tried, however long that took. This broker is slower than that in two cases: the first rounds after a restart, until each refused receipt has been tried once; and a backlog of good receipts larger than one round reaches (about 200 at 50 ms a request), which drains over several rounds when no calls arrive, where the earlier loop's first flush sent it all. Every receipt names its tenant (a completion receipt its `tenant_id`, a billing receipt its `resourceId`), and a tenant delivers only receipts that name it: after a restart, a receipt left in a directory that the configuration now gives to another tenant stays pending until a tenant with the id it names owns that directory. A tenant with neither directory has no outbox: its receipt is sent again for up to 45 seconds and is lost with the process.
+The completion receipt itself is sent again until Studio answers it, because Studio accepts the same receipt more than once. The broker first writes it to the tenant's completion outbox: a directory of the tenant's own under `MODEL_BROKER_OUTBOX_DIR`, or `completions` beside the tenant's billing outbox when that variable is not set. Every 5 seconds a delivery round sends each loaded tenant's pending receipts, all tenants at once, so a receipt outlasts a Studio restart and, where the directory outlasts the process, a broker restart. Where it does not (on hosted, the outbox directory is a volume that ends with the Pod), a receipt still pending when the process ends is lost. A tenant's share of a round stops at the first delivery its authority does not answer (no connection, a timeout, a 5xx): that receipt and the rest stay pending, so an authority that is down is not asked again in that round. It starts no new delivery after 10 seconds, so one stalled authority cannot hold the others for longer than that; a delivery in flight is never cut short. A receipt the authority refuses (a 4xx) does not stop the share: a completion receipt Studio refuses is not sent again and is logged for reconciliation, a refused release of a credit hold is logged and not sent again, and a usage receipt the billing authority refuses is logged for reconciliation against its own call once, when it is first refused (again only if its refusal status changes, and when the authority later takes it or it leaves the outbox), stays pending and is tried again, without holding back the receipts behind it. The broker remembers, in memory and per outbox, which billing receipts the authority refused in this process, and a share tries them after every receipt not known to be refused: receipts already known to be refused never hold back the others. After a restart nothing is known yet, so each refused receipt can take one request of a flush's budget once before it goes last: the first round may spend its 10 seconds on refused receipts, and when there are more of them than one round reaches (about 200 at 50 ms a request), the next rounds may too, until each has been tried once. Receipts known to be refused are still tried again, after the others, in every flush that has budget left: the round's flush, and also the flush each call runs when it writes its own billing receipt, which runs before the call's stream ends. So while an instance has about 200 or more refused billing receipts pending, each of its platform-funded calls can end about 30 seconds late, holding one of the instance's 50 concurrent call slots until then: writing its receipt waits for a round's flush already under way (up to 10 seconds, plus one delivery in flight of up to 5), and its own flush then takes as long again. One the authority later takes is delivered as usual. The broker never removes a refused billing receipt: an operator may remove it, once reconciled, from the entry's `billing.outbox_dir`, where each pending receipt is `<call id>.json` (a delivered one is kept as `<call id>.settled`). Removing reconciled refused receipts is what ends their cost to rounds and calls. Each instance's share has its own outbox, order and deadline, and the shares run at once, so one instance's refused receipts never take another's budget. They can make every round last its full 10 seconds, and the next round, for every instance, starts only after the slowest share and the 5-second pause. Before this broker, each outbox had a loop of its own with no time bound: a refused receipt also cost one request every 5 seconds, and every receipt behind it was still tried, however long that took. This broker is slower than that in two cases: the first rounds after a restart, until each refused receipt has been tried once; and a backlog of good receipts larger than one round reaches (about 200 at 50 ms a request), which drains over several rounds when no calls arrive, where the earlier loop's first flush sent it all. Every receipt names its tenant (a completion receipt its `tenant_id`, a billing receipt its `resourceId`), and a tenant delivers only receipts that name it: after a restart, a receipt left in a directory that the configuration now gives to another tenant stays pending until a tenant with the id it names owns that directory. A tenant with neither directory has no outbox: its receipt is sent again for up to 45 seconds and is lost with the process.
 
 ## Validation and release gates
 
@@ -311,9 +449,11 @@ no tenant holds the platform key, and each call is billed to the calling instanc
   (default `/etc/platform/ca.crt`). `https` with any host, or `http` to a literal loopback
   address only (local dev, no CA read). A trailing `/` is dropped.
 - Credits: on the platform key, before anything goes upstream, the broker runs the same read-only check as a
-  Vertex session (`/api/internal/billing/model-session` for the tenant). No credits (a
-  refusal) is `402 payment_required`. No billing authority, or one that does not answer,
-  is `503 billing_unavailable`. Neither is sent upstream or charged; Studio treats both as
+  Vertex session (`/api/internal/billing/model-session` for the tenant). Its answer is
+  read as for a platform-funded model call: no credit is `402 payment_required`, credit held
+  by running calls `429 credit_held`, ended billing `403 billing_ended`, any other refusal of
+  the call `403 billing_refused`. No billing authority, one that does not answer, or one that refuses
+  for a fault of ours is `503 billing_unavailable`. None is sent upstream or charged; Studio treats each as
   a failed decision, so the bot stays silent.
 - Upstream: the broker posts to `https://openrouter.ai/api/v1/systemone` with
   `Authorization: Bearer <MODEL_BROKER_OPENROUTER_API_KEY>` and adds
@@ -340,7 +480,7 @@ no tenant holds the platform key, and each call is billed to the calling instanc
   reconciliation.
 - Without a key the route answers `503 not_configured`; the broker still starts and
   serves every other route. An unknown authority is `401`. The call counts against the
-  tenant's share (4 at once, 60 a minute, across all routes).
+  tenant's share (50 at once, 1,000 a minute, across all routes).
 
 ## OpenShell sandbox transport
 
@@ -432,7 +572,7 @@ reads a body that broke off:
 | Where | Line | Says |
 |---|---|---|
 | Owner service log | `model relay request failed` | The hop that ended the response (`the model broker ended the response body`, `the connection to the guest relay through the sandbox tunnel ended`, `the guest relay answered ...`), milliseconds and bytes |
-| Model broker service log | `hosted model stream ended early` | `ended_by` (the client, the provider, the broker's deadline or authorization check, the output byte reservation), bytes and milliseconds |
+| Model broker service log | `hosted model stream ended early` | `ended_by` (the client, the provider, the broker's deadline or authorization check, the output byte reservation, the stream ceiling), bytes written (`output_bytes`), raw bytes (`stream_bytes`) and milliseconds |
 | Sandbox access service log | `open stream ended: its authorization recheck failed` (warn), `open stream ended: its token is no longer accepted` (debug), `open stream kept its token: the newer one was not accepted` (warn) | Seconds the stream was open, the newer tokens it took (`renewals`) and the reason |
 | Sandbox output | `relayed model response ended before it was complete`, `hosted model stream interrupted` | The guest relay's and the model client's view |
 
@@ -456,3 +596,94 @@ bounded; client disconnects close the associated stream.
 Owner-placed thread and team sandboxes use the operator-pinned policies that
 sandbox access admits for each environment image (`thread-minion.yaml`,
 `team-workspace.yaml`); policies are not rewritten to fit an unsupported backend.
+
+## AWS Bedrock installation
+
+An AWS installation sets `SYSTEM_AGENT_MODEL_PROVIDER=bedrock` and an explicit
+`SYSTEM_AGENT_MODEL_ID` (the first qualification candidate is
+`us.anthropic.claude-sonnet-5-5`). The agent uses the existing `anthropic.messages`
+wire protocol and its existing single-use admission and usage accounting. This
+protocol name identifies the request format; it does not select Anthropic's
+public API. The trusted broker selects Bedrock from the enrolled connection.
+
+A broker connection uses `"bedrock":{"region":"us-west-2"}` instead of `google`
+or `federation`, with the exact approved model IDs in `models`. AWS-only broker
+configuration omits `google_subject` and `google_email`. The broker constructs
+`https://bedrock-runtime.<region>.amazonaws.com/model/<model-id>/invoke-with-response-stream`,
+signs each request with service `bedrock`, and resolves refreshing credentials through the
+AWS SDK's default provider chain, including EKS Pod Identity. The role requires
+`bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream`. No AWS credential, bearer token, or configurable
+upstream URL is passed into an untrusted sandbox. The existing private relay
+and its permit are the only model transport available there.
+
+The broker moves the exact model ID into the native Invoke URL, removes `model`
+and `stream` from the JSON body, and sets `anthropic_version` to
+`bedrock-2023-05-31`. The AWS Smithy codec verifies event-frame checksums and
+headers within bounded buffers. The broker decodes each base64 payload into the
+existing Anthropic SSE contract, retaining tool events and usage. Native
+exceptions become sanitized terminal errors; broken or truncated frames cannot
+be counted as successful calls. This Invoke transport also supports Sonnet 4.6,
+which does not support Bedrock's `/anthropic/v1/messages` endpoint.
+
+Studio sets `STUDIO_BEDROCK_BINDING_JSON` to
+`{"tenant_id":"example-tenant","platform_connection":"derived","binding":{"region":"us-west-2","model_id":"us.anthropic.claude-sonnet-5-5"}}`
+and supplies the existing `STUDIO_MODEL_TENANT_ID`,
+`STUDIO_MODEL_BROKER_AUTHORITY`, and `STUDIO_MODEL_INTERACTIVE_POLICY_JSON`.
+Do not set a Vertex binding on this installation. The authority is a private
+installation secret, distinct from System authority and broker ingress. Studio
+creates the organization's platform-owned Amazon Bedrock connection from this
+binding. Its derived ID uses the existing formula with provider
+`anthropic.messages`; the broker must enroll that same ID and revision.
+
+Shared billing on a private origin sets `MODEL_SESSION_BILLING_CA_FILE` to its
+absolute PEM trust-bundle path alongside `MODEL_SESSION_BILLING_URL` and the
+existing private token. Invalid or empty configured trust fails closed; it does
+not fall back to public certificate roots. Tenant-specific billing bindings keep
+their existing own trust bundles.
+
+Changing provider transport does not remove finite budgets, credit reservation,
+cancellation, cached-token accounting, terminal usage checks, or completion
+outbox delivery. Qualify the selected model with real Chief and coding work on
+the credited AWS account before launch; fixture tests do not prove account model
+access or model quality. See [AWS native streaming API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModelWithResponseStream.html)
+and [endpoint authentication and permissions](https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html).
+
+### Local Bedrock transport check
+
+The broker's production SDK build uses workload credentials and omits the SSO
+client. For a local CLI profile that uses SSO, export its temporary credentials
+only into the test child process. This check first requires the model agreement,
+authorization, entitlement and region to be ready. It makes one small billed
+request; run it only against the approved account.
+
+```sh
+AWS_PROFILE=approved-profile AWS_REGION=us-west-2 python3 - <<'PY'
+import json, os, subprocess
+profile, region = os.environ['AWS_PROFILE'], os.environ['AWS_REGION']
+model = os.environ.get('BEDROCK_LIVE_MODEL_ID', 'us.anthropic.claude-sonnet-5-5')
+command = ['aws', '--profile', profile, '--region', region]
+ready = json.loads(subprocess.check_output(command + [
+    'bedrock', 'get-foundation-model-availability', '--model-id', model.removeprefix('us.')]))
+if not (ready['agreementAvailability']['status'] == 'AVAILABLE'
+        and ready['authorizationStatus'] == 'AUTHORIZED'
+        and ready['entitlementAvailability'] == 'AVAILABLE'
+        and ready['regionAvailability'] == 'AVAILABLE'):
+    raise SystemExit('Bedrock model access is not ready; no inference was sent.')
+credentials = json.loads(subprocess.check_output(command + [
+    'configure', 'export-credentials', '--format', 'process']))
+child = dict(os.environ)
+for name in ('AWS_PROFILE', 'AWS_DEFAULT_PROFILE'):
+    child.pop(name, None)
+child.update(AWS_ACCESS_KEY_ID=credentials['AccessKeyId'],
+             AWS_SECRET_ACCESS_KEY=credentials['SecretAccessKey'],
+             AWS_SESSION_TOKEN=credentials['SessionToken'],
+             BEDROCK_LIVE_TEST='1', BEDROCK_LIVE_MODEL_ID=model)
+subprocess.run(['cargo', 'test', '--locked', '--manifest-path',
+                'packages/model-broker/Cargo.toml', 'live_bedrock_signed_stream',
+                '--', '--ignored', '--test-threads=1'], env=child, check=True)
+PY
+```
+
+The export is never written to a file or printed. A passing result proves this
+signer and endpoint stream successfully; it is not the Chief/coding quality
+qualification required for launch.

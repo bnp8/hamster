@@ -161,7 +161,6 @@ pub(super) async fn in_place(
         .unwrap_or_default();
     let mut tx = state.pool.begin().await?;
     let (revision, replayed) = apply_system_tx(
-        state,
         &mut tx,
         grant.project_id,
         grant.actor_id,
@@ -184,6 +183,9 @@ pub(super) async fn in_place(
         .await?;
     }
     tx.commit().await?;
+    if !replayed {
+        crate::chat::unfurl::mark_dirty(&state.pool, "knowledge", *id).await;
+    }
     Ok(json!({"documentId":id,"path":path,"revision":revision}))
 }
 

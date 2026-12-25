@@ -152,6 +152,29 @@ class ManagedComponentTests(unittest.TestCase):
             self.assertEqual((root / 'bin/run.py').read_text(), (helpers / 'run.py').read_text())
             self.assertEqual(json.loads((root / 'bin/identity-pin.json').read_text()),
                              {'version': '4.20.0-system.3', 'revision': 'a' * 40})
+            modern = directory / 'modern-payload'
+            (modern / 'bin').mkdir(parents=True)
+            (modern / 'bin/zitadel').write_bytes(binary)
+            (modern / 'LICENSE').write_text('license')
+            modern_metadata = {**metadata, 'version': '4.21.0-system.1', 'sourceCommit': 'a' * 40,
+                               'sourceTree': 'c' * 40, 'sharedPort': True,
+                               'listenerPatchSha256': 'd' * 64, 'sharedPortPatchSha256': 'e' * 64}
+            managed.identity_runtime(plan, modern, modern_metadata, archive, source, None, [],
+                                     source_identity={'commit_sha': 'a' * 40, 'tree_sha': 'c' * 40})
+            modern_receipt = json.loads((modern / 'identity-build.json').read_text())
+            self.assertEqual(modern_receipt['version'], '4.21.0-system.1')
+            self.assertEqual(modern_receipt['sourceTree'], 'c' * 40)
+            self.assertTrue(modern_receipt['sharedPort'])
+            self.assertEqual(json.loads((modern / 'bin/identity-pin.json').read_text()),
+                             {'version': '4.21.0-system.1', 'revision': 'a' * 40})
+            for changed in ({'sourceTree': 'f' * 40}, {'sourceCommit': 'f' * 40},
+                            {'sharedPort': False}, {'listenerPatchSha256': 'invalid'}):
+                with self.assertRaisesRegex(ValueError, 'verified build source'):
+                    managed.identity_runtime(plan, modern, {**modern_metadata, **changed}, archive, source, None, [],
+                                             source_identity={'commit_sha': 'a' * 40, 'tree_sha': 'c' * 40})
+            with self.assertRaisesRegex(ValueError, 'verified build source'):
+                managed.identity_runtime(plan, modern, modern_metadata, archive, source, '4.20.0-system.3', [],
+                                         source_identity={'commit_sha': 'a' * 40, 'tree_sha': 'c' * 40})
             metadata['loopbackOnly'] = False
             with self.assertRaisesRegex(ValueError, 'owning build metadata'):
                 managed.identity_runtime(plan, root, metadata, archive, source, '4.20.0-system.3', [])
@@ -188,6 +211,22 @@ class ManagedComponentTests(unittest.TestCase):
                 actual = json.loads((root / 'output.provenance.json').read_text())
                 self.assertEqual(actual['platform'], plan['platform'])
                 self.assertEqual(actual['executables'], ['bin/releases'])
+                if os_name == 'darwin':
+                    registered = copy.deepcopy(receipt)
+                    outcome = registered['result']['outcome']
+                    for row in outcome['artifacts']:
+                        row['sha384'] = hashlib.sha384((artifacts / row['name']).read_bytes()).hexdigest()
+                    outcome['checks'][0]['evidence_sha384'] = 'e' * 96
+                    def import_registered(target):
+                        path.write_text(json.dumps(registered))
+                        managed.import_component(plan, 'releases', path, hashlib.sha384(path.read_bytes()).hexdigest(),
+                                                 artifacts, 'releases', root / target)
+                    import_registered('registered')
+                    dual = json.loads((root / 'registered.provenance.json').read_text())['inputs']
+                    self.assertTrue(all('sha256' in item and 'sha384' in item for item in dual))
+                    outcome['artifacts'][0]['sha384'] = '0' * 96
+                    with self.assertRaisesRegex(ValueError, 'Retained artifact differs'):
+                        import_registered('tampered')
                 # A valid receipt for the other architecture cannot disguise its bytes.
                 plan['platform']['os'] = 'darwin' if os_name == 'linux' else 'linux'
                 receipt['build']['configuration']['platform'] = plan['platform']['os'] + '/arm64'

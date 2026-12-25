@@ -38,52 +38,90 @@ static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
 pub(crate) struct Config {
     pub(crate) url: String,
     pub(crate) service: String,
+    /// Shared pooled client for hosted calls to this broker (or sandbox relay), with
+    /// [`RecordConnect`] attached so [`send`] distinguishes pre-connect failures from
+    /// post-connect interruptions without building a new client per call.
     pub(crate) client: reqwest::Client,
-    /// The broker's TLS roots, so each call can build its own [`call_client`].
-    roots: Vec<reqwest::Certificate>,
 }
 
-/// The broker transport: no proxy, no redirects, and only the given TLS roots.
+/// The broker transport: no proxy, no redirects, pooled keep-alive connections,
+/// [`RecordConnect`] for per-call connect-failure tracking, and only the given TLS roots.
 fn transport(roots: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
     roots.iter().fold(
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
-            .tls_built_in_root_certs(false),
+            // Below the broker proxy's 75 s keep-alive (nginx's default), so the client drops
+            // an idle connection before the broker closes it under a new call; a call that
+            // raced that close would end with an unknown outcome instead of a fresh connect.
+            .pool_idle_timeout(Duration::from_secs(50))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tls_built_in_root_certs(false)
+            .connector_layer(RecordConnect),
         |builder, root| builder.add_root_certificate(root.clone()),
     )
 }
 
-/// A client for one hosted call that sets `connected` once its connection to the broker
-/// (or the sandbox relay) is made. Before that nothing was written, so a failure is a
-/// call never sent; after it the broker may have the call. The relay owner draws the
-/// same line with `is_connect` (`sandbox_owner::model_relay`). Adam reports both as one
-/// network error, so the call needs its own client to tell them apart.
-fn call_client(
-    roots: &[reqwest::Certificate],
-    connected: Arc<AtomicBool>,
-) -> reqwest::Result<reqwest::Client> {
-    transport(roots)
-        .connector_layer(RecordConnect(connected))
-        .build()
+tokio::task_local! {
+    /// Set to `true` when the current hosted call fails before a connection is made.
+    ///
+    /// Reused pooled connections never invoke [`RecordedConnect`], so this stays `false`
+    /// (connected). If a new connect attempt fails or is dropped before completing
+    /// (for example when `reqwest`'s outer `connect_timeout` layer fires), [`ConnectGuard`]
+    /// marks it `true` in the caller's task. A speculative connect that hyper moves to a
+    /// background task after a pooled checkout wins runs outside this task-local scope and
+    /// cannot overwrite the caller's state.
+    static CALL_CONNECT_FAILED: Arc<AtomicBool>;
 }
 
+fn set_connect_failed(failed_now: bool) {
+    let _ = CALL_CONNECT_FAILED.try_with(|failed| {
+        failed.store(failed_now, Ordering::SeqCst);
+    });
+}
+
+struct ConnectGuard {
+    finished: bool,
+}
+
+impl ConnectGuard {
+    fn new() -> Self {
+        Self { finished: false }
+    }
+
+    fn finish(&mut self, ok: bool) {
+        self.finished = true;
+        set_connect_failed(!ok);
+    }
+}
+
+impl Drop for ConnectGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            set_connect_failed(true);
+        }
+    }
+}
+
+/// Connector layer for the pooled broker client that records whether a call's connection
+/// attempt failed before reaching the broker (or sandbox relay). Before connect succeeds,
+/// nothing was written so a failure is a call never sent; after it (or on a reused pooled
+/// connection), the broker may have the call. The relay owner draws the same line with
+/// `is_connect` (`sandbox_owner::model_relay`). Adam reports both as one network error,
+/// so [`send`] scopes [`CALL_CONNECT_FAILED`] per call to tell them apart while sharing
+/// one connection pool.
 #[derive(Clone)]
-struct RecordConnect(Arc<AtomicBool>);
+struct RecordConnect;
 impl<S> tower::Layer<S> for RecordConnect {
     type Service = RecordedConnect<S>;
     fn layer(&self, inner: S) -> Self::Service {
-        RecordedConnect {
-            inner,
-            connected: self.0.clone(),
-        }
+        RecordedConnect { inner }
     }
 }
 #[derive(Clone)]
 struct RecordedConnect<S> {
     inner: S,
-    connected: Arc<AtomicBool>,
 }
 impl<S, R> tower::Service<R> for RecordedConnect<S>
 where
@@ -94,16 +132,19 @@ where
     type Error = S::Error;
     type Future = BoxFuture<'static, Result<S::Response, S::Error>>;
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
-        self.inner.poll_ready(cx)
+        let ready = self.inner.poll_ready(cx);
+        if matches!(ready, Poll::Ready(Err(_))) {
+            // The connector refused before connecting: nothing was sent.
+            set_connect_failed(true);
+        }
+        ready
     }
     fn call(&mut self, request: R) -> Self::Future {
-        let connected = self.connected.clone();
         let connecting = self.inner.call(request);
         Box::pin(async move {
+            let mut guard = ConnectGuard::new();
             let connection = connecting.await;
-            if connection.is_ok() {
-                connected.store(true, Ordering::SeqCst);
-            }
+            guard.finish(connection.is_ok());
             connection
         })
     }
@@ -177,7 +218,6 @@ pub(crate) fn configure() -> Result<(), String> {
             client: transport(&[])
                 .build()
                 .map_err(|_| "Sandbox model relay is unavailable.")?,
-            roots: Vec::new(),
         })
     } else {
         if relay.is_some() {
@@ -248,6 +288,34 @@ pub(crate) fn google_model(model: &str) -> ModelResult<SharedModel> {
     ))
 }
 
+/// Bedrock speaks Anthropic Messages; only the permit-bearing broker transport sends it.
+pub(crate) fn install_bedrock() -> Result<(), String> {
+    if !enabled() {
+        return Err("Bedrock requires the hosted model broker.".into());
+    }
+    adam::model::resolve::install_host_model_factory(Some(Arc::new(|instance| {
+        if instance.provider != "anthropic" || instance.api_key_env.is_some() {
+            return crate::model_selection::attached_model(instance);
+        }
+        if instance.base_url.is_some()
+            || instance.api != Some(adam::ModelApi::Messages)
+            || instance.provider_options.is_some()
+            || !instance
+                .model_id
+                .strip_prefix("us.")
+                .unwrap_or(&instance.model_id)
+                .starts_with("anthropic.claude-")
+        {
+            return Err(budgets::error("Invalid Bedrock model descriptor."));
+        }
+        Ok(Arc::new(AnthropicModel::new(
+            &instance.model_id,
+            descriptor_auth(),
+        )))
+    })));
+    Ok(())
+}
+
 impl Config {
     fn parse(raw: &str, service: String, ca: &[u8]) -> Result<Self, String> {
         let url = url::Url::parse(raw).map_err(|_| "Invalid model broker endpoint.")?;
@@ -274,7 +342,6 @@ impl Config {
             client: transport(&roots)
                 .build()
                 .map_err(|_| "Model broker TLS transport unavailable.")?,
-            roots,
         })
     }
     /// A plain-HTTP configuration for a test server.
@@ -283,8 +350,7 @@ impl Config {
         Self {
             url,
             service,
-            client: reqwest::Client::new(),
-            roots: Vec::new(),
+            client: transport(&[]).build().expect("plain test broker transport"),
         }
     }
 }
@@ -353,6 +419,12 @@ struct Receipt {
     output_tokens: u64,
     output_bytes: u64,
     policy: Policy,
+    /// The call runs on a person's own provider connection. An earlier Studio says neither.
+    #[serde(default)]
+    personal_connection: bool,
+    /// The person's own settings chose the model.
+    #[serde(default)]
+    personal_model: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -395,12 +467,44 @@ pub(crate) fn ask_for_output(selection: &mut adam::ModelSelection, tokens: u64) 
         .insert(OUTPUT_OPTION.into(), json!(tokens));
 }
 
+/// The installation's explicit choice, returned with the already-required model selection.
+/// Off adds neither a provider tool nor a provider call.
+pub(crate) fn select_web_search(
+    selection: &mut adam::ModelSelection,
+    provider: &str,
+    enabled: bool,
+) {
+    if crate::web_research::native_tool(provider, enabled).is_none() {
+        return;
+    }
+    selection
+        .model_options
+        .get_or_insert_with(Default::default)
+        .provider_options
+        .get_or_insert_with(Default::default)
+        .entry(SYSTEM_OPTIONS.into())
+        .or_default()
+        .insert("webSearch".into(), json!(provider));
+}
+
 /// Removes this agent's namespace from `request` and returns the output its selection asks for.
 fn take_selected_output(request: &mut ModelRequest) -> Option<u64> {
     let options = request.provider_options.as_mut()?;
     let selected = options.remove(SYSTEM_OPTIONS)?;
     if options.is_empty() {
         request.provider_options = None;
+    }
+    if request.tools.iter().any(
+        |tool| matches!(tool, adam::model::ToolSpec::Function { name, .. } if name == "search_web"),
+    ) && let Some(provider) = selected.get("webSearch").and_then(Value::as_str)
+        && let Some(tool) = crate::web_research::native_tool(provider, true)
+    {
+        // OpenRouter's server tool has a different name on the wire. Keep the
+        // ordinary function as an explicit, query-driven fallback for its models.
+        if provider != "openrouter" {
+            request.tools.retain(|tool| !matches!(tool, adam::model::ToolSpec::Function { name, .. } if name == "search_web"));
+        }
+        request.tools.push(tool);
     }
     selected.get(OUTPUT_OPTION)?.as_u64()
 }
@@ -445,9 +549,13 @@ fn validate_receipt(receipt: &Receipt, call: &str, input: usize) -> ModelResult<
         || receipt.output_tokens == 0
         || receipt.output_tokens > 64_000
     {
-        return Err(budgets::error("Invalid hosted model reservation."));
+        return Err(invalid_receipt());
     }
     Ok(())
+}
+fn invalid_receipt() -> ModelError {
+    tracing::warn!("Studio's hosted model reservation is not valid");
+    budgets::error(budgets::RESERVATION_FAILED)
 }
 fn broker_unavailable() -> ModelError {
     budgets::error("Model broker is unavailable.")
@@ -474,6 +582,13 @@ enum Attempt {
         error: ModelError,
     },
     Failed(ModelError),
+    /// A brief provider class (5xx, timeout, other). Retried here, then shown as its
+    /// plain reason. An old broker sends no class, so this path is unused and the
+    /// harness retries the 502 as today.
+    Brief {
+        error: ModelError,
+        reason: &'static str,
+    },
 }
 
 /// Studio being down is worth waiting out. Any other answer fails the call as the person
@@ -484,10 +599,27 @@ enum Attempt {
 fn reservation_error(error: anyhow::Error) -> Attempt {
     if studio_unavailable(&error) {
         tracing::warn!(error = %format!("{error:#}"), "hosted model reservation failed");
-        return Attempt::Unavailable(budgets::error(RESERVATION_UNAVAILABLE));
+        let replacement = crate::minion::binding()
+            .ok()
+            .flatten()
+            .is_some_and(|binding| binding.kind == "thread" && binding.generation > 1);
+        return Attempt::Unavailable(reservation_unavailable(&error, replacement));
     }
     Attempt::Failed(budgets::studio_error(error))
 }
+/// A replacement can outlive Studio's restart window. Only a 503 before
+/// admission can hand the unsent turn back to the harness for a fresh attempt.
+/// A provider call, an explicit denial and an unknown outcome never come here.
+fn reservation_unavailable(error: &anyhow::Error, replacement: bool) -> ModelError {
+    let retry = replacement
+        && error
+            .downcast_ref::<crate::client::CapabilityError>()
+            .is_some_and(|e| {
+                e.status == reqwest::StatusCode::SERVICE_UNAVAILABLE && e.retryable != Some(false)
+            });
+    ModelError::call_failed(RESERVATION_UNAVAILABLE, FailureEffect::None, retry, None)
+}
+
 const RESERVATION_UNAVAILABLE: &str =
     "Studio did not answer, so the model call did not start. Try again in a few minutes.";
 
@@ -556,15 +688,89 @@ fn broker_error(error: ModelError, connected: bool) -> Attempt {
     } else if outcome_unknown {
         tracing::warn!(%error, "hosted model call outcome unknown");
         Attempt::Failed(outcome_unknown_error())
+    } else if let Some(attempt) = classified_attempt(&error) {
+        attempt
     } else {
         Attempt::Failed(error)
     }
 }
 
-/// A 429 from the broker: its own (typed `model_broker_error`, the team's share is full) or
-/// the provider's (typed [`PROVIDER_RATE_LIMITED`], with `retryAfterMs` when the provider
-/// gave a wait). A broker from before the typed 429 answers a provider's 429 with a plain
-/// 502, which stays a provider error the harness retries.
+fn person_refusal(reason: &str, message: &str) -> ModelError {
+    ModelError::AdmissionRefused {
+        reason: reason.to_owned(),
+        message: message.to_owned(),
+        retryable: false,
+    }
+}
+
+/// Says a long-lasting failure is a person's own choice, never the team's.
+fn owned_failure(attempt: Attempt, personal_connection: bool, personal_model: bool) -> Attempt {
+    let Attempt::Failed(ModelError::AdmissionRefused {
+        reason, message, ..
+    }) = &attempt
+    else {
+        return attempt;
+    };
+    let own = match reason.as_str() {
+        "team_model_out_of_credit" if personal_connection => "personal_model_out_of_credit",
+        "team_model_key_invalid" if personal_connection => "personal_model_key_invalid",
+        "team_model_not_offered" if personal_connection || personal_model => {
+            "personal_model_not_offered"
+        }
+        _ => return attempt,
+    };
+    Attempt::Failed(person_refusal(own, message))
+}
+
+/// Read the broker's class. Missing class: old broker, today's handling.
+fn classified_attempt(error: &ModelError) -> Option<Attempt> {
+    let ModelError::ApiCall { status, data, .. } = error else {
+        return None;
+    };
+    let class = data.as_ref()?.get("error")?.get("class")?.as_str()?;
+    if *status == 402 && class == system_model_federation::CLASS_BILLING {
+        return Some(Attempt::Failed(person_refusal(
+            "installation_model_billing",
+            "This installation's model billing refused the call.",
+        )));
+    }
+    if *status == 403 && class == system_model_federation::CLASS_BILLING_ENDED {
+        return Some(Attempt::Failed(person_refusal(
+            "installation_billing_ended",
+            "Billing has ended for this instance, so it cannot use hosted models. Suspend and \
+             resume the instance in the Dashboard to start billing again.",
+        )));
+    }
+    if system_model_federation::long_lasting_class(class) {
+        let reason = match class {
+            system_model_federation::CLASS_CREDIT => "team_model_out_of_credit",
+            system_model_federation::CLASS_KEY => "team_model_key_invalid",
+            system_model_federation::CLASS_MODEL_NOT_FOUND => "team_model_not_offered",
+            _ => return None,
+        };
+        tracing::warn!(%error, class, "hosted model call failed with a long-lasting class");
+        return Some(Attempt::Failed(person_refusal(
+            reason,
+            "The model did not answer.",
+        )));
+    }
+    let reason = match class {
+        system_model_federation::CLASS_PROVIDER => "team_model_provider_problems",
+        system_model_federation::CLASS_OTHER => "team_model_unreachable",
+        system_model_federation::CLASS_BUSY => "team_model_busy",
+        _ => return None,
+    };
+    Some(Attempt::Brief {
+        error: ModelError::other("brief provider error"),
+        reason,
+    })
+}
+
+/// A 429 from the broker: its own (typed `model_broker_error`: running calls hold the credit
+/// when its class says so, otherwise the team's share is full) or the provider's (typed
+/// [`PROVIDER_RATE_LIMITED`], with `retryAfterMs` when the provider gave a wait). A broker
+/// from before the typed 429 answers a provider's 429 with a plain 502, which stays a provider
+/// error the harness retries.
 fn rate_limited(
     error: &ModelError,
 ) -> Option<(crate::model_rate_limit::Limiter, Option<Duration>)> {
@@ -576,8 +782,10 @@ fn rate_limited(
         return None;
     };
     let error = data.as_ref().map(|data| &data["error"]);
-    let limiter = match error.and_then(|error| error["type"].as_str()) {
-        Some(PROVIDER_RATE_LIMITED) => Limiter::Provider,
+    let text = |key| error.and_then(|error| error[key].as_str());
+    let limiter = match (text("type"), text("class")) {
+        (Some(PROVIDER_RATE_LIMITED), _) => Limiter::Provider,
+        (_, Some(system_model_federation::CLASS_CREDIT_HELD)) => Limiter::Credit,
         _ => Limiter::Broker,
     };
     let asked = error
@@ -650,10 +858,21 @@ where
 {
     let mut backoff = Backoff::start(UNAVAILABLE);
     let mut limited = crate::model_rate_limit::RateLimitWait::default();
+    let mut brief_tries = 0u32;
     loop {
         let delay = match attempt().await {
             Ok(value) => return Ok(value),
             Err(Attempt::Failed(error)) => return Err(error),
+            Err(Attempt::Brief { error, reason }) => {
+                brief_tries += 1;
+                if brief_tries >= 6 {
+                    tracing::warn!(%error, reason, "hosted model call still failing after retries");
+                    return Err(person_refusal(reason, "The model did not answer."));
+                }
+                let delay = Duration::from_secs(1 << brief_tries);
+                tracing::warn!(%error, reason, retry_in_ms = delay.as_millis() as u64, "hosted model call retrying a brief provider error");
+                delay
+            }
             Err(Attempt::Unavailable(error)) => {
                 let Some(delay) = backoff.next_delay() else {
                     return Err(error);
@@ -697,19 +916,7 @@ pub(crate) async fn stream(
     scope: Value,
     bytes: Vec<u8>,
 ) -> ModelResult<ModelStream> {
-    if !matches!(
-        model.provider(),
-        "openai.responses"
-            | "anthropic.messages"
-            | "google.vertex.chat"
-            | "openrouter.chat"
-            | "tuara.chat"
-    ) || !request.headers.is_empty()
-    {
-        return Err(budgets::error(
-            "Hosted inference requires supported stateless transport and host-owned headers.",
-        ));
-    }
+    sendable(&model, &request)?;
     let config = CONFIG
         .get()
         .and_then(Option::as_ref)
@@ -719,6 +926,75 @@ pub(crate) async fn stream(
         reserve_and_send(config, &model, &request, &scope, &bytes)
     })
     .await
+}
+
+/// How the hosted transport sends a provider's calls.
+#[derive(Clone, Copy)]
+enum Transport {
+    ChatCompletions,
+    Responses,
+    Messages,
+    Gemini,
+}
+
+/// The one list of Adam's provider names the hosted transport sends; `None` for any other.
+fn hosted_transport(provider: &str) -> Option<Transport> {
+    match provider {
+        "openrouter.chat" | "tuara.chat" | "openai.chat" => Some(Transport::ChatCompletions),
+        "openai.responses" | "openai-compatible.responses" => Some(Transport::Responses),
+        "anthropic.messages" => Some(Transport::Messages),
+        "google.vertex.chat" => Some(Transport::Gemini),
+        _ => None,
+    }
+}
+
+/// The broker route a hosted call of `provider` is sent on, as [`reserve_and_send_with`]
+/// builds its base URL.
+fn hosted_route(provider: &str, model_id: &str) -> Option<String> {
+    Some(match hosted_transport(provider)? {
+        Transport::ChatCompletions => format!(
+            "/{}/v1/chat/completions",
+            provider.trim_end_matches(".chat")
+        ),
+        Transport::Responses => "/openai/v1/responses".into(),
+        Transport::Messages => "/anthropic/v1/messages".into(),
+        Transport::Gemini => {
+            format!("/google/v1/models/{model_id}:streamGenerateContent?alt=sse")
+        }
+    })
+}
+
+/// Whether the sandbox's model relay, and the owner's forward behind it, carry this call.
+fn relayable(provider: &str, model_id: &str) -> bool {
+    hosted_route(provider, model_id).is_some_and(|path| crate::model_relay::allowed_path(&path))
+}
+
+const NO_TRANSPORT: &str =
+    "Hosted inference requires supported stateless transport and host-owned headers.";
+const NOT_RELAYED: &str =
+    "The sandbox's model relay does not carry this model's route, so the call was not sent.";
+/// The same call fails the same way again, so this does not say to try again. Studio links the
+/// `Settings → …` path to that page where it shows a delivery question.
+const CODING_NOT_SENDABLE: &str = "Hamster cannot run the built-in coding session on this installation's model. Connect a coding subscription in Settings → Personal → Inference, or ask the people who run this Hamster installation to choose another model.";
+
+/// Refuses, before a permit is reserved, a call the hosted transport cannot send.
+fn sendable(model: &SharedModel, request: &ModelRequest) -> ModelResult<()> {
+    let (provider, model_id) = (model.provider(), model.model_id());
+    if hosted_transport(provider).is_none() || !request.headers.is_empty() {
+        tracing::warn!(provider, "hosted model call has no supported transport");
+        return Err(budgets::error(NO_TRANSPORT));
+    }
+    // A route the sandbox's model relay does not carry is refused inside the sandbox with a
+    // bare 403: say what happened before reserving.
+    if !relayable(provider, model_id) {
+        tracing::warn!(
+            provider,
+            model = model_id,
+            "hosted model route is not relayed"
+        );
+        return Err(budgets::error(NOT_RELAYED));
+    }
+    Ok(())
 }
 
 /// The relay configuration [`configure`] validated, when this process sends hosted calls.
@@ -732,16 +1008,20 @@ enum Reservation<'a> {
     /// The Adam turn the call belongs to ([`budgets::execute`]).
     Turn,
     /// The built-in coding session, outside any Adam turn: its own client reserves in
-    /// Studio's `coding` budget class.
-    Coding(&'a crate::client::StudioClient),
+    /// Studio's `coding` budget class. `chosen`: Studio named the model, so it checks the
+    /// call against the team's current choice.
+    Coding {
+        studio: &'a crate::client::StudioClient,
+        chosen: bool,
+    },
 }
 
 /// Why a call of the built-in coding session did not start or did not finish.
 #[derive(Debug)]
 pub(crate) enum CodingFailure {
     /// Nothing was sent: Studio, the sandbox relay or the broker could not take the call
-    /// now. The same request may be sent again later.
-    Unavailable,
+    /// now. The same request may be sent again later. The sentence says which one.
+    Unavailable(String),
     /// Studio refused the call, or it failed. Studio's typed refusals keep their reason
     /// ([`ModelError::AdmissionRefused`]); Studio's 402 (no credit left) is an
     /// [`ModelError::ApiCall`] with status 402.
@@ -757,13 +1037,14 @@ pub(crate) async fn coding_stream(
     model: &SharedModel,
     request: &ModelRequest,
     bytes: &[u8],
+    chosen: bool,
 ) -> Result<ModelStream, CodingFailure> {
-    // Checked before a permit is reserved, as `stream` does.
-    if model.provider() != "google.vertex.chat" || !request.headers.is_empty() {
-        return Err(CodingFailure::Failed(budgets::error(
-            "The built-in coding session sends hosted Vertex calls only.",
-        )));
-    }
+    // Checked before a permit is reserved, as `stream` does. The cause stays in the log: the
+    // session gives this message to the member as it is.
+    sendable(model, request).map_err(|cause| {
+        tracing::warn!(%cause, "the built-in coding session cannot send its call");
+        CodingFailure::Failed(budgets::error(CODING_NOT_SENDABLE))
+    })?;
     let scope = client.broker_scope();
     reserve_and_send_with(
         config,
@@ -771,14 +1052,39 @@ pub(crate) async fn coding_stream(
         request,
         &scope,
         bytes,
-        Reservation::Coding(client),
+        Reservation::Coding {
+            studio: client,
+            chosen,
+        },
     )
     .await
-    .map_err(|attempt| match attempt {
-        // A rate limit, like an outage, ran nothing: the session waits and sends again.
-        Attempt::Unavailable(_) | Attempt::RateLimited { .. } => CodingFailure::Unavailable,
-        Attempt::Failed(error) => CodingFailure::Failed(error),
-    })
+    .map_err(coding_failure)
+}
+
+/// Keeps why a call failed. `native_coding::hosted::classify` says a lasting reason in words
+/// for the person who reads the session.
+fn coding_failure(attempt: Attempt) -> CodingFailure {
+    let error = match attempt {
+        Attempt::Unavailable(error) => return CodingFailure::Unavailable(error.to_string()),
+        Attempt::RateLimited { limiter, asked, .. } => {
+            crate::model_rate_limit::exhausted(limiter, asked)
+        }
+        Attempt::Brief { reason, .. } => person_refusal(reason, brief_sentence(reason)),
+        Attempt::Failed(error) => error,
+    };
+    CodingFailure::Failed(error)
+}
+
+/// The session sends these calls again, so the text needs no step for the person yet.
+fn brief_sentence(reason: &str) -> &'static str {
+    match reason {
+        "team_model_busy" => "The model is busy.",
+        // The broker gives this class also when it could not get its own credential.
+        "team_model_provider_problems" => {
+            "The model provider is having problems, or this installation cannot sign in to it."
+        }
+        _ => "The model provider did not accept the call.",
+    }
 }
 
 fn coding_reservation_error(error: anyhow::Error) -> Attempt {
@@ -828,28 +1134,33 @@ async fn reserve_and_send_with(
     bytes: &[u8],
     reservation: Reservation<'_>,
 ) -> Result<ModelStream, Attempt> {
+    let provider = if model.provider() == "openai-compatible.responses" {
+        "openai.responses"
+    } else {
+        model.provider()
+    };
     let mut observation =
-        crate::telemetry::inference::Observation::new(model.provider(), model.model_id(), scope);
+        crate::telemetry::inference::Observation::new(provider, model.model_id(), scope);
     let call = uuid::Uuid::new_v4().to_string();
-    let mut args = json!({"scope":scope,"hostedBroker":true,"callId":call,"requestHash":format!("{:x}",Sha256::digest(bytes)),"provider":model.provider(),"modelId":model.model_id(),"inputBytes":bytes.len(),"inputTokens":null,"requestedOutputTokens":requested_output_tokens(request)});
-    // Built before reserving, so a client that cannot be built spends no permit.
-    let connected = Arc::new(AtomicBool::new(false));
-    let client = call_client(&config.roots, connected.clone())
-        .map_err(|_| Attempt::Failed(broker_unavailable()))?;
+    let mut args = json!({"scope":scope,"hostedBroker":true,"callId":call,"requestHash":format!("{:x}",Sha256::digest(bytes)),"provider":provider,"modelId":model.model_id(),"inputBytes":bytes.len(),"inputTokens":null,"requestedOutputTokens":requested_output_tokens(request)});
+    let client = config.client.clone();
     let reserved = match reservation {
         Reservation::Turn => budgets::execute("budget.reserve", args)
             .await
             .map_err(reservation_error)?,
-        Reservation::Coding(studio) => {
+        Reservation::Coding { studio, chosen } => {
             args["class"] = json!("coding");
+            if chosen {
+                args["codingModel"] = json!(true);
+            }
             studio
                 .execute("budget.reserve", args)
                 .await
                 .map_err(coding_reservation_error)?
         }
     };
-    let receipt: Receipt = serde_json::from_value(reserved)
-        .map_err(|_| Attempt::Failed(budgets::error("Invalid hosted model reservation.")))?;
+    let receipt: Receipt =
+        serde_json::from_value(reserved).map_err(|_| Attempt::Failed(invalid_receipt()))?;
     validate_receipt(&receipt, &call, bytes.len()).map_err(Attempt::Failed)?;
     observation.admitted(&call);
     // Sending consumes the request, and a broker 503 sends again with a fresh permit, so
@@ -860,8 +1171,8 @@ async fn reserve_and_send_with(
     request.abort = Some(abort.clone());
     let auth = ModelAuth::Source(Arc::new(PermitSource(receipt.call_permit)));
     let traceparent = observation.traceparent();
-    let remote: SharedModel = match model.provider() {
-        "openrouter.chat" | "tuara.chat" => {
+    let remote: SharedModel = match hosted_transport(model.provider()) {
+        Some(Transport::ChatCompletions) => {
             let provider = model.provider().trim_end_matches(".chat");
             let mut remote = OpenAiChatModel::new(model.model_id(), auth)
                 .with_provider(model.provider(), provider)
@@ -876,11 +1187,14 @@ async fn reserve_and_send_with(
             }
             Arc::new(remote)
         }
-        "openai.responses" => {
+        Some(Transport::Responses) => {
             let mut remote = OpenAiResponsesModel::new(model.model_id(), auth)
                 .with_base_url(format!("{}/openai/v1", config.url))
                 .with_http_client(client)
                 .with_header("traceparent", traceparent.clone());
+            if model.provider() == "openai-compatible.responses" {
+                remote = remote.with_header(crate::model_relay::ENDPOINT_CAPABLE, "1");
+            }
             if !config.service.is_empty() {
                 remote = remote.with_header(
                     "x-model-service-authorization",
@@ -889,7 +1203,7 @@ async fn reserve_and_send_with(
             }
             Arc::new(remote)
         }
-        "anthropic.messages" => {
+        Some(Transport::Messages) => {
             let mut remote = AnthropicModel::new(model.model_id(), auth)
                 .with_base_url(format!("{}/anthropic/v1", config.url))
                 .with_http_client(client)
@@ -902,7 +1216,7 @@ async fn reserve_and_send_with(
             }
             Arc::new(remote)
         }
-        "google.vertex.chat" => {
+        Some(Transport::Gemini) => {
             let mut remote = GoogleModel::new(model.model_id(), auth)
                 .with_vertex_base_url(format!("{}/google/v1", config.url))
                 .with_http_client(client)
@@ -915,10 +1229,15 @@ async fn reserve_and_send_with(
             }
             Arc::new(remote)
         }
-        _ => unreachable!("provider validated before reservation"),
+        // `sendable` refuses such a model before the reservation.
+        None => return Err(Attempt::Failed(budgets::error(NO_TRANSPORT))),
     };
     let deadline = Duration::from_millis(receipt.policy.deadline_unix_ms.saturating_sub(now_ms()));
-    let stream = send(remote, request, &abort, deadline, &connected).await?;
+    let (personal_connection, personal_model) =
+        (receipt.personal_connection, receipt.personal_model);
+    let stream = send(remote, request, &abort, deadline)
+        .await
+        .map_err(|attempt| owned_failure(attempt, personal_connection, personal_model))?;
     observation.headers();
     Ok(observation.stream(stream))
 }
@@ -928,7 +1247,8 @@ async fn reserve_and_send_with(
 ///
 /// Once response headers arrive the broker has the call, so a body that breaks off (the
 /// connection drops, or the broker interrupts it: an unknown upstream outcome, a
-/// revocation, the deadline, an output overrun) leaves its outcome unknown here. Adam
+/// revocation, the deadline, or an output overrun at a broker from before it ended such a
+/// reply as a length finish) leaves its outcome unknown here. Adam
 /// reads a broken body as a retryable network error, which its harness would send again
 /// as the same call; the stream states the effect instead ([`outcome_unknown_error`]),
 /// like the marked 502 in [`broker_error`], so the harness reissues the step with a new
@@ -936,18 +1256,30 @@ async fn reserve_and_send_with(
 /// broker forwards it and ends the body cleanly) and keeps the provider's classification:
 /// the harness retries an overload, and reissues a failure nobody classified, in a
 /// conversation and in a task run alike. A Google continuation Adam could not send was
-/// done and is never made again ([`continuation_error`]). `connected` comes from the
-/// call's [`call_client`].
+/// done and is never made again ([`continuation_error`]). Connect failures are tracked
+/// per call via [`CALL_CONNECT_FAILED`] on the pooled [`Config::client`].
 async fn send(
     remote: SharedModel,
     request: ModelRequest,
     abort: &CancelToken,
     deadline: Duration,
-    connected: &AtomicBool,
 ) -> Result<ModelStream, Attempt> {
     use futures::StreamExt;
-    let stream = tokio::select! {biased;_=abort.cancelled()=>Err(ModelError::Aborted),_=tokio::time::sleep(deadline)=>{abort.cancel();Err(ModelError::Aborted)},result=remote.stream(request)=>result,}
-        .map_err(|error| broker_error(error, connected.load(Ordering::SeqCst)))?;
+    let connect_failed = Arc::new(AtomicBool::new(false));
+    let stream = CALL_CONNECT_FAILED
+        .scope(connect_failed.clone(), async {
+            tokio::select! {
+                biased;
+                _ = abort.cancelled() => Err(ModelError::Aborted),
+                _ = tokio::time::sleep(deadline) => {
+                    abort.cancel();
+                    Err(ModelError::Aborted)
+                }
+                result = remote.stream(request) => result,
+            }
+        })
+        .await
+        .map_err(|error| broker_error(error, !connect_failed.load(Ordering::SeqCst)))?;
     Ok(Box::pin(stream.map(move |part| match part {
         Err(error @ ModelError::Network { .. }) => {
             tracing::warn!(%error, "hosted model stream interrupted");
@@ -969,6 +1301,159 @@ mod tests {
     use super::*;
     use crate::budgets::RESERVATION_FAILED;
 
+    mod provider_table;
+
+    #[test]
+    fn a_long_lasting_failure_names_a_personal_provider_or_model() {
+        for (class, connection, model, expected) in [
+            ("credit", false, false, "team_model_out_of_credit"),
+            ("credit", false, true, "team_model_out_of_credit"),
+            ("credit", true, false, "personal_model_out_of_credit"),
+            ("key", false, true, "team_model_key_invalid"),
+            ("key", true, true, "personal_model_key_invalid"),
+            ("model_not_found", false, false, "team_model_not_offered"),
+            ("model_not_found", false, true, "personal_model_not_offered"),
+            ("model_not_found", true, false, "personal_model_not_offered"),
+        ] {
+            let error = ModelError::ApiCall {
+                provider: "openrouter.chat".into(),
+                status: 502,
+                message: "denied".into(),
+                body: String::new(),
+                data: Some(json!({"error":{"type":"model_broker_error","class":class}})),
+                retryable: None,
+            };
+            let Attempt::Failed(ModelError::AdmissionRefused { reason, .. }) =
+                owned_failure(broker_error(error, true), connection, model)
+            else {
+                panic!("{class} should fail at once");
+            };
+            assert_eq!(reason, expected, "{class} {connection} {model}");
+        }
+    }
+
+    /// The broker's own billing refusals end the call at once, each with its own reason. A 403
+    /// from a broker that names no class, or another one, stays the plain error it was.
+    #[test]
+    fn a_billing_refusal_names_credit_or_ended_billing_and_is_not_retried() {
+        use adam_harness::model_call_error::{ModelCallErrorClass, classify_model_call_error};
+        let refused = |status, class: Value| {
+            broker_error(
+                ModelError::ApiCall {
+                    provider: "openrouter.chat".into(),
+                    status,
+                    message: "denied".into(),
+                    body: String::new(),
+                    data: Some(json!({"error":{"type":"model_broker_error","class":class}})),
+                    retryable: None,
+                },
+                true,
+            )
+        };
+        for (status, class, reason) in [
+            (402, "billing", "installation_model_billing"),
+            (403, "billing_ended", "installation_billing_ended"),
+        ] {
+            let Attempt::Failed(error) = refused(status, json!(class)) else {
+                panic!("{class} should fail at once");
+            };
+            let ModelError::AdmissionRefused { reason: named, .. } = &error else {
+                panic!("{class} should be a refusal: {error}");
+            };
+            assert_eq!(named, reason);
+            assert_ne!(
+                classify_model_call_error(&HarnessError::from(error)),
+                ModelCallErrorClass::Retry
+            );
+        }
+        for (status, class) in [
+            (403, Value::Null),
+            (403, json!("billing")),
+            (502, json!("billing_ended")),
+        ] {
+            assert!(matches!(
+                refused(status, class),
+                Attempt::Failed(ModelError::ApiCall { .. })
+            ));
+        }
+    }
+
+    /// The broker's own 429 says when running calls hold the credit. From a broker that names
+    /// no class it reads as a full share, as before; the provider's own limit stays its own.
+    #[test]
+    fn a_429_tells_held_credit_from_a_full_share_and_from_the_provider() {
+        use crate::model_rate_limit::Limiter;
+        for (error, expected) in [
+            (
+                json!({"type":"model_broker_error","class":"credit_held"}),
+                Limiter::Credit,
+            ),
+            (json!({"type":"model_broker_error"}), Limiter::Broker),
+            (
+                json!({"type":PROVIDER_RATE_LIMITED,"class":"busy"}),
+                Limiter::Provider,
+            ),
+        ] {
+            let refused = ModelError::ApiCall {
+                provider: "openrouter.chat".into(),
+                status: 429,
+                message: "denied".into(),
+                body: String::new(),
+                data: Some(json!({ "error": error })),
+                retryable: None,
+            };
+            let Attempt::RateLimited { limiter, .. } = broker_error(refused, true) else {
+                panic!("a 429 is waited out: {error}");
+            };
+            assert_eq!(limiter, expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_long_lasting_class_is_not_retried_and_an_old_broker_502_stays_retryable() {
+        use adam_harness::model_call_error::{ModelCallErrorClass, classify_model_call_error};
+        let credit = ModelError::ApiCall {
+            provider: "openai.responses".into(),
+            status: 502,
+            message: "denied".into(),
+            body: String::new(),
+            data: Some(json!({"error":{"type":"model_broker_error","class":"credit"}})),
+            retryable: None,
+        };
+        let Attempt::Failed(error) = broker_error(credit, true) else {
+            panic!("credit should fail at once");
+        };
+        let harness = HarnessError::from(error);
+        assert_ne!(
+            classify_model_call_error(&harness),
+            ModelCallErrorClass::Retry
+        );
+        let old = ModelError::ApiCall {
+            provider: "openai.responses".into(),
+            status: 502,
+            message: "denied".into(),
+            body: String::new(),
+            data: Some(json!({"error":{"type":"model_broker_error"}})),
+            retryable: None,
+        };
+        let Attempt::Failed(error) = broker_error(old, true) else {
+            panic!("an old 502 stays a provider error");
+        };
+        assert_eq!(
+            classify_model_call_error(&HarnessError::from(error)),
+            ModelCallErrorClass::Retry
+        );
+        let brief = ModelError::ApiCall {
+            provider: "openai.responses".into(),
+            status: 502,
+            message: "denied".into(),
+            body: String::new(),
+            data: Some(json!({"error":{"type":"model_broker_error","class":"provider"}})),
+            retryable: None,
+        };
+        assert!(matches!(broker_error(brief, true), Attempt::Brief { .. }));
+    }
+
     /// A call that did not start states that nothing reached the provider and that the
     /// same call does not succeed now, so Adam's harness neither retries nor reissues it.
     fn not_started(error: &ModelError) -> bool {
@@ -982,6 +1467,136 @@ mod tests {
         )
     }
     use wiremock::{Mock, MockServer, Respond, ResponseTemplate, matchers::path};
+
+    /// Every provider [`stream`] accepts is sent on a route the sandbox's model relay
+    /// carries. On Foundry (15 December 2026) `openai.chat`, a Delivery model on an
+    /// OpenAI-compatible endpoint, was not, and each such delivery failed on its first call.
+    #[test]
+    fn every_hosted_provider_route_is_relayed() {
+        for provider in [
+            "openai.responses",
+            "openai.chat",
+            "openai-compatible.responses",
+            "anthropic.messages",
+            "openrouter.chat",
+            "tuara.chat",
+        ] {
+            assert!(
+                relayable(provider, "any/model"),
+                "{provider} is not relayed"
+            );
+        }
+        for model in ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon"] {
+            assert!(relayable("google.vertex.chat", model), "{model}");
+        }
+        assert!(!relayable("google.vertex.chat", "gemini-other"));
+        assert!(!relayable("codex.responses", "gpt"));
+    }
+
+    /// A call the relay would turn away is not reserved or sent, and says it did not start,
+    /// so the person reads that Hamster stopped it, not that the model refused.
+    #[tokio::test]
+    async fn an_unrelayed_route_fails_as_not_started() {
+        let model: SharedModel = Arc::new(
+            GoogleModel::new("gemini-other", ModelAuth::ApiKey("unused".into()))
+                .with_vertex_base_url("https://unused.example/google/v1"),
+        );
+        let error = stream(model, ModelRequest::default(), json!({}), vec![])
+            .await
+            .err()
+            .expect("an unrelayed route is refused before it is sent");
+        assert!(not_started(&error), "{error:?}");
+        use adam_harness::model_call_error::describe_model_call_failure;
+        use adam_protocol::FailureCode;
+        let reported = |error: ModelError| {
+            describe_model_call_failure(&adam_harness::HarnessError::from(error)).code
+        };
+        assert_eq!(reported(error), FailureCode::ModelCallNotStarted);
+        // A relay's bare 403 is not the model refusing: it is a rejected call with its status.
+        let relay_rejection = ModelError::ApiCall {
+            provider: "openai.chat".into(),
+            status: 403,
+            message: "HTTP 403".into(),
+            body: String::new(),
+            data: None,
+            retryable: None,
+        };
+        let rejected =
+            describe_model_call_failure(&adam_harness::HarnessError::from(relay_rejection));
+        assert_eq!(rejected.code, FailureCode::ModelCallRejected);
+        assert_eq!(rejected.upstream_status, Some(403));
+    }
+
+    #[test]
+    fn native_web_search_selection_reaches_each_provider_and_off_adds_nothing() {
+        for (provider, wire_type) in [
+            ("openai", "web_search"),
+            ("anthropic", "web_search_20250305"),
+            ("openrouter", "openrouter:web_search"),
+        ] {
+            let mut selection =
+                adam::ModelSelection::from(adam::StaticModel::Id("mock/model".into()));
+            select_web_search(&mut selection, provider, false);
+            assert!(selection.model_options.is_none());
+            select_web_search(&mut selection, provider, true);
+            let options = selection.model_options.unwrap().provider_options.unwrap();
+            let mut request = ModelRequest {
+                tools: vec![adam::model::ToolSpec::Function {
+                    name: "search_web".into(),
+                    description: None,
+                    strict: None,
+                    input_schema: json!({"type":"object"}).as_object().unwrap().clone(),
+                    provider_options: None,
+                }],
+                provider_options: Some(
+                    options
+                        .into_iter()
+                        .map(|(k, v)| (k, Value::Object(v)))
+                        .collect(),
+                ),
+                ..ModelRequest::default()
+            };
+            let mut tool_free = request.clone();
+            tool_free.tools.clear();
+            apply_selected_output(&mut tool_free);
+            assert!(
+                tool_free.tools.is_empty(),
+                "{provider}: utility calls must stay tool-free"
+            );
+            assert!(tool_free.provider_options.is_none());
+            apply_selected_output(&mut request);
+            assert!(request.provider_options.is_none());
+            assert_eq!(
+                request.tools.len(),
+                if provider == "openrouter" { 2 } else { 1 },
+                "OpenRouter retains an executable function fallback"
+            );
+            let body = match provider {
+                "anthropic" => AnthropicModel::new("claude-test", "unused")
+                    .build_body(&request)
+                    .unwrap(),
+                "openrouter" => OpenAiChatModel::new("any/model", "unused")
+                    .build_body(&request)
+                    .unwrap(),
+                _ => OpenAiResponsesModel::new("gpt-test", "unused")
+                    .build_body(&request)
+                    .unwrap(),
+            };
+            let native_index = usize::from(provider == "openrouter");
+            assert_eq!(body["tools"][native_index]["type"], wire_type);
+            if provider == "openrouter" {
+                assert_eq!(body["tools"][0]["function"]["name"], "search_web");
+                assert_eq!(
+                    body["tools"][native_index]["parameters"],
+                    json!({"engine":"exa","max_results":10,"max_characters":1000,"max_uses":20})
+                );
+            }
+            if provider == "anthropic" {
+                assert_eq!(body["tools"][0]["max_uses"], 20);
+            }
+        }
+        assert!(crate::web_research::native_tool("vertex", true).is_none());
+    }
 
     #[test]
     fn a_call_without_a_limit_asks_for_room_to_reason_and_answer() {
@@ -1066,6 +1681,55 @@ mod tests {
     fn web_file(path: &str) -> Value {
         let file = format!("{}/../studio/web/{path}", env!("CARGO_MANIFEST_DIR"));
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn studio_has_reader_sentences_for_harness_failures() {
+        use adam_protocol::FailureCode::*;
+
+        let table = web_file("src/turn-failures.json");
+        for code in [
+            SessionEffectOutcomeUnknown,
+            ModelReplyEmpty,
+            ModelCallOutcomeUnknown,
+            ModelCallUnavailable,
+            ModelCallFailed,
+            ModelReplyUnusable,
+            ModelReplyFiltered,
+            ModelCallNotStarted,
+            ModelRequestRefused,
+            ConversationTooLong,
+            ModelContextTooSmall,
+            ModelCallRejected,
+            ModelConfigurationInvalid,
+            ModelAccessRefused,
+            ModelChoiceFailed,
+            SandboxFilesNotWritten,
+        ] {
+            match code {
+                SessionEffectOutcomeUnknown
+                | ModelReplyEmpty
+                | ModelCallOutcomeUnknown
+                | ModelCallUnavailable
+                | ModelCallFailed
+                | ModelReplyUnusable
+                | ModelReplyFiltered
+                | ModelCallNotStarted
+                | ModelRequestRefused
+                | ConversationTooLong
+                | ModelContextTooSmall
+                | ModelCallRejected
+                | ModelConfigurationInvalid
+                | ModelAccessRefused
+                | ModelChoiceFailed
+                | SandboxFilesNotWritten => {}
+            }
+            let row = &table["failures"][code.as_str()];
+            assert!(
+                row["reason"].is_string() && row["next"].is_string(),
+                "{code:?}"
+            );
+        }
     }
 
     /// Studio admits a reservation: a receipt for the call it was asked for.
@@ -1937,6 +2601,12 @@ xWi6JbJ11yn/Wm/NCWw7n1t5R6K2rpiEtozVXsudKSMmTih5vMiJkDseJBK635pN
                 panic!("relay {status} was not waited out");
             };
             assert_eq!(error.to_string(), RESERVATION_UNAVAILABLE);
+            assert!(not_started(&error));
+            let replacement = HarnessError::from(reservation_unavailable(&refused(status), true));
+            assert_eq!(
+                classify_model_call_error(&replacement) == ModelCallErrorClass::Retry,
+                status == 503
+            );
         }
         for status in [400, 403, 409, 500] {
             assert!(!studio_unavailable(&refused(status)), "{status}");
@@ -2111,8 +2781,8 @@ xWi6JbJ11yn/Wm/NCWw7n1t5R6K2rpiEtozVXsudKSMmTih5vMiJkDseJBK635pN
     }
     /// A 429 burst as OpenRouter sent it on Foundry, replayed through the broker's typed
     /// 429: once with `Retry-After` (3 s), twice without, then a success. The call waits
-    /// 3 s as asked, then draws below 4 s and 8 s (here, with the draw fixed at one half,
-    /// 2 s and 4 s), and succeeds on the fourth send. A provider that never stops limiting
+    /// 3 s as asked, then draws between 4 and 8 s and between 8 and 16 s (here, with the
+    /// draw fixed at one half, 6 s and 12 s), and succeeds on the fourth send. A provider that never stops limiting
     /// fails the call within the budget as rate limited, and the harness neither retries
     /// nor reissues it.
     #[tokio::test(start_paused = true)]
@@ -2175,7 +2845,7 @@ xWi6JbJ11yn/Wm/NCWw7n1t5R6K2rpiEtozVXsudKSMmTih5vMiJkDseJBK635pN
         assert!(served.is_ok(), "{:?}", served.err());
         assert_eq!(
             *sends.borrow(),
-            [0, 3_000, 5_000, 9_000].map(Duration::from_millis),
+            [0, 3_000, 9_000, 21_000].map(Duration::from_millis),
             "sends at"
         );
 
@@ -2201,19 +2871,26 @@ xWi6JbJ11yn/Wm/NCWw7n1t5R6K2rpiEtozVXsudKSMmTih5vMiJkDseJBK635pN
         assert!(started.elapsed() <= BUDGET, "{:?}", started.elapsed());
         assert_eq!(
             sends.get(),
-            7,
-            "2+4+8+16+32+45 s of waits, then the seventh fails"
+            6,
+            "4+8+16+32+45 s of waits, then the sixth fails"
         );
-        assert!(error.to_string().contains("rate limiting"), "{error}");
+        assert!(error.to_string().contains("busy right now"), "{error}");
         let error = HarnessError::from(error);
-        assert_eq!(
+        assert_ne!(
             classify_model_call_error(&error),
-            ModelCallErrorClass::Terminal
+            ModelCallErrorClass::Retry
         );
-        assert_eq!(
-            describe_model_call_failure(&error).recovery,
-            ModelCallRecovery::Stop
-        );
+        // Foundry, 17 December 2026: this failed as `model_call_not_started`, which every
+        // reader showed as "Hamster could not start the model call … ask the people who run
+        // this installation", not retryable. It is now the provider's rate limit, for the
+        // person (whom Studio tells to try again), and the harness neither retries nor
+        // reissues it, so no second round of waits starts.
+        let failure = describe_model_call_failure(&error);
+        assert_eq!(failure.recovery, ModelCallRecovery::Person);
+        assert_ne!(failure.code.as_str(), "model_call_not_started");
+        assert!(!failure.retryable);
+        let details = adam_harness::model_call_error::extract_model_call_error_details(&error);
+        assert_eq!(details["personFacingReason"], "team_model_busy");
 
         // A wait longer than the budget is not waited: the call fails at once and says so.
         let broker = MockServer::start().await;
@@ -2325,6 +3002,29 @@ xWi6JbJ11yn/Wm/NCWw7n1t5R6K2rpiEtozVXsudKSMmTih5vMiJkDseJBK635pN
             })
         );
     }
+    /// A task run whose provider keeps rate limiting: the call waits out the limit once
+    /// (here the provider asks for 1 ms, so the eight waits pass at once), then the task
+    /// fails with its output. Neither the harness's reissues nor Adam's durable step retry
+    /// start another round of waits: as a typed refusal it ran four rounds (36 sends).
+    #[tokio::test]
+    async fn a_task_call_still_rate_limited_after_its_wait_fails_once_for_the_person() {
+        use super::stream_fixture::{hosted_waited, run_task};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let broker = MockServer::start().await;
+        Mock::given(path("/anthropic/v1/messages"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({"error":{
+                "message":"The model provider is rate limiting calls.",
+                "type":PROVIDER_RATE_LIMITED,"retryAfterMs":1}})))
+            .mount(&broker)
+            .await;
+        let done = run_task(hosted_waited(&broker.uri())).await;
+        let sent = broker.received_requests().await.unwrap().len();
+        assert_eq!(sent, 9, "the first send and eight waits, once: {done:?}");
+        let done = done.unwrap();
+        assert_eq!(done["is_error"], true, "{done}");
+        assert_eq!(done["output"]["code"], "model_call_not_started", "{done}");
+        assert_eq!(done["output"]["retryable"], false, "{done}");
+    }
     /// A provider failure reported in its own event after output started: the broker
     /// relays it and ends the body cleanly. Adam classifies OpenAI's `error` and
     /// `response.failed` (as `Other`) and a Google `error` (an error part) `Recoverable`:
@@ -2393,7 +3093,7 @@ xWi6JbJ11yn/Wm/NCWw7n1t5R6K2rpiEtozVXsudKSMmTih5vMiJkDseJBK635pN
     /// final (`Ending::DropsBeforeHeaders` above).
     #[tokio::test]
     async fn a_direct_call_that_never_connected_is_waited_out() {
-        let connected = Arc::new(AtomicBool::new(false));
+        let client = transport(&[]).build().unwrap();
         let remote: SharedModel = Arc::new(
             AnthropicModel::new(
                 "claude-test",
@@ -2403,18 +3103,16 @@ xWi6JbJ11yn/Wm/NCWw7n1t5R6K2rpiEtozVXsudKSMmTih5vMiJkDseJBK635pN
                 "http://{}/anthropic/v1",
                 super::stream_fixture::REFUSED
             ))
-            .with_http_client(call_client(&[], connected.clone()).unwrap()),
+            .with_http_client(client),
         );
         let attempt = send(
             remote,
             ModelRequest::default(),
             &CancelToken::new(),
             Duration::from_secs(30),
-            &connected,
         )
         .await;
         assert!(matches!(attempt, Err(Attempt::Unavailable(_))));
-        assert!(!connected.load(Ordering::SeqCst));
     }
     /// Google ends a long generation with `CONTINUATION` and a token, and Adam asks for
     /// the rest with a second request on the same, already spent permit. The broker
@@ -2718,6 +3416,293 @@ mod tls_tests {
             assert!(crate::model_selection::attached_model(&instance).is_err());
         }
     }
+
+    #[tokio::test]
+    async fn pooled_client_reuses_tls_connection_across_sequential_calls() {
+        use http_body_util::Full;
+        use hyper::{Request, Response, body::Bytes, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::AtomicUsize;
+
+        let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.signing_key.serialize_der())),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let served_reqs = Arc::new(AtomicUsize::new(0));
+        let accepted_c = accepted_conns.clone();
+        let served_c = served_reqs.clone();
+
+        let server = tokio::spawn(async move {
+            let body = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-test\",\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let accepted_c = accepted_c.clone();
+                let served_c = served_c.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    accepted_c.fetch_add(1, Ordering::SeqCst);
+                    let io = TokioIo::new(tls);
+                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        served_c.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(200)
+                                    .header("content-type", "text/event-stream")
+                                    .body(Full::new(Bytes::from_static(body.as_bytes())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let root = format!("https://localhost:{port}");
+        let configured = Config::parse(&root, "a".repeat(64), leaf.cert.pem().as_bytes()).unwrap();
+        let n = 20usize;
+        for _ in 0..n {
+            let remote: SharedModel = Arc::new(
+                AnthropicModel::new(
+                    "claude-test",
+                    ModelAuth::Source(Arc::new(PermitSource("p".repeat(64)))),
+                )
+                .with_base_url(format!("{root}/anthropic/v1"))
+                .with_http_client(configured.client.clone())
+                .with_header(
+                    "x-model-service-authorization",
+                    format!("Bearer {}", configured.service),
+                ),
+            );
+            let mut stream = send(
+                remote,
+                ModelRequest::default(),
+                &CancelToken::new(),
+                Duration::from_secs(30),
+            )
+            .await
+            .ok()
+            .unwrap();
+            while let Some(part) = stream.next().await {
+                part.unwrap();
+            }
+        }
+        let conns = accepted_conns.load(Ordering::SeqCst);
+        let reqs = served_reqs.load(Ordering::SeqCst);
+        server.abort();
+        assert_eq!(reqs, n);
+        assert_eq!(
+            conns, 1,
+            "pooled client must reuse 1 TLS connection across {n} calls"
+        );
+    }
+
+    #[tokio::test]
+    async fn pooled_client_preserves_connect_vs_post_connect_error_classification() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1) A warm pooled connection that drops before headers on call #2 must classify
+        // as Failed(outcome_unknown_error()), NOT Unavailable, even though RecordConnect
+        // did not run for the reused connection.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_c = accepted.clone();
+        let server = tokio::spawn(async move {
+            let body = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-test\",\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+            let (mut socket, _) = listener.accept().await.unwrap();
+            accepted_c.fetch_add(1, Ordering::SeqCst);
+            // Read request #1 and reply with keep-alive.
+            let mut buf = vec![0_u8; 8192];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            // Read request #2 on the SAME pooled connection, then drop before headers.
+            let _ = socket.read(&mut buf).await.unwrap();
+            drop(socket);
+        });
+
+        let client = transport(&[]).build().unwrap();
+        let make_remote = |base_url: String| -> SharedModel {
+            Arc::new(
+                AnthropicModel::new(
+                    "claude-test",
+                    ModelAuth::Source(Arc::new(PermitSource("p".repeat(64)))),
+                )
+                .with_base_url(base_url)
+                .with_http_client(client.clone()),
+            )
+        };
+
+        let mut stream = send(
+            make_remote(format!("http://{addr}/anthropic/v1")),
+            ModelRequest::default(),
+            &CancelToken::new(),
+            Duration::from_secs(30),
+        )
+        .await
+        .ok()
+        .unwrap();
+        while let Some(part) = stream.next().await {
+            part.unwrap();
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // Call #2 reuses the pooled connection; server reads the request and drops before headers.
+        let second = send(
+            make_remote(format!("http://{addr}/anthropic/v1")),
+            ModelRequest::default(),
+            &CancelToken::new(),
+            Duration::from_secs(30),
+        )
+        .await;
+        match second {
+            Err(Attempt::Failed(err)) => {
+                assert_eq!(err.to_string(), outcome_unknown_error().to_string());
+            }
+            Err(Attempt::Unavailable(err)) => {
+                panic!("reused-connection drop after request must not be Unavailable: {err}");
+            }
+            Err(Attempt::RateLimited { error, .. }) => {
+                panic!("unexpected rate limit: {error}");
+            }
+            Err(Attempt::Brief { error, .. }) => {
+                panic!("unexpected brief provider error: {error}");
+            }
+            Ok(_) => panic!("expected post-connect drop to fail"),
+        }
+        server.await.unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // 2) Now the server is gone: call #3 on the SAME pooled client cannot connect and
+        // must classify as Unavailable.
+        let third = send(
+            make_remote(format!("http://{addr}/anthropic/v1")),
+            ModelRequest::default(),
+            &CancelToken::new(),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert!(
+            matches!(third, Err(Attempt::Unavailable(_))),
+            "connect-refused on pooled client must classify as Unavailable"
+        );
+
+        // 3) Connect timeout (reqwest's outer TimeoutLayer drops the RecordConnect future)
+        // must also classify as Unavailable, not Failed(outcome_unknown).
+        let slow_tls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_tls.local_addr().unwrap();
+        let slow_server = tokio::spawn(async move {
+            // Accept TCP but never complete the TLS handshake so connect_timeout fires.
+            let (_socket, _) = slow_tls.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let short_timeout_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(100))
+            .tls_built_in_root_certs(false)
+            .connector_layer(RecordConnect)
+            .build()
+            .unwrap();
+        let timed_out_remote: SharedModel = Arc::new(
+            AnthropicModel::new(
+                "claude-test",
+                ModelAuth::Source(Arc::new(PermitSource("p".repeat(64)))),
+            )
+            .with_base_url(format!("https://{slow_addr}/anthropic/v1"))
+            .with_http_client(short_timeout_client),
+        );
+        let timed_out = send(
+            timed_out_remote,
+            ModelRequest::default(),
+            &CancelToken::new(),
+            Duration::from_secs(30),
+        )
+        .await;
+        slow_server.abort();
+        assert!(
+            matches!(timed_out, Err(Attempt::Unavailable(_))),
+            "connect timeout must classify as Unavailable"
+        );
+    }
+
+    /// The broker's proxy closes a kept-alive connection once it has been idle. The next
+    /// call must see that close, connect again and succeed, not reuse the dead connection.
+    #[tokio::test]
+    async fn pooled_client_reconnects_after_the_broker_closes_an_idle_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let body = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-test\",\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0_u8; 8192];
+                let _ = socket.read(&mut buf).await.unwrap();
+                socket.write_all(response.as_bytes()).await.unwrap();
+                // Idle close: the connection stays open briefly, then the server ends it.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let client = transport(&[]).build().unwrap();
+        for _ in 0..2 {
+            let remote: SharedModel = Arc::new(
+                AnthropicModel::new(
+                    "claude-test",
+                    ModelAuth::Source(Arc::new(PermitSource("p".repeat(64)))),
+                )
+                .with_base_url(format!("http://{addr}/anthropic/v1"))
+                .with_http_client(client.clone()),
+            );
+            let mut stream = send(
+                remote,
+                ModelRequest::default(),
+                &CancelToken::new(),
+                Duration::from_secs(30),
+            )
+            .await
+            .ok()
+            .expect("a call after an idle close connects again");
+            while let Some(part) = stream.next().await {
+                part.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        // Two accepts means the second call opened a new connection.
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 /// A hosted model call driven through Adam's model step and its retry rule, against a
@@ -2811,6 +3796,25 @@ pub(crate) mod stream_fixture {
         (url, received)
     }
 
+    /// The URL of a broker that answers each call with `opening` and then drops the
+    /// connection in the middle of the body.
+    pub(crate) async fn cut(opening: String) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                read_request(&mut socket).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{opening}\r\n",
+                    opening.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        url
+    }
+
     async fn read_request(socket: &mut tokio::net::TcpStream) {
         let mut request = Vec::new();
         let mut buffer = [0u8; 8192];
@@ -2838,10 +3842,11 @@ pub(crate) mod stream_fixture {
     }
 
     /// The broker-backed model, sent the way `reserve_and_send` sends an admitted call:
-    /// each call builds its own remote on its own [`call_client`].
+    /// all calls share one pooled [`reqwest::Client`] built by [`transport`].
     struct Hosted {
         descriptor: SharedModel,
         remote: fn(&str, reqwest::Client) -> SharedModel,
+        client: reqwest::Client,
         url: String,
     }
     impl LanguageModel for Hosted {
@@ -2853,28 +3858,70 @@ pub(crate) mod stream_fixture {
         }
         fn stream(&self, request: ModelRequest) -> BoxFuture<'_, ModelResult<ModelStream>> {
             Box::pin(async move {
-                let connected = Arc::new(AtomicBool::new(false));
-                let client = call_client(&[], connected.clone()).unwrap();
                 send(
-                    (self.remote)(&self.url, client),
+                    (self.remote)(&self.url, self.client.clone()),
                     request,
                     &CancelToken::new(),
                     Duration::from_secs(30),
-                    &connected,
                 )
                 .await
                 .map_err(
                     |(Attempt::Failed(error)
                      | Attempt::Unavailable(error)
-                     | Attempt::RateLimited { error, .. })| error,
+                     | Attempt::RateLimited { error, .. }
+                     | Attempt::Brief { error, .. })| error,
                 )
             })
         }
     }
-    fn hosted_with(url: &str, remote: fn(&str, reqwest::Client) -> SharedModel) -> SharedModel {
-        Arc::new(Hosted {
-            descriptor: remote(url, reqwest::Client::new()),
+    /// [`Hosted`] with the agent's own waits: Studio's unavailability and rate limits are
+    /// waited out (`wait_out_unavailability`) before a failure reaches the harness.
+    struct Waited(Hosted);
+    impl LanguageModel for Waited {
+        fn provider(&self) -> &str {
+            self.0.descriptor.provider()
+        }
+        fn model_id(&self) -> &str {
+            self.0.descriptor.model_id()
+        }
+        fn stream(&self, request: ModelRequest) -> BoxFuture<'_, ModelResult<ModelStream>> {
+            Box::pin(async move {
+                let cancel = CancelToken::new();
+                wait_out_unavailability(None, || {
+                    send(
+                        (self.0.remote)(&self.0.url, self.0.client.clone()),
+                        request.clone(),
+                        &cancel,
+                        Duration::from_secs(30),
+                    )
+                })
+                .await
+            })
+        }
+    }
+    /// The broker-backed Anthropic model, with the agent's waits.
+    pub(crate) fn hosted_waited(url: &str) -> SharedModel {
+        let client = transport(&[]).build().unwrap();
+        let remote: fn(&str, reqwest::Client) -> SharedModel = |url, client| {
+            Arc::new(
+                AnthropicModel::new("claude-test", permit())
+                    .with_base_url(format!("{url}/anthropic/v1"))
+                    .with_http_client(client),
+            )
+        };
+        Arc::new(Waited(Hosted {
+            descriptor: remote(url, client.clone()),
             remote,
+            client,
+            url: url.to_owned(),
+        }))
+    }
+    fn hosted_with(url: &str, remote: fn(&str, reqwest::Client) -> SharedModel) -> SharedModel {
+        let client = transport(&[]).build().unwrap();
+        Arc::new(Hosted {
+            descriptor: remote(url, client.clone()),
+            remote,
+            client,
             url: url.to_owned(),
         })
     }
@@ -2923,6 +3970,7 @@ pub(crate) mod stream_fixture {
             attempt += 1;
             let settings = ModelCallSettings {
                 inline_completion_journal: None,
+                usage_observation: None,
                 approval_resume_tools: Default::default(),
                 approval_resume_contexts: Default::default(),
                 model: hosted(url),

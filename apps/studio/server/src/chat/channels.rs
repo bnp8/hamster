@@ -3,7 +3,9 @@
 //! A channel is `on` unless an operator sets it. `off` keeps the bot out of ambient engagement
 //! (no buffering, no decisions); `shadow` runs every decision and records it but posts nothing;
 //! `on` posts. A mute does the same as `off` for one channel or one thread, for a while or for
-//! good. Mentions and direct messages are answered in every mode and under every mute.
+//! good, and each person who mentions the bot there gets one private note per mute. Mentions are
+//! answered in every mode, direct messages in every mode and under every mute. Delivery cards
+//! (`notice`) post under both.
 use super::{Provider, setup};
 use crate::{
     AppState,
@@ -176,7 +178,8 @@ pub(crate) async fn mute(
     .execute(pool)
     .await?;
     if thread.is_none()
-        && let Err(error) = super::ambient::offer::record_mute_feedback(pool, install, conversation).await
+        && let Err(error) =
+            super::ambient::offer::record_mute_feedback(pool, install, conversation).await
     {
         tracing::warn!(%install, conversation, %error, "could not record mute calibration feedback");
     }
@@ -202,7 +205,9 @@ pub(crate) async fn unmute(
         > 0)
 }
 
-/// Sets or clears one person's quiet setting. True when it now holds.
+/// Sets or clears one person's quiet setting. Turning it on also marks
+/// the person's buffered messages that no burst has claimed yet as decided, so none of them gets
+/// an unasked reply or reaction; they stay stored as context for other people's bursts.
 pub(crate) async fn set_quiet(
     pool: &PgPool,
     install: Uuid,
@@ -210,7 +215,8 @@ pub(crate) async fn set_quiet(
     quiet: bool,
 ) -> AppResult<()> {
     let sql = if quiet {
-        "INSERT INTO chat_quiet(install_id,external_user_id) VALUES($1,$2) ON CONFLICT DO NOTHING"
+        "WITH q AS (INSERT INTO chat_quiet(install_id,external_user_id) VALUES($1,$2) ON CONFLICT DO NOTHING) \
+         UPDATE chat_ambient_messages SET decided_at=now() WHERE install_id=$1 AND external_user_id=$2 AND decided_at IS NULL"
     } else {
         "DELETE FROM chat_quiet WHERE install_id=$1 AND external_user_id=$2"
     };

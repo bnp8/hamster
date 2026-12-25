@@ -75,6 +75,20 @@ checksums, byte sizes, recorded source commits, and compatibility policy. A
 Linux tenant release may also name a qualified VM image. A release for another
 platform is rejected before artifact staging or service changes.
 
+During signing-key rotation a local installation's anchor file
+(`updates/bootstrap/<baseline>/release-public-key.pem`) never changes. Bootstrap
+CLIs from before rotation compare it byte for byte with their compiled key before
+they dispatch a command, so they keep working after an update. A newer helper
+records its added keys in `release-trust-extension.pem` beside the anchor. It
+writes that file only when the bundle contains every anchor key, the installed
+selection verifies with the current keys, and the running helper is the launcher
+staged from that selection. Every reader refuses an extension file that omits an
+anchor key. If an anchor holds a bundle (written by the first rotation release),
+the next helper restores the single original key and moves the bundle to the
+extension file. It refuses an anchor that carries a key it does not know. Until
+bootstrap CLIs are refreshed, releases must stay signed with the original P-256
+key, because pre-rotation bootstraps verify the selection with only that key.
+
 The Mac adapter accepts immutable assets from
 `https://github.com/gethamster/system/releases/download/RELEASE_TAG/ASSET_NAME`.
 Each scope has its own signed `system-update-SCOPE-darwin-arm64.json` envelope.
@@ -83,9 +97,19 @@ The normal Mac update target is the newest published, non-prerelease release car
 uses the existing authenticated `gh` client. Mac installations do not need a
 GCP account, service-account key, tenant project, or dashboard status record.
 
-Guests read artifacts only from `gs://<artifact-bucket>/`. The stable envelope is `channels/stable.json`; pinned releases resolve to `releases/<release-id>/manifest.json`. Current installations select application releases through the signed System release tracks; the legacy fixed-canary channel is retired. Every image includes its own signed `manifest.json` and catalog in the distribution directory so initial receipts and rollback retain verified provenance.
+Private Linux installations read artifacts from either `gs://<artifact-bucket>/`
+or `s3://<artifact-bucket>/`, selected by the configured update manifest URI. The stable envelope is `channels/stable.json`; pinned releases resolve to `releases/<release-id>/manifest.json`. Current installations select application releases through the signed System release tracks; the legacy fixed-canary channel is retired. Every image includes its own signed `manifest.json` and catalog in the distribution directory so initial receipts and rollback retain verified provenance.
 
-The guest uses its attached service account's metadata credentials. It does not require a downloaded service-account key. HTTP requests have deadlines, reject redirects, encode GCS object names, and enforce response-size limits. Archives stream to disk instead of being buffered in memory. Image baking, new-artifact staging, and portable native installations verify archive checksums, contents, executable architecture, and per-file receipts. Host startup and reuse of prepared artifacts validate the protected root-owned receipt, artifact identity, exact file inventory, executable header, and nonwritable ownership chain without decompressing or rehashing each payload. Existing writable or untrusted prepared directories are rejected before any permission repair. The native preparer caps each actual decompressed stream and declared payload at 4 GiB, counts at most 100,000 filesystem entries and 100,000 metadata headers, with a combined raw-header cap of 100,000 on Linux and 200,000 on macOS, bounds extension metadata to 64 KiB per entry and 16 MiB in aggregate, and allows at most 16 MiB of trailing zero padding for legacy producers. A bounded raw-header preflight runs before extraction or automatic tar metadata allocation. The 512 MiB disk reserve is checked before copying, before extraction, and before each payload write. Signed cached release metadata and archives permit rollback while release storage is unavailable.
+Google-hosted installations use their attached service account's metadata
+credentials. AWS installations use `AWS_REGION` (or `AWS_DEFAULT_REGION`) and
+short-lived credentials from the standard AWS environment, web identity, EKS
+Pod Identity, or EC2 instance role. Private S3 downloads retain bounded streaming;
+temporary signed URLs stay inside the process and are never included in errors.
+S3 status writes use entity-tag conditions, and native EC2 status records obtain
+the instance and AMI identity through IMDSv2. Installation roles need read access
+to the selected artifact bucket and their own control records, plus read/write
+access to their own status prefix. They need no stored access key. HTTP requests
+have deadlines, reject redirects, encode object names, and enforce response-size limits. Archives stream to disk instead of being buffered in memory. Image baking, new-artifact staging, and portable native installations verify archive checksums, contents, executable architecture, and per-file receipts. Host startup and reuse of prepared artifacts validate the protected root-owned receipt, artifact identity, exact file inventory, executable header, and nonwritable ownership chain without decompressing or rehashing each payload. Existing writable or untrusted prepared directories are rejected before any permission repair. The native preparer caps each actual decompressed stream and declared payload at 4 GiB, counts at most 100,000 filesystem entries and 100,000 metadata headers, with a combined raw-header cap of 100,000 on Linux and 200,000 on macOS, bounds extension metadata to 64 KiB per entry and 16 MiB in aggregate, and allows at most 16 MiB of trailing zero padding for legacy producers. A bounded raw-header preflight runs before extraction or automatic tar metadata allocation. The 512 MiB disk reserve is checked before copying, before extraction, and before each payload write. Signed cached release metadata and archives permit rollback while release storage is unavailable.
 
 The updater admits new cache bytes within a 3 GiB logical-size budget. A missing
 archive or catalog also requires 512 MiB of free disk beyond its size. A verified
@@ -131,7 +155,8 @@ An interrupted update leaves its journal durable and blocks competing
 application and lifecycle mutations. On Linux it also blocks OS maintenance
 and VM replacement. `system update --rollback` performs explicit recovery. If
 rollback health checks fail, the journal remains and status reports
-`recovery_required`.
+`recovery_required`. After a failed update that converted sandbox keys,
+`system update --rollback` retries that release instead of going back.
 
 An update that replaces Studio first copies the Studio database (`pg_dump`) into the update state, and refuses before anything stops when the copy and a 512 MiB reserve would not fit on disk. If that same update fails and rolls back, the copy is restored before the previous Studio starts, so a migration the newer Studio applied cannot keep the previous one down. The newer Studio ran only inside the update's readiness window, so the restore discards at most what it wrote there. The copy is removed when the update is committed; a later explicit rollback keeps the database and relies on the previous Studio accepting a newer, additive schema.
 
@@ -139,7 +164,7 @@ Signed schema ranges are admission requirements. A required schema that the host
 
 An Agent release whose authored `sourceRevision` differs from the installed one is an owner migration. The updater admits it only when the Agent itself is selected, both owners are known and unambiguous, and the signed release names the new owner in `authored_owner_revision`; a release that omits the field cannot change the owner. A native installation runs one Agent per state and replaces it in place: the update stops the previous owner, renders the new revision into Studio's and the Agent's organization routes on the same listener and Agent state, and starts it. The new owner admits none of the previous build's runs, so an operator compatibility list for them is dropped. Studio then moves conversations to the new owner (ADR 0008): conversations in a serving team workspace follow at once and keep their sessions, a delivery thread keeps the sandbox and grant it booted with, and any other conversation ends its session once idle and continues on the new owner from Studio's transcript. If the new owner does not become ready, the update journal restores the previous configuration and revision, which migrates back the same way. A Studio-only update keeps the installed owner, so it stays held when the release names another one.
 
-Studio's poll and `system update` run the CLI that installed the system until an update selects a newer one. When that CLI refuses the selected track's release, it downloads and verifies the release's own `system-helper`, copies it to `updates/handoff/system`, and runs the same command with it once (`SYSTEM_UPDATE_HANDED_OFF` marks that run, so its refusal is final). A Studio that this run restarts polls through that fixed copy, which a rollback's cleanup leaves in place. A newer release's admission rules therefore reach an installation whose own CLI predates them. CLIs from before about 21:30 UTC on 3 December 2026 have no hand-off and refuse every Agent owner change; re-running the installer replaces them.
+Studio's poll and `system update` run the CLI that installed the system until an update selects a newer one. When that CLI refuses the selected track's release, it downloads and verifies the release's own `system-helper`, copies it to `updates/handoff/system`, and runs the same command with it once (`SYSTEM_UPDATE_HANDED_OFF` marks that run, so its refusal is final). A release that failed its health check is held, not handed off. A Studio that this run restarts polls through that fixed copy, which a rollback's cleanup leaves in place. A newer release's admission rules therefore reach an installation whose own CLI predates them. CLIs from before about 21:30 UTC on 3 December 2026 have no hand-off and refuse every Agent owner change; re-running the installer replaces them.
 
 Publishing a stable channel does not authorize an unsupported migration. Release publishers must assert backward compatibility only after testing it; schema-changing work requires its explicit migration path.
 
@@ -171,7 +196,7 @@ The guest conditionally writes only its own report:
 gs://<status-bucket>/runtime-status/<tenant>/current.json
 ```
 
-Reports include the persistent installation UUID, actual GCE instance ID and boot image, acknowledged desired generation, System version, catalog digest, per-artifact versions, per-service health, status, maintenance operation, and quiescence. They do not contain internal credentials or rendered catalogs. IAM must grant read access to release objects and the tenant's own desired object, plus status-object read/write access only under its own report prefix. No queue or Firestore dependency is introduced.
+Reports include the persistent installation UUID, actual cloud instance ID and boot image, acknowledged desired generation, System version, catalog digest, per-artifact versions, per-service health, status, maintenance operation, and quiescence. They do not contain internal credentials or rendered catalogs. IAM must grant read access to release objects and the tenant's own desired object, plus status-object read/write access only under its own report prefix. No queue or Firestore dependency is introduced.
 
 ## Validation boundary
 
@@ -276,6 +301,15 @@ own executable), but a Mac package cannot, so the Mac catalog gains a
 `sandbox-agent` component: a directory holding `agent.json` and `agent.tar.gz`
 from `apps/agent/scripts/native_package.py` run for `linux/arm64`. The Mac
 `assemble` step refuses to compose without that payload when the catalog lacks it.
+
+That sandbox agent is the agent Studio calls for Chief, but it is published as its
+own component, apart from Studio and the Mac `agent`. Its Releases recipe,
+`.dagger/sandbox-agent-darwin.json`, builds it from the agent's own source paths
+and SDK input on `linux/arm64`, so every agent change rebuilds it. `assemble` also
+reads `contracts/interfaces.json` at the Studio and sandbox agent commits the
+catalog would pair and refuses it when either speaks a level the other does not
+serve. A Studio that signs a newer session proof than a stale sandbox agent
+accepts would otherwise install and refuse every Chief message.
 
 `scripts/portable-native-release.py` assembles the same schema-1 release payload
 used by the shared engine. It retains the complete native catalog and its

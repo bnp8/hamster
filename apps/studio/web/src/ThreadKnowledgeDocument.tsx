@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { X } from "lucide-react";
-import { isTransientError, operationId, post, request } from "./api";
+import { operationId, post, request } from "./api";
 import { KnowledgeDocument } from "./KnowledgeDocument";
-import type { DocumentView } from "./knowledge-types";
+import type { BuildRequest, DocumentView } from "./knowledge-types";
 import { failedReadOutcome, userMessage } from "./api-errors.mjs";
 import { withinTextLimit } from "./text-limit.mjs";
 import { decidedFacts } from "./knowledge.mjs";
@@ -22,14 +21,6 @@ export function ThreadKnowledgeDocument({ projectId, orgId, documentId, currentU
   onOpen: (id: string) => void;
   onClose: () => void;
 }) {
-  const [client] = useState(() => new QueryClient({ defaultOptions: { queries: {
-    retry: (attempt, failure) => attempt < 1 && isTransientError(failure),
-  } } }));
-  useEffect(() => {
-    const clear = () => client.clear();
-    window.addEventListener("studio-session-expired", clear);
-    return () => { window.removeEventListener("studio-session-expired", clear); client.clear(); };
-  }, [client]);
   const [view, setView] = useState<DocumentView | null>(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
@@ -64,18 +55,19 @@ export function ThreadKnowledgeDocument({ projectId, orgId, documentId, currentU
     window.addEventListener("focus", quiet);
     return () => { controller.abort(); clearInterval(timer); window.removeEventListener("focus", quiet); };
   }, [path, waiting]);
-  async function decide(action: "accept" | "reject" | "retire", file?: string) {
+  async function decide(action: "accept" | "reject" | "retire", file?: string, build?: BuildRequest) {
     if (!view || pending) return;
     if (!withinTextLimit(rationale)) { setDecisionError("Keep the reason to 4,000 bytes or fewer."); return; }
     setPending(true); setDecisionError("");
     try {
-      const decided = await post<{ revision: string | null; action?: string }>(`/api/v1/projects/${encodeURIComponent(projectId)}/knowledge/decisions`, {
-        operationId: operationId(), fileId: file ?? view.document.id, revision: view.revision, action, rationale,
+      const decided = await post<{ revision: string | null; action?: string; buildStatus?: string }>(`/api/v1/projects/${encodeURIComponent(projectId)}/knowledge/decisions`, {
+        operationId: operationId(), fileId: file ?? view.document.id, revision: view.revision, action, rationale, build,
       });
       setRationale("");
       const revision = decided.revision ?? view.revision;
       if (!file) setView({ ...view, revision, head: revision, document: { ...view.document, revision, ...decidedFacts(decided.action ?? action) } });
       setReload(value => value + 1);
+      return decided.buildStatus;
     } catch (failure) {
       if ((failure as { status?: number })?.status !== 409) { setDecisionError(userMessage(failure, "The decision was not recorded. Refresh the page.")); return; }
       // Someone else decided or changed it first: show the latest. The page says what changed, and the reason stays.
@@ -83,12 +75,12 @@ export function ThreadKnowledgeDocument({ projectId, orgId, documentId, currentU
     }
     finally { setPending(false); }
   }
-  return <QueryClientProvider client={client}>{view ? <KnowledgeDocument key={documentId} view={view} projectId={projectId} orgId={orgId} currentUserId={currentUserId} currentThreadId={currentThreadId}
+  return view ? <KnowledgeDocument key={documentId} view={view} projectId={projectId} orgId={orgId} currentUserId={currentUserId} currentThreadId={currentThreadId}
     onClose={onClose} onShared={() => setReload(value => value + 1)} onSaved={setView}
     rationale={rationale} setRationale={setRationale} decisionError={decisionError} pending={pending} open={onOpen} decide={decide} />
     : <section className="flex min-h-0 flex-1 flex-col gap-4">
       <div className="flex justify-end"><Button variant="ghost" size="icon-sm" aria-label="Close knowledge" onClick={onClose}><X size={16} /></Button></div>
       {error ? <div className="grid gap-3"><p role="alert">{error}</p><Button variant="outline" className="justify-self-start" onClick={() => setReload(value => value + 1)}>Retry</Button></div>
         : <LoadingPulse label="Loading document…" />}
-    </section>}</QueryClientProvider>;
+    </section>;
 }

@@ -13,8 +13,9 @@ export const VOCABULARY = [
   { buttons: ["Accept", "Reject"], meaning: "Decide a proposal here" },
   { buttons: ["Accepting…", "Rejecting…"], busy: true, meaning: "The decision is on its way" },
   { buttons: ["Open in Hamster"], meaning: "The card's Hamster page" },
+  { buttons: ["Connect"], meaning: "Start a sign-in outside the chat" },
   { buttons: ["Review in Hamster"], outline: true, meaning: "Decided in Hamster, not here" },
-  { buttons: ["Show more", "Show all"], outline: true, meaning: "More rows, or every row fullscreen" },
+  { buttons: ["Show more", "Show all", "Show less"], outline: true, meaning: "More rows, or every row: fullscreen, else in place" },
 ];
 
 /**
@@ -44,17 +45,10 @@ export const SURFACES = [
   {
     id: "decisions", name: "Decisions", tool: "open_decisions",
     states: [
-      { id: "proposals", label: "You may decide", result: "decisions-open.shaped" },
-      { id: "review", label: "Read only", result: "decisions-review.shaped" },
+      { id: "proposals", label: "Waiting on you", result: "decisions-open.shaped" },
+      { id: "review", label: "Other proposals", result: "decisions-review.shaped" },
       { id: "empty", label: "Empty", result: "decisions-empty.shaped" },
       { id: "error", label: "Unavailable", result: "refusal-unavailable.shaped" },
-    ],
-  },
-  {
-    id: "search", name: "Find decisions", tool: "find_decisions",
-    states: [
-      { id: "results", label: "Results", result: "decisions-find.shaped", input: { query: "rollback" } },
-      { id: "empty", label: "No match", result: "decisions-find-empty.shaped", input: { query: "kubernetes autoscaling" } },
     ],
   },
   {
@@ -67,6 +61,7 @@ export const SURFACES = [
       { id: "completed", label: "Completed", result: "capture-completed.shaped", input: { title: "Hold EU-Frankfurt at the 25% step through Resolve week" } },
       { id: "nothing-proposed", label: "Nothing proposed", result: "capture-completed-nothing.shaped", input: { title: "Hold EU-Frankfurt at the 25% step through Resolve week" } },
       { id: "failed", label: "Failed", result: "capture-failed.shaped" },
+      { id: "ask-cancelled", label: "Ask cancelled", result: "capture-cancelled.shaped" },
       { id: "failed-proposed", label: "Failed after proposing", result: "capture-failed-proposed.shaped", input: { title: "Hold EU-Frankfurt at the 25% step through Resolve week" } },
       { id: "cancelled", label: "Cancelled", input: { title: "Hold EU-Frankfurt at the 25% step through Resolve week" }, cancel: true },
     ],
@@ -82,12 +77,22 @@ export const SURFACES = [
     ],
   },
   {
+    id: "source", name: "Source", tool: "show_source",
+    states: [
+      { id: "connect-github", label: "Connect GitHub", result: "source-connect-github.shaped", input: { service: "github" } },
+      { id: "connecting", label: "Opening the sign-in", result: "source-connect-github.shaped", input: { service: "github" }, act: { click: "Connect" }, calls: { update: "hold" } },
+      { id: "connect-subscription", label: "Connect Claude", result: "source-connect-claude.shaped", input: { service: "claude" } },
+      { id: "connected", label: "Connected", result: "source-connected.shaped", input: { service: "github" } },
+    ],
+  },
+  {
     id: "thread", name: "Thread", tool: "show_thread",
     states: [
       { id: "working", label: "Working", result: "thread-working.shaped" },
       { id: "question", label: "Needs input", result: "thread-question.shaped" },
       { id: "blocked", label: "Delivery blocked", result: "thread-blocked.shaped" },
       { id: "delivered", label: "Delivered", result: "thread-delivered.shaped" },
+      { id: "verdict", label: "Verdict in progress", result: "thread-verdict.shaped" },
       { id: "available", label: "Change available", result: "thread-change-available.shaped" },
       { id: "submitting", label: "Submitting", result: "thread-change-available.shaped", act: { click: "Submit for review" }, calls: { submit_change: "hold" } },
       { id: "pending", label: "Awaiting approval", result: "thread-change-pending.shaped" },
@@ -97,6 +102,7 @@ export const SURFACES = [
       { id: "held", label: "Held", result: "thread-change-held.shaped" },
       { id: "no-access", label: "No merge access", result: "thread-change-no-merge-access.shaped" },
       { id: "github-pending", label: "Pull request awaiting approval", result: "thread-change-github-pending.shaped" },
+      { id: "conversation", label: "Conversation", result: "thread-conversation.shaped", mode: "fullscreen" },
       { id: "not-found", label: "Not found", result: "refusal-not-found.shaped" },
     ],
   },

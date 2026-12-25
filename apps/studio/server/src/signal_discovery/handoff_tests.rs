@@ -30,13 +30,52 @@ async fn postgres_a_member_turns_the_incident_handoff_on_and_off() -> anyhow::Re
     // the read past the page's bound while "slow".
     let signals = Arc::new(std::sync::Mutex::new("up"));
     let mode = signals.clone();
+    let head = Uuid::new_v4();
+    let incident = Uuid::new_v4();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
-    let routes = axum::Router::new().fallback(move || {
+    let routes = axum::Router::new().fallback(move |uri: axum::http::Uri| {
         let mode = *mode.lock().unwrap();
         async move {
             match mode {
-                "up" => Json(json!({"items":[],"next_cursor":""})).into_response(),
+                "cursor_missing" | "snapshot_down" | "staging" | "installation" | "unreadable" => {
+                    let query = uri.query().unwrap_or_default();
+                    let project = query.split('&').find_map(|pair| pair.strip_prefix("project_id=")).unwrap();
+                    let record = |id: Uuid, status: &str, opened_at| json!({
+                        "id": id, "issue_id": incident, "project_id": project, "tenant_id": "workspace",
+                        "scope": if mode == "installation" { "inference" } else { "product" },
+                        "environment": if matches!(mode, "staging" | "installation") { "staging" } else { "production" },
+                        "service": "checkout", "opened_at": opened_at, "status": status
+                    });
+                    let now = chrono::Utc::now();
+                    if uri.path() == "/v1/incidents" {
+                        if mode == "snapshot_down" {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        let open = record(incident, "open", now - chrono::TimeDelta::hours(1));
+                        return Json(json!({"items":[open, open,
+                            record(Uuid::new_v4(), "recovered", now),
+                            record(Uuid::new_v4(), "open", now - chrono::TimeDelta::days(1))
+                        ]})).into_response();
+                    }
+                    // "unreadable" answers events but not the incident.
+                    if mode == "unreadable" {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if uri.path() == format!("/v1/incidents/{incident}") {
+                        return Json(record(incident, "open", now)).into_response();
+                    }
+                    if query.contains("head=true") || query.contains(&format!("after={head}")) {
+                        return Json(json!({"items":[],"next_cursor":head})).into_response();
+                    }
+                    StatusCode::NOT_FOUND.into_response()
+                }
+                "up" => {
+                    let cursor = uri.query().unwrap_or_default().split('&')
+                        .find_map(|pair| pair.strip_prefix("after="))
+                        .unwrap_or_default();
+                    Json(json!({"items":[],"next_cursor":cursor})).into_response()
+                }
                 "slow" => {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     StatusCode::OK.into_response()
@@ -159,6 +198,20 @@ async fn postgres_a_member_turns_the_incident_handoff_on_and_off() -> anyhow::Re
             .bind(owner).fetch_one(&state.pool).await?;
         assert_eq!(left, 0, "no unused hand-off connection is left behind");
         sqlx::query("DROP TRIGGER handoff_save_fails ON signals_discovery_settings").execute(&state.pool).await?;
+        // Two members turn it on from Slack at once: one runs it, the other changes nothing and
+        // keeps no connection. A later try from Slack changes nothing either.
+        let slack = |actor| handoff::enable(&state, actor, org, project, false);
+        let (one, two) = tokio::join!(slack(owner), slack(manager));
+        assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
+        assert!(matches!(slack(owner).await, Err(AppError::Conflict(_))));
+        assert!(matches!(slack(manager).await, Err(AppError::Conflict(_))));
+        let live_connections: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_connections WHERE client_id=$1 AND revoked_at IS NULL")
+            .bind(handoff::CLIENT).fetch_one(&state.pool).await?;
+        assert_eq!(live_connections, 1);
+        handoff::turn_off(State(state.clone()), as_user(owner), Path((org, project))).await?;
+        // A connection made just now, even one ended again, puts off the renewal checked below.
+        sqlx::query("UPDATE agent_connections SET created_at=now()-interval '1 hour' WHERE client_id=$1")
+            .bind(handoff::CLIENT).execute(&state.pool).await?;
         let on = body(turn_on(owner).await?).await?;
         assert_eq!((on["on"].clone(), on["operator"].clone(), on["active"].clone()), (json!(true), json!(false), json!(true)), "{on}");
         assert_eq!(on["turnedOnBy"]["id"], json!(owner));
@@ -167,6 +220,32 @@ async fn postgres_a_member_turns_the_incident_handoff_on_and_off() -> anyhow::Re
         let own = held().await?;
         assert_eq!(connection(own).await?, (owner, "incident-handoff".to_owned(), "Incident hand-off".to_owned(), true, true));
         assert_eq!(worker::grants(&state).await?.get(&project), Some(&own));
+
+        sqlx::query("INSERT INTO signals_discovery_jobs(id,org_id,project_id,source_key,kind,title,summary,reference,state,created_at)
+                     VALUES (gen_random_uuid(),$1,$2,'suggestion','trace','Investigate timeout','','{\"scope\":\"product\"}','suggested', now() - interval '1 hour')")
+            .bind(org).bind(project).execute(&state.pool).await?;
+        sqlx::query("INSERT INTO signals_discovery_jobs(id,org_id,project_id,source_key,kind,title,summary,reference,state)
+                     SELECT gen_random_uuid(),$1,$2,'failed:' || item,'feedback','Failed analysis','','{}','failed'
+                     FROM generate_series(1, 100) AS item")
+            .bind(org).bind(project).execute(&state.pool).await?;
+        let results = super::suggestions_for(&state, owner, org, project).await?;
+        let items = results["items"].as_array().expect("suggestions list");
+        assert_eq!(items.len(), 101);
+        assert_eq!(items.iter().filter(|item| item["status"] == "suggested").count(), 1);
+        sqlx::query("INSERT INTO signals_discovery_jobs(id,org_id,project_id,source_key,kind,title,reference,state,created_at)
+                     SELECT gen_random_uuid(),$1,$2,'older:' || item,'feedback','Older suggestion','{}','suggested', now() - interval '2 hours'
+                     FROM generate_series(1, 100) AS item")
+            .bind(org).bind(project).execute(&state.pool).await?;
+        sqlx::query("UPDATE signals_discovery_jobs SET state='pending' WHERE project_id=$1 AND source_key='failed:1'")
+            .bind(project).execute(&state.pool).await?;
+        let results = super::suggestions_for(&state, owner, org, project).await?;
+        let items = results["items"].as_array().expect("suggestions list");
+        for (status, count) in [("suggested", 100), ("failed", 99), ("pending", 1)] {
+            assert_eq!(items.iter().filter(|item| item["status"] == status).count(), count);
+        }
+        sqlx::query("DELETE FROM signals_discovery_jobs WHERE project_id=$1")
+            .bind(project).execute(&state.pool).await?;
+
         turn_on(owner).await?;
         assert_eq!(held().await?, own, "turning it on again as the same member keeps its connection");
 
@@ -179,6 +258,75 @@ async fn postgres_a_member_turns_the_incident_handoff_on_and_off() -> anyhow::Re
             assert_eq!((shown["active"].clone(), shown["stopped"].clone()), (json!(false), json!("signals")), "{down}: {shown}");
             assert!(started.elapsed() < Duration::from_secs(10), "{down}");
         }
+        *signals.lock().unwrap() = "up";
+
+        // A renewal today carried yesterday's saved position to the current grant.
+        sqlx::query("UPDATE signals_discovery_settings SET updated_at=now()-interval '2 hours' WHERE project_id=$1")
+            .bind(project).execute(&state.pool).await?;
+        let stale_cursor = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO signals_discovery_cursors(project_id,grant_id,cursor) VALUES($1,$2,$3)")
+            .bind(project).bind(own).bind(&stale_cursor).execute(&state.pool).await?;
+        *signals.lock().unwrap() = "cursor_missing";
+        let shown = body(read(owner).await?).await?;
+        assert_eq!(shown["active"], false);
+        assert_eq!(shown["stopped"], "cursor");
+        let position = || sqlx::query_scalar::<_, String>("SELECT cursor FROM signals_discovery_cursors WHERE project_id=$1")
+            .bind(project).fetch_one(&state.pool);
+        assert_eq!(position().await?, stale_cursor, "the status read must not reset the cursor");
+
+        *signals.lock().unwrap() = "snapshot_down";
+        assert!(worker::tick(&state, project, own, chrono::Utc::now()).await.is_err());
+        assert_eq!(position().await?, stale_cursor, "a failed snapshot must not skip the backlog");
+        *signals.lock().unwrap() = "cursor_missing";
+        worker::tick(&state, project, own, chrono::Utc::now()).await?;
+        assert_eq!(position().await?, head.to_string());
+        assert_eq!(body(read(owner).await?).await?["active"], true);
+        let queued: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT incident_id,source_key FROM signals_discovery_jobs WHERE project_id=$1")
+            .bind(project).fetch_all(&state.pool).await?;
+        assert_eq!(queued, vec![(incident, format!("incident:{incident}"))],
+            "only open incidents since enrollment are queued, once each");
+
+        // Only an application's production incident is handed off, by its environment when the
+        // job runs. An installation's incident is, whatever its environment.
+        let pass = async |answers: &'static str, change: &str| -> anyhow::Result<(String, Option<Uuid>, bool)> {
+            *signals.lock().unwrap() = answers;
+            sqlx::query("UPDATE signals_discovery_jobs SET state='pending',grant_id=NULL,conversation_id=NULL,
+                dispatched_at=NULL,analysis_input=NULL,next_attempt_at=now() WHERE project_id=$1")
+                .bind(project).execute(&state.pool).await?;
+            if !change.is_empty() {
+                sqlx::query(&format!("UPDATE signals_discovery_jobs SET {change} WHERE project_id=$1"))
+                    .bind(project).execute(&state.pool).await?;
+            }
+            // Sending to the agent may fail here: what counts is whether the job got that far.
+            let _ = worker::tick(&state, project, own, chrono::Utc::now()).await;
+            Ok(sqlx::query_as("SELECT state,grant_id,analysis_input IS NOT NULL FROM signals_discovery_jobs WHERE project_id=$1")
+                .bind(project).fetch_one(&state.pool).await?)
+        };
+        assert_eq!(pass("staging", "").await?, ("failed".into(), Some(own), false), "staging is skipped");
+        assert_eq!(pass("unreadable", "").await?, ("pending".into(), None, false),
+            "an incident Signals cannot show waits, and holds up nothing else");
+        let handed_off = |job: (String, Option<Uuid>, bool)| job.0 == "pending" && job.2;
+        // An installation's own incidents show only in the project with private Signals.
+        let shared = std::env::var("STUDIO_BACKEND_CREDENTIALS_JSON")?;
+        let private = json!({ studio_core::project_bindings::INSTANCE_SIGNALS: {
+            "organizationId": org, "tenantId": "workspace", "signalsToken": "instance",
+            "signalsConnection": {"studioProjectId": project, "url": format!("{origin}/"), "token": "private"}}});
+        // SAFETY: as above.
+        unsafe { std::env::set_var("STUDIO_BACKEND_CREDENTIALS_JSON", private.to_string()) };
+        assert!(handed_off(pass("installation", "").await?));
+        unsafe { std::env::set_var("STUDIO_BACKEND_CREDENTIALS_JSON", shared) };
+        assert!(handed_off(pass("cursor_missing", "").await?));
+        assert_eq!(
+            pass("staging", &format!("state='thread_pending',grant_id='{own}',analysis_outcome='suggested'")).await?.0,
+            "suggested", "no longer production once analyzed: it keeps the outcome and opens nothing");
+        // Investigate by hand has no incident to check.
+        assert!(handed_off(pass("staging", "kind='trace',incident_id=NULL,analysis_outcome=NULL,analysis_input='{}',
+                reference='{\"scope\":\"product\"}'").await?));
+        sqlx::query("DELETE FROM signals_discovery_jobs WHERE project_id=$1")
+            .bind(project).execute(&state.pool).await?;
+        sqlx::query("DELETE FROM signals_discovery_cursors WHERE project_id=$1")
+            .bind(project).execute(&state.pool).await?;
         *signals.lock().unwrap() = "up";
 
         // Start work changes code, so it turns on only once a repository is selected in Source.
@@ -537,15 +685,16 @@ async fn postgres_a_refused_handoff_renewal_waits_before_trying_again() -> anyho
             }
         };
 
-        // The member made 50 connections in the last 5 minutes, so none can be made for them.
-        sqlx::query("INSERT INTO agent_connections(id,actor_id,org_id,project_id,client_id,label,expires_at,revoked_at) SELECT gen_random_uuid(),$1,$2,$3,'filler','Filler',now()+interval '30 days',now() FROM generate_series(1,50)")
-            .bind(actor).bind(org).bind(member.project).execute(&state.pool).await?;
+        // Studio-held handoffs are exempt from the member's connection limit.
+        // Reject just the replacement in this isolated test schema.
+        sqlx::query("ALTER TABLE agent_connections ADD CONSTRAINT refuse_handoff CHECK (client_id <> 'incident-handoff') NOT VALID")
+            .execute(&state.pool).await?;
         handoff::renew(&state).await?;
-        assert_eq!(handoffs().await?, 0, "the member is at the connection limit");
+        assert_eq!(handoffs().await?, 0, "the replacement was refused");
 
-        // Room frees up, but the refusal was this worker's last try under 5 minutes ago.
-        sqlx::query("UPDATE agent_connections SET created_at=now()-interval '6 minutes' WHERE actor_id=$1 AND client_id='filler'")
-            .bind(actor).execute(&state.pool).await?;
+        // The connection can now be created, but this worker must still wait.
+        sqlx::query("ALTER TABLE agent_connections DROP CONSTRAINT refuse_handoff")
+            .execute(&state.pool).await?;
         handoff::renew(&state).await?;
         assert_eq!(handoffs().await?, 0, "a refused renewal is not tried again inside the wait");
         let held: Uuid = sqlx::query_scalar("SELECT grant_id FROM signals_discovery_settings WHERE project_id=$1")

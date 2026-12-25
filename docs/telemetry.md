@@ -14,8 +14,9 @@ Applications send OTLP HTTP or gRPC to the Studio origin. Studio forwards produc
 authentication to Signals. The producer credential fixes tenant, project, scope
 (`system`, `inference`, or `product`), and environment. Payload attributes cannot
 change that binding. The private collector batches exports, persists its bounded
-queue, retries ClickHouse outages, and reports rejected/dropped exports. Accepted
-ingestion means collector acceptance, not confirmed ClickHouse persistence.
+queue, and retries ClickHouse outages. Its rejection and drop counts cover the
+collector, not individual apps. An accepted batch may not yet be stored in
+ClickHouse.
 
 ClickHouse retains OTLP data for 30 days. Signals' SQLite store retains issues,
 occurrences, incident periods, investigation results, and existing release
@@ -46,8 +47,11 @@ share this instance's tenant depends on Signals answering each read with the
 requested project's own reader.
 In Settings, pick the project in the **Project** section's switcher, open
 Telemetry, add an application with its environment, and save the configuration
-immediately. Tokens are shown once. Both HTTP and gRPC configurations use
-standard `OTEL_EXPORTER_OTLP_*` variables.
+immediately. Tokens are shown once. Configure a standard OpenTelemetry exporter with the `OTEL_EXPORTER_OTLP_*` variables. No Hamster library is needed.
+On a serverless host such as Vercel, flush both traces and logs at the end of each request, because the host can pause the app before they are sent.
+
+After deploying, make one request, wait a minute, reload Telemetry for Last received, then find the service or trace ID in Traces.
+If Last received stays empty, check the endpoint, the protocol and the token in the exporter settings.
 **Last received** shows when the collector accepted a batch, with updates at
 most once a minute. It does not confirm that Signals opened an incident.
 Revocation rejects later exports and leaves historical telemetry in place.
@@ -78,7 +82,7 @@ least 5% and at least two report 5xx, or all of them do. Signals waits at least
 five minutes after each minute ends to give slow requests time to finish and export.
 An app that catches an error and returns HTTP 200 does not count as an HTTP
 failure. Signals reads qualifying error logs separately; a trace exporter
-alone does not send those logs.
+alone does not send those logs. Muting an error log does not mute a failing HTTP route.
 
 Set `http.route` to a stable route template, such as `/orders/{id}`, so requests
 to different orders count toward the same route. To give the error a name,
@@ -88,10 +92,25 @@ OpenTelemetry resource, set `service.version` to label the release and
 recorded merge. If `source.revision` is missing or invalid, Signals uses a full
 lowercase commit hash from `service.version`.
 
-Signals has Traces, Metrics, and Incidents tabs. Traces searches retained spans
+Signals has Traces, Metrics, Errors, Incidents, and Alerts tabs. Traces searches retained spans
 and opens the waterfall, including inference timing attributes. Metrics charts
 OpenTelemetry series and distributions from the project's registered sources.
+Errors shows grouped platform diagnostics. For app failures, use Traces with
+Status set to Error, or Incidents for detected problems.
+
+An open trace shows the type, message and stack of the errors the application
+recorded in it: exception events on spans, and error logs with the trace ID and an
+`exception.*` attribute. Everyone who can read the project sees this text, and so do
+the agents they connect (`signals/traces/<traceId>/errors`). It never goes to Slack or
+to Hamster's own chat. Studio reads it when a person or an agent asks, stores none of
+it, and covers Product telemetry only. It masks secrets, email addresses and the query
+part of web addresses. It cannot recognize names, IDs or quoted user input, so keep
+personal data and secrets out of exception messages. Stacks show as the application
+sent them: Studio does not apply source maps. With a Signals from before this read, the
+trace opens and says that error details are not available yet.
+
 Incidents links to evidence and the later Discovery thread for that issue.
+Alerts shows your alert rules for the current project.
 
 Incidents shows the merge that shipped the failing revision only when Studio
 can verify an exact, authorized Our Git match. It can show the merge thread and
@@ -110,9 +129,9 @@ asks from Slack. A connection lasts 30 days and never renews, so Studio makes th
 next one once the current one has less than 15 days left, and only while the
 member is active and may still read the project, create its Threads and run its
 agents. A member who is deactivated or can no longer read the project, create its
-Threads or run its agents stops the hand-off on the next pass. Turning it off drops
-the project's event cursor, ends incidents still waiting for analysis and ends
-the connection, unless Thread work was started under it. A replaced or turned-off
+Threads or run its agents stops the hand-off on the next pass. Turning it off clears
+its saved place, marks jobs still waiting for analysis or a thread as failed, and
+ends the connection unless Thread work was started under it. A replaced or turned-off
 connection that Thread work was started under stays listed until it lapses, so
 that work's retries and previews keep working. Once it is on, any member who
 presses **Investigate** runs Chief as the member who turned it on. An operator
@@ -120,18 +139,39 @@ can also set it with private
 `STUDIO_SIGNALS_DISCOVERY_GRANTS_JSON`, an array of exact
 `{"project_id":"<Studio UUID>","grant_id":"<agent grant UUID>"}` bindings, which
 wins for the projects it names and cannot be changed in Settings. Studio reads both
-on every pass, so neither needs a restart. The card says **Stopped**, and why, when
-the member no longer has the access the hand-off needs, when its connection was
-revoked or has ended, or when Signals does not answer the project's event head
-within 3 seconds; its new incidents are then not analyzed. An operator's hand-off
-reports its own connection and Signals the same way.
-Studio begins at the project's committed Signals event cursor. An incident joins
-its issue's thread (with Start work on, until that thread's change merges;
-below). With no thread to join, an incident opens one only when Chief's analysis
-recommends work; an incident with insufficient evidence, or whose analysis could
-not complete, keeps its outcome on the incident alone. Joining does not change the thread's opening text. Studio keeps the
-outcome of each analysis, including when it could not complete one. The incident
-page shows that saved outcome: work recommended, insufficient evidence, could
+on every pass, so neither needs a restart. Settings shows **Stopped** if access
+or the connection is lost, or if its Signals check fails or takes over 3 seconds.
+It checks the latest project event until a place is saved, then checks from
+there. A failed check does not move the saved place or stop work already queued.
+If Signals no longer has the saved event, Studio checks for incidents that opened
+while the hand-off was on and are still open. It queues them without duplicating
+existing jobs, then resumes from the current event. If the check fails, Studio
+keeps its saved place and tries again on a later pass. This also applies to
+operator-run hand-offs, which Settings cannot change.
+
+An application's incident is handed off only while its environment is production, the
+same rule incident alerts use. Studio reads the environment from Signals right before it
+sends the analysis, and again before a thread or work starts, so a changed environment
+also counts for incidents that already wait. Staging, preview and development incidents
+still open and show in Settings > Telemetry, and **Investigate** works on them.
+Installation incidents are handed off in any environment. If Signals cannot show an
+incident, Studio tries again for two hours, then ends the job without an analysis.
+
+The Slack dialog that adds an application offers the same two choices, both off:
+**Analyze new incidents** and **Start work on a fix**. They apply to every production
+application in the project and pass the same checks as Settings. For an application in
+another environment, the dialog shows one line instead of the choices. The dialog never takes over a hand-off that is
+already on, and says who runs it instead. A member who may not turn it on sees who can.
+The application is added first and stays if the hand-off fails. A retried form does not
+turn the hand-off on again. Only the person who submitted reads the result, in a direct
+message; the channel gets the usual setup reply.
+
+An incident joins its issue's thread (with Start work on, until that thread's
+change merges; see below). If the issue has no thread, Studio opens its first
+thread only when **Start work** is on and Chief's analysis recommends work.
+Otherwise, the result stays on the incident. Joining does not change the thread's
+opening text. Studio keeps each analysis outcome, even if the analysis could not
+finish. The incident page shows the outcome: work recommended, insufficient evidence, could
 not complete, or not recorded, with Chief's first summary paragraph under a
 recommended or insufficient-evidence outcome whether the incident opened its
 thread, joined one, or opened none. The Discovery thread opens with the analysis,
@@ -206,6 +246,122 @@ Thread; otherwise the queued report waits and **Feedback** still lists it. Neith
 work: a member starts the Thread. A report can then be started twice, once from
 **Feedback** and once from its suggestion; both carry the same `feedbackId`.
 
+### Recover the suggestions index after an interrupted build
+
+PostgreSQL can leave `signals_discovery_jobs_suggested_recent` invalid after
+an interrupted build. The migration can report success without a usable index,
+which can slow the suggestions query.
+
+Stop other migration or index work. In `psql`, verify the database and role
+against the Studio deployment. Set `studio_schema` to the exact schema used by
+Studio, then inspect the index and receipt:
+
+```sql
+SELECT current_database(), current_user;
+\set studio_schema public
+SELECT n.nspname AS index_schema, named.relname, i.indisvalid,
+       tn.nspname AS table_schema, t.relname AS table_name,
+       pg_get_indexdef(i.indexrelid) AS definition
+FROM pg_class AS named
+JOIN pg_namespace AS n ON n.oid = named.relnamespace
+LEFT JOIN pg_index AS i ON i.indexrelid = named.oid
+LEFT JOIN pg_class AS t ON t.oid = i.indrelid
+LEFT JOIN pg_namespace AS tn ON tn.oid = t.relnamespace
+WHERE n.nspname = :'studio_schema'
+  AND named.relname = 'signals_discovery_jobs_suggested_recent';
+
+SELECT success FROM :"studio_schema"._sqlx_migrations WHERE version = 20261221114907;
+```
+
+Stop if the receipt shows `success = false`, or if the object belongs to a
+different table or has an unexpected definition. Leave a valid, matching
+index alone. If an index is absent, skip the drop. If it is invalid, run these
+statements separately, outside a transaction, in the same `psql` session:
+
+```sql
+SET lock_timeout = '10s';
+DROP INDEX CONCURRENTLY :"studio_schema".signals_discovery_jobs_suggested_recent;
+```
+
+- **No receipt:** run `studio migrate` again on the affected deployment.
+- **Successful receipt:** rebuild the index outside a transaction in the same
+  maintenance session. Do not edit the receipt.
+
+```sql
+SET lock_timeout = '10s';
+CREATE INDEX CONCURRENTLY signals_discovery_jobs_suggested_recent
+    ON :"studio_schema".signals_discovery_jobs (project_id, created_at DESC, id DESC)
+    WHERE kind <> 'incident' AND state = 'suggested';
+```
+
+Verify the index is valid, the definition matches, and the receipt is successful.
+If the build fails, inspect the index again before retrying.
+
+## GitHub intake
+
+In **Settings > Telemetry > GitHub intake**, each repository selected in
+Source starts off. A project member who can manage access and create Threads
+can turn it on. Studio records new Threads and comments as the member who
+turned it on. The GitHub author appears in the finding. Turning intake off
+stops new deliveries and keeps earlier findings and Threads. Removing the
+repository from Source pauses its rule. Selecting it again under the same
+installation resumes it. A different installation needs a new opt-in.
+
+**Routing** sets a rule for each event. **Open or update** uses the Thread
+with the matching GitHub Change, then the Thread for that issue or pull
+request in this project. If neither exists, it opens a Thread. **Update only**
+skips events without a matching Thread. **Ignore** skips the event. By
+default new issues, pull requests and CI failures can open Threads. Comments
+and reviews only update them. The optional bug filter applies to new issues.
+Checks without a pull request use the commit SHA. Intake never starts a
+Delivery sandbox or changes Incident hand-off or Start work.
+
+### Operator setup
+
+1. For a public HTTPS origin the GitHub App manifest subscribes to
+   `issues`, `issue_comment`, `pull_request`, `pull_request_review`,
+   `workflow_run`, `check_run` and `repository`. Studio uses `repository`
+   to follow a renamed or transferred repository. It adds read access for Issues and
+   Actions. **Existing installations require operator re-approval of the
+   changed permissions.** Update the App subscriptions and permissions and
+   approve the change for each installation. The manifest alone does not
+   update installed Apps. Do not expect new live deliveries before approval.
+   Localhost-only Apps have no webhook.
+2. Keep the existing receiver at `POST /api/v1/github/webhook`. Standalone
+   uses the App's webhook secret in `STUDIO_GITHUB_WEBHOOK_SECRET_FILE` or
+   `STUDIO_GITHUB_WEBHOOK_SECRET`. Hosted Studio accepts only the configured
+   Dashboard's tenant-bound ES384 event tokens when there is no local secret.
+   The Dashboard must forward the new events with signed `event.delivery_id`
+   (the original GitHub delivery ID) and `event.finding` metadata. A fresh
+   token for a retry uses a new `jti` and the same delivery ID. Existing
+   PR synchronization tokens without finding metadata continue to work.
+3. In Signals, provision a distinct service bearer for each project. Add
+   its SHA-256 digest as `token_sha256` in `SERVICE_GRANTS_JSON` alongside
+   the existing grants. Give it a dedicated `caller_id`, the project's
+   Signals `tenant_id` and `project_id`, and only
+   `"allowed_operations":["findings:create"]`. Keep the bearer in Studio's
+   private configuration. Set `STUDIO_SIGNALS_GITHUB_GRANTS_JSON` to an
+   object keyed by Studio project UUID. Each value has `tenantId`,
+   `projectId` (the existing Signals scope) and `token` (the bearer).
+   Studio checks this binding against the project's Signals connection and
+   sends only the bearer for authorization. Signals derives the caller,
+   tenant and project from its grant. Keep GitHub credentials out of Signals.
+
+Studio keeps the repository, number, title, URL, author and state. A failed
+run adds the check name, conclusion, head SHA and run URL. The signed hosted
+`finding` contains `title`, `url`, `author` and `state`, optional `bug` for
+routing and, for CI, `ci` with `check`, `conclusion`, `head_sha` and
+`run_url`. Studio resolves the repository from the signed installation
+and repository IDs. Issue and comment bodies, review text and logs stay
+out of findings. Each project accepts up to 60 deliveries per repository
+in a rolling minute, including at most 10 CI failures. Excess deliveries
+are acknowledged and skipped.
+
+Studio commits each delivery and its Thread together before sending the
+finding. After a temporary failure, redeliver the same webhook. Studio
+reuses the saved Thread and request, including the project-specific
+idempotency key. A completed delivery produces no further comment or finding.
+
 ## Platform Operations in Foundry
 
 The platform receives aggregate reports from Hamster installations and stores
@@ -246,9 +402,20 @@ configuration.
    was enrolled. Use the platform Signals environment that matches the release
    evidence for the affected deployment.
 
-The public OTLP route and customer application credentials belong to the local
-Signals backend. Manage platform reporting credentials through platform
-provisioning. Keep qualification reports in the separate test environment.
+A member who manages access adds, lists and revokes applications in this project
+as in any other. The new token is an ordinary `product` token for the public OTLP
+route. Settings > Telemetry also lists the producers that provisioning created for
+platform services. Studio refuses to revoke those (every scope except `product`).
+The public OTLP route feeds the Signals at `STUDIO_SIGNALS_URL`. If
+`signalsConnection.url` names a different Signals, Studio refuses to add an
+application, because the public route would refuse its token.
+
+Alert rules in this project count the platform's `system` records only. The service
+name in a record is not tied to the key that sent it, so counting `product` records
+would let an application raise or clear an alert about a platform service. Failures
+of added applications open incidents, and incident alerts tell people about them.
+
+Keep qualification reports in the separate test environment.
 
 When investigating a platform incident, use Foundry as the repair workspace
 and the reporting installations as the source of the measurements. Identify

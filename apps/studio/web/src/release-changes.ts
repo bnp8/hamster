@@ -1,12 +1,78 @@
 import { apiSession, ApiError, request } from './api';
-import type { ChangeState } from './change-labels.mjs';
+import type { ChangeState, ChecksWait } from './change-labels.mjs';
 import { isTransientError } from './api-errors.mjs';
+import { changeUrl, effectiveHash, hashUrl, navigate } from './navigation.mjs';
 
 /** Studio's check of a change's evidence against what its files need (decision e2523454). */
 export type EvidenceCheck = {
   state: 'attached' | 'missing' | 'blocked' | 'notRequired';
   label: string; needs: ('screens' | 'runtime')[]; required: number; attached: number;
   screens?: string; runtime?: string; reason?: string; missing?: string; howToAdd?: string;
+};
+
+export type ModelProof = {
+  scope: 'model';
+  method: 'decision-table-v1';
+  result: 'verified' | 'counterexample';
+  decision: { id: string; revision: string };
+  model_digest: string;
+  rule: string;
+  assumptions: string;
+  limits: string;
+  cases: number;
+  counterexample?: { input: Record<string, unknown>; expected: Record<string, unknown>; actual: Record<string, unknown> };
+};
+
+export type VerdictCheck = {
+  name: string;
+  requirementId?: string;
+  mandatory?: boolean;
+  decision?: string;
+  decisionRef?: string;
+  modelProofEvidenceId?: number;
+  state: 'pending' | 'passed' | 'failed';
+  reportOnly?: boolean;
+  output?: string;
+  missingToolchain?: string;
+  refreshFailure?: string;
+  unavailable?: boolean;
+  verdictMode?: 'report' | 'enforce';
+  checkedAt?: string;
+  previousHead?: string;
+  previousDecision?: string;
+  previousObligations?: VerdictCheck[];
+  verdictStatus?: 'stale_contract' | 'stale_head' | 'no_contract' | 'running' | 'insufficient_evidence' | 'error' | 'unavailable' | 'not_installed' | null;
+  explanation?: string;
+  falsifier?: string;
+  limitations?: string | null;
+  obligationState?: string;
+  contractHash?: string;
+  verdictSource?: 'chief_request' | 'accepted_scope';
+  verdictScope?: string;
+  verdictRevision?: string;
+  verdictFreeze?: string;
+  displayName?: string;
+  fixing?: boolean;
+  source?: { kind: 'ask' | 'decision' | 'guidance' | 'rule' | 'knowledge'; id: string; title: string; revision?: string };
+  evidenceLinks?: string[];
+  evidenceIds?: number[];
+  verdictId?: number;
+  evidence?: {
+    id: number;
+    procedure_id?: string;
+    observation: {
+      result?: string;
+      reason_code?: string;
+      exit_code?: number | null;
+      output_tail?: string;
+      note?: string;
+      model_proof?: ModelProof;
+      measurement?: { baseline_ms: number; candidate_ms: number; threshold_ratio: number; samples: number; provenance: string };
+    };
+    collection_status?: string;
+    artifact_match?: boolean | number;
+    limitations?: string[];
+  }[];
 };
 
 export type ReleaseChange = {
@@ -20,7 +86,23 @@ export type ReleaseChange = {
   /** Earlier heads of a change raised from a member's branch, oldest first: it follows its branch. */
   previousHeads?: { headSha: string; at: string; rewritten: boolean }[];
   mergeSha?: string; blockers: string[]; canReview: boolean; canApprove: boolean; canReject?: boolean;
-  checks: { name: string; state: 'pending' | 'passed' | 'failed'; reportOnly?: boolean; output?: string }[];
+  checks: VerdictCheck[];
+  /** Read with the review: a GitHub change that only its checks stop. */
+  checksWait?: ChecksWait;
+  /** A repair policy and a completed follow-up each need an explicit workflow record. */
+  verdict?: {
+    verdict?: string;
+    summary?: string;
+    /** What people can do when Verdict blocks this change and its check can never run again. */
+    next_step?: string;
+    /** Who can change the rule that blocks it, on the project's variables page. */
+    settings_note?: string;
+    actions?: string[];
+    run?: { commit?: string; current_commit?: string; out_of_date?: boolean };
+    contract?: { historical?: boolean };
+    behavior?: import('./VerdictBehavior').BehaviorReport[];
+    merge?: { allowed?: boolean; on_merge?: string | null; merged?: boolean; follow_up_thread?: { url: string; obligations: string[] } };
+  };
   files?: { path: string; status: string; additions: number; deletions: number; patch?: string }[];
   diff?: string;
   /** Whether the head merges with the base branch as it is now: read with the review. */
@@ -90,17 +172,21 @@ export async function changeAction(org: string, project: string, change: Release
 
 export type ReleaseLocation = { view: 'changes' | 'builds' | 'tracks'; change: string | null; track: string | null; file: string | null; imported: boolean; build: string | null; repository: string | null };
 export function releaseLocation(): ReleaseLocation {
-  const query = new URLSearchParams(window.location.hash.split('?')[1] ?? '');
+  const hash = effectiveHash();
+  const query = new URLSearchParams(hash.split('?')[1] ?? '');
   return { view: query.get('view') === 'tracks' ? 'tracks' : query.get('view') === 'builds' ? 'builds' : 'changes', change: query.get('change'), track: query.get('track'), file: query.get('file'), imported: query.get('review') === 'imported', build: query.get('build'), repository: query.get('repository') };
 }
 export function navigateReleases(project: string | null, patch: Partial<ReleaseLocation>, replace = false) {
   const next = { ...releaseLocation(), ...patch };
+  if (next.view === 'changes' && !next.imported && project && next.change) {
+    navigate(changeUrl({ project, change: next.change, file: next.file }), { replace });
+    return;
+  }
   const query = new URLSearchParams();
   if (project) query.set('project', project);
   if (next.view === 'tracks') { query.set('view', 'tracks'); if (next.track) query.set('track', next.track); }
   else if (next.view === 'builds') { query.set('view', 'builds'); if (next.build) query.set('build', next.build); if (next.repository) query.set('repository', next.repository); }
   else { if (next.imported) query.set('review', 'imported'); if (next.change) query.set('change', next.change); if (next.file) query.set('file', next.file); }
   const hash = `#releases${query.size ? `?${query}` : ''}`;
-  if (window.location.hash === hash) return;
-  if (replace) window.location.replace(hash); else window.location.hash = hash;
+  navigate(hashUrl(hash), { replace });
 }

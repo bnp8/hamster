@@ -223,7 +223,7 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
     );
     assert_eq!(read[&record.to_string()]["closed"]["byName"], "Owner");
     assert!(
-        super::overlap::candidates(&pool, org, project, None)
+        super::overlap::candidates(&pool, org, project, None, None)
             .await?
             .iter()
             .all(|candidate| candidate.thread != record)
@@ -447,7 +447,7 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
     // A stopped delivery reads Closed (dropped), refuses a join, and reopens for its owner.
     let stopped_candidate = || async {
         Ok::<_, AppError>(
-            super::overlap::candidates(&pool, org, project, None)
+            super::overlap::candidates(&pool, org, project, None, None)
                 .await?
                 .into_iter()
                 .find(|candidate| candidate.thread == stopped),
@@ -583,6 +583,11 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
         .execute(&pool)
     };
     merge_follow_up("other/follow-up", "g").await?;
+    assert_eq!(
+        statuses(&state, other, org, project).await?[&stopped.to_string()]["key"],
+        "done",
+        "a reopened stopped delivery must read done once its follow-up change merges"
+    );
     let settled_follow_up = stopped_candidate().await?.expect("settled candidate");
     assert_eq!(
         (
@@ -613,6 +618,13 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
         run(&state, actor, stopped, action, payload).await?;
     }
     merge_follow_up("other/next-follow-up", "i").await?;
+    let more_coming_status =
+        statuses(&state, other, org, project).await?[&stopped.to_string()].clone();
+    assert_eq!(more_coming_status["key"], "in_progress");
+    assert_eq!(
+        more_coming_status["detail"],
+        "More coming: Another follow-up is coming"
+    );
     assert!(
         !stopped_candidate()
             .await?
@@ -772,7 +784,7 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
         tx.commit().await?;
         let candidate = || async {
             Ok::<_, AppError>(
-                super::overlap::candidates(&pool, org, project, None)
+                super::overlap::candidates(&pool, org, project, None, None)
                     .await?
                     .into_iter()
                     .find(|candidate| candidate.thread == thread),
@@ -980,8 +992,13 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
     let second_change = Uuid::new_v4();
     sqlx::query("INSERT INTO source_submissions(id,project_id,thread_id,repository_id,base_sha,head_sha,tree_sha,requested_by,source_branch,state,created_at,updated_at) VALUES($1,$2,$3,$4,'b','d','e',$5,'other/part-2','pending',now()+interval '1 second',now()+interval '1 second')")
         .bind(second_change).bind(project).bind(auto_done).bind(repository).bind(other).execute(&pool).await?;
+    // The author waits for review. The administrator can act on the change.
     assert_eq!(
         super::project_thread(&state, other, auto_done).await?["teamWork"]["attention"]["status"]["key"],
+        "waiting"
+    );
+    assert_eq!(
+        super::project_thread(&state, admin, auto_done).await?["teamWork"]["attention"]["status"]["key"],
         "needs_you"
     );
     sqlx::query("UPDATE source_submissions SET state='merged',updated_at=now()+interval '2 seconds' WHERE id=$1")

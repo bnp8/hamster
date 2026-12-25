@@ -54,13 +54,16 @@ pub(crate) async fn choice(
     .await?)
 }
 
-/// Records the member's choice; a destination replaces a decline.
+/// Records the member's choice; a destination replaces a decline. Choosing Slack is the member's
+/// own yes to direct messages, so it also turns them on: a saved All stays, anything else is
+/// Balanced. An account linked later starts with that profile.
 pub(crate) async fn choose(
     pool: &sqlx::PgPool,
     org: Uuid,
     member: Uuid,
     choice: &str,
 ) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO member_update_choices(org_id,member_id,choice) VALUES($1,$2,$3) \
          ON CONFLICT (org_id,member_id) DO UPDATE SET choice=EXCLUDED.choice,updated_at=now()",
@@ -68,8 +71,28 @@ pub(crate) async fn choose(
     .bind(org)
     .bind(member)
     .bind(choice)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    if choice == "slack" {
+        sqlx::query(
+            "INSERT INTO member_notification_profiles(org_id,member_id,target,profile) VALUES($1,$2,'slack','balanced') \
+             ON CONFLICT (org_id,member_id,target) DO UPDATE SET profile=EXCLUDED.profile,updated_at=now() \
+             WHERE member_notification_profiles.profile='none'",
+        )
+        .bind(org)
+        .bind(member)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE chat_links l SET dm_prompts=true FROM chat_installs i \
+             WHERE i.id=l.install_id AND i.org_id=$1 AND l.actor_id=$2 AND l.revoked_at IS NULL AND NOT l.dm_prompts",
+        )
+        .bind(org)
+        .bind(member)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -114,25 +137,34 @@ pub(crate) async fn save_profile(
     Ok(())
 }
 
-/// Slack with no saved profile. Direct messages off is still `none`. A Slack where-choice
-/// does not raise this to All.
+/// Slack with no saved profile: Balanced. Home only (`none`) is the member's own choice; a
+/// Slack where-choice does not raise this to All.
 pub(crate) const DEFAULT_SLACK_PROFILE: &str = "balanced";
 
-/// Slack's effective profile. An explicit row wins. With no row, prompts off is none and
-/// anything else is [`DEFAULT_SLACK_PROFILE`], including a Slack where-choice.
+/// Slack's effective profile. A saved row wins. With none, a link with prompts off (saved before
+/// profiles) is `none`, and anything else is [`DEFAULT_SLACK_PROFILE`].
 pub(crate) async fn effective_slack(
     pool: &sqlx::PgPool,
     org: Uuid,
     member: Uuid,
-    dm_prompts: bool,
 ) -> AppResult<String> {
     if let Some(profile) = saved_profile(pool, org, member, "slack").await? {
         return Ok(profile);
     }
-    if !dm_prompts {
-        return Ok("none".into());
+    let prompts_off: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat_links l JOIN chat_installs i ON i.id=l.install_id \
+         WHERE i.org_id=$1 AND l.actor_id=$2 AND i.provider='slack' AND i.revoked_at IS NULL AND l.revoked_at IS NULL AND NOT l.dm_prompts)",
+    )
+    .bind(org)
+    .bind(member)
+    .fetch_one(pool)
+    .await?;
+    Ok(if prompts_off {
+        "none"
+    } else {
+        DEFAULT_SLACK_PROFILE
     }
-    Ok(DEFAULT_SLACK_PROFILE.into())
+    .into())
 }
 
 /// A connection whose member never chose a profile keeps the reach it had before profiles:
@@ -221,6 +253,15 @@ pub(crate) fn allows_event(profile: &str, event: &serde_json::Value, viewer: Opt
     match profile {
         "all" => true,
         "none" => false,
+        _ if event["name"] == "thread.activity"
+            && event["data"]["yours"] == true
+            && matches!(
+                event["data"]["data"]["via"].as_str(),
+                Some("decision" | "prototype_handoff" | "local_handoff")
+            ) =>
+        {
+            true
+        }
         _ => crate::chat::prompts::aimed_at(event, viewer),
     }
 }
@@ -243,38 +284,54 @@ pub(crate) async fn allows(pool: &sqlx::PgPool, connection: Uuid, body: &str) ->
 /// One live receiver of the member's teammate messages.
 struct Destination {
     grant_id: Uuid,
+    label: String,
+    client_id: String,
     origin: String,
     url: String,
     last_delivery_at: Option<DateTime<Utc>>,
     last_delivery_error: Option<String>,
 }
 
-/// A receiver row: connection, origin, URL, last delivery and its error.
-type DestinationRow = (Uuid, String, String, Option<DateTime<Utc>>, Option<String>);
+/// A receiver row: connection, label, client, origin, URL, last delivery and its error.
+type DestinationRow = (
+    Uuid,
+    String,
+    String,
+    String,
+    String,
+    Option<DateTime<Utc>>,
+    Option<String>,
+);
 
 async fn destinations(pool: &sqlx::PgPool, org: Uuid, member: Uuid) -> AppResult<Vec<Destination>> {
-    let rows: Vec<DestinationRow> = sqlx::query_as(
-        "SELECT s.grant_id,s.origin,s.url,s.last_delivery_at,s.last_delivery_error FROM mcp_event_subscriptions s \
+    let rows: Vec<DestinationRow> = sqlx::query_as(&format!(
+        "SELECT s.grant_id,c.label,c.client_id,s.origin,s.url,s.last_delivery_at,s.last_delivery_error FROM mcp_event_subscriptions s \
          JOIN agent_connections c ON c.id=s.grant_id \
-         WHERE c.actor_id=$1 AND c.org_id=$2 AND c.revoked_at IS NULL AND c.expires_at>now() AND c.token_hash IS NOT NULL \
-         AND c.client_id<>$4 AND s.event=$3 AND (s.expires_at IS NULL OR s.expires_at>now()) \
+         WHERE c.actor_id=$1 AND c.org_id=$2 AND c.revoked_at IS NULL AND c.expires_at>now() AND c.token_hash IS NOT NULL AND EXISTS(SELECT 1 FROM projects home WHERE home.id=c.project_id AND home.archived_at IS NULL) \
+         AND c.client_id NOT IN ($4,$5) AND s.event=$3 AND {} AND (s.expires_at IS NULL OR s.expires_at>now()) \
          ORDER BY s.last_delivery_at DESC NULLS LAST,s.created_at",
-    )
+        super::chat::DELIVERS.as_str()
+    ))
     .bind(member)
     .bind(org)
     .bind(MESSAGE_UPDATED)
     .bind(crate::signal_discovery::HANDOFF_CLIENT)
+    .bind(crate::agent_access::WEB_CLIENT)
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
         .map(
-            |(grant_id, origin, url, last_delivery_at, last_delivery_error)| Destination {
-                grant_id,
-                origin,
-                url,
-                last_delivery_at,
-                last_delivery_error,
+            |(grant_id, label, client_id, origin, url, last_delivery_at, last_delivery_error)| {
+                Destination {
+                    grant_id,
+                    label,
+                    client_id,
+                    origin,
+                    url,
+                    last_delivery_at,
+                    last_delivery_error,
+                }
             },
         )
         .collect())
@@ -285,7 +342,7 @@ async fn destinations(pool: &sqlx::PgPool, org: Uuid, member: Uuid) -> AppResult
 async fn slack(pool: &sqlx::PgPool, org: Uuid, member: Uuid) -> AppResult<Option<(String, bool)>> {
     let row: Option<(Option<String>, bool)> = sqlx::query_as(
         "SELECT i.workspace_name,EXISTS(SELECT 1 FROM chat_links l WHERE l.install_id=i.id AND l.actor_id=$2 AND l.revoked_at IS NULL) \
-         FROM chat_installs i WHERE i.org_id=$1 AND i.provider='slack' AND i.revoked_at IS NULL AND i.project_id IS NOT NULL \
+         FROM chat_installs i WHERE i.org_id=$1 AND i.provider='slack' AND i.revoked_at IS NULL \
          ORDER BY i.created_at DESC LIMIT 1",
     )
     .bind(org)
@@ -298,7 +355,7 @@ async fn slack(pool: &sqlx::PgPool, org: Uuid, member: Uuid) -> AppResult<Option
 /// Whether the organization's Slack app can send direct messages, for the offer.
 pub(crate) async fn slack_available(pool: &sqlx::PgPool, org: Uuid) -> AppResult<bool> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM chat_installs WHERE org_id=$1 AND provider='slack' AND revoked_at IS NULL AND project_id IS NOT NULL)",
+        "SELECT EXISTS(SELECT 1 FROM chat_installs WHERE org_id=$1 AND provider='slack' AND revoked_at IS NULL)",
     )
     .bind(org)
     .fetch_one(pool)
@@ -313,16 +370,27 @@ fn host(url: &str) -> String {
 }
 
 /// What a destination is, for a person: never the receiver's address beyond its host.
-fn describe(destination: &Destination, profile: &str) -> Value {
+fn describe(destination: &Destination, profile: &str, events: &[String]) -> Value {
     let mut value = match destination.origin.as_str() {
-        "studio" => json!({"kind": "webhook", "host": host(&destination.url)}),
+        "studio" => json!({
+            "kind": "webhook",
+            "connectionId": destination.grant_id,
+            "label": destination.label,
+            "standalone": destination.client_id == crate::agent_access::WEBHOOK_CLIENT,
+            "host": host(&destination.url),
+            "events": events,
+        }),
         "chat" => json!({"kind": "slack"}),
-        _ => {
-            json!({"kind": "agent", "detail": "The agent's own events subscription, such as ChatGPT's."})
-        }
+        _ => json!({
+            "kind": "agent",
+            "connectionId": destination.grant_id,
+            "label": destination.label,
+            "detail": "The agent's own events subscription, such as ChatGPT's.",
+        }),
     };
     value["profile"] = json!(profile);
     value["lastDeliveryAt"] = json!(destination.last_delivery_at);
+    value["lastDeliveryError"] = json!(destination.last_delivery_error);
     if destination.last_delivery_error.is_some() {
         value["failing"] = json!(true);
     }
@@ -334,16 +402,7 @@ pub(crate) async fn state(pool: &sqlx::PgPool, org: Uuid, member: Uuid) -> AppRe
     let destinations = destinations(pool, org, member).await?;
     let choice = choice(pool, org, member).await?;
     let slack = slack(pool, org, member).await?;
-    let prompts: Option<bool> = sqlx::query_scalar(
-        "SELECT l.dm_prompts FROM chat_links l JOIN chat_installs i ON i.id=l.install_id \
-         WHERE i.org_id=$1 AND l.actor_id=$2 AND i.provider='slack' AND i.revoked_at IS NULL AND l.revoked_at IS NULL \
-         ORDER BY l.created_at DESC LIMIT 1",
-    )
-    .bind(org)
-    .bind(member)
-    .fetch_optional(pool)
-    .await?;
-    let slack_profile = effective_slack(pool, org, member, prompts.unwrap_or(true)).await?;
+    let slack_profile = effective_slack(pool, org, member).await?;
     let stored: Vec<(String, String)> = sqlx::query_as(
         "SELECT target,profile FROM member_notification_profiles WHERE org_id=$1 AND member_id=$2",
     )
@@ -351,7 +410,27 @@ pub(crate) async fn state(pool: &sqlx::PgPool, org: Uuid, member: Uuid) -> AppRe
     .bind(member)
     .fetch_all(pool)
     .await?;
+    let webhook_grants: Vec<Uuid> = destinations
+        .iter()
+        .filter(|d| d.origin == "studio")
+        .map(|d| d.grant_id)
+        .collect();
+    let studio_events: Vec<(Uuid, String)> = if webhook_grants.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "SELECT grant_id, event FROM mcp_event_subscriptions \
+             WHERE grant_id = ANY($1) AND origin = 'studio' \
+             ORDER BY grant_id, event",
+        )
+        .bind(&webhook_grants)
+        .fetch_all(pool)
+        .await?
+    };
     let mut shown: Vec<Value> = Vec::new();
+    let mut seen_connections: std::collections::HashSet<(String, Uuid)> =
+        std::collections::HashSet::new();
+    let mut seen_slack = false;
     for destination in &destinations {
         let profile = if destination.origin == "chat" {
             slack_profile.clone()
@@ -362,16 +441,38 @@ pub(crate) async fn state(pool: &sqlx::PgPool, org: Uuid, member: Uuid) -> AppRe
                 .map(|(_, profile)| profile.clone())
                 .unwrap_or_else(|| DEFAULT_CONNECTION_PROFILE.into())
         };
-        let value = describe(destination, &profile);
-        // One row per receiver: a webhook holds one subscription per event, but this reads one.
-        if !shown.contains(&value) {
-            shown.push(value);
+        if destination.origin == "chat" {
+            if seen_slack {
+                continue;
+            }
+            seen_slack = true;
+            shown.push(describe(destination, &profile, &[]));
+        } else {
+            // One row per connection (grant_id), never collapsing distinct webhooks on the same host.
+            let key = (destination.origin.clone(), destination.grant_id);
+            if !seen_connections.insert(key) {
+                continue;
+            }
+            let events: Vec<String> = if destination.origin == "studio" {
+                studio_events
+                    .iter()
+                    .filter(|(grant_id, _)| *grant_id == destination.grant_id)
+                    .map(|(_, event)| event.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            shown.push(describe(destination, &profile, &events));
         }
     }
     // Chosen, but the link or the first sweep is still to come.
     let slack_chosen = choice.as_deref() == Some("slack");
-    if slack_chosen && !shown.iter().any(|d| d["kind"] == "slack") {
-        let linked = slack.as_ref().is_some_and(|(_, linked)| *linked);
+    let linked = slack.as_ref().is_some_and(|(_, linked)| *linked);
+    // A linked member on Home only has no direct messages to wait for.
+    if slack_chosen
+        && !(linked && slack_profile == "none")
+        && !shown.iter().any(|d| d["kind"] == "slack")
+    {
         shown.push(json!({
             "kind": "slack",
             "profile": slack_profile,
@@ -421,7 +522,7 @@ async fn send_tests(
     member: Uuid,
     sender: &Sender,
 ) -> AppResult<Value> {
-    let webhooks: Vec<(
+    type WebhookRow = (
         String,
         Uuid,
         String,
@@ -429,10 +530,11 @@ async fn send_tests(
         Option<String>,
         String,
         Option<String>,
-    )> = sqlx::query_as(
+    );
+    let webhooks: Vec<WebhookRow> = sqlx::query_as(
         "SELECT DISTINCT ON (s.grant_id) s.id,s.grant_id,s.url,s.auth_header,s.auth_header_sealed,s.secret,s.secret_sealed FROM mcp_event_subscriptions s \
          JOIN agent_connections c ON c.id=s.grant_id \
-         WHERE c.actor_id=$1 AND c.org_id=$2 AND c.revoked_at IS NULL AND c.expires_at>now() AND c.token_hash IS NOT NULL \
+         WHERE c.actor_id=$1 AND c.org_id=$2 AND c.revoked_at IS NULL AND c.expires_at>now() AND c.token_hash IS NOT NULL AND EXISTS(SELECT 1 FROM projects home WHERE home.id=c.project_id AND home.archived_at IS NULL) \
          AND s.origin='studio' AND s.event=$3 ORDER BY s.grant_id,s.updated_at DESC",
     )
     .bind(member)
@@ -442,7 +544,8 @@ async fn send_tests(
     .await?;
     let configured_secret = state.config.harness_service_secret.as_deref();
     let mut results = Vec::new();
-    for (sub_id, connection, url, auth_legacy, auth_sealed, secret_legacy, secret_sealed) in webhooks
+    for (sub_id, connection, url, auth_legacy, auth_sealed, secret_legacy, secret_sealed) in
+        webhooks
     {
         let owner = connection.to_string();
         let secret = studio_core::column_seal::open_required_sealed(
@@ -501,6 +604,16 @@ async fn send_tests(
     Ok(json!({"tests": results, "summary": summary}))
 }
 
+fn attach_settings_url(mut result: Value, origin: &str) -> Value {
+    result["settingsUrl"] =
+        json!(crate::system_mcp::links::SettingsPage::PersonalAgents.url(origin));
+    if result["slack"].is_null() {
+        result["slackSetupUrl"] =
+            json!(crate::system_mcp::links::SettingsPage::OrganizationAgents.url(origin));
+    }
+    result
+}
+
 /// `read updates`, `update updates?to=slack`, `update updates/declination` and
 /// `create updates/tests` for the connection's member.
 pub async fn execute(
@@ -512,7 +625,10 @@ pub async fn execute(
     let (org, member) = (grant.org_id, grant.actor_id);
     match operation {
         "updates.get" => {
-            let mut result = self::state(&state.pool, org, member).await?;
+            let mut result = attach_settings_url(
+                self::state(&state.pool, org, member).await?,
+                state.config.origin(),
+            );
             if result["setUp"] == false && result["declined"] == false {
                 let help = settings::help(state, grant).await?;
                 result["suggestion"] = help["suggestion"].clone();
@@ -526,9 +642,10 @@ pub async fn execute(
                 ));
             }
             let Some((_, linked)) = slack(&state.pool, org, member).await? else {
-                return Err(AppError::NotConfigured(
-                    "This instance has no Slack app that can send direct messages. An admin connects one in Settings > Integrations. Offer another destination.".into(),
-                ));
+                return Err(AppError::NotConfigured(format!(
+                    "This instance has no Slack app that can send direct messages. An admin connects one in {}. Offer another destination.",
+                    crate::system_mcp::links::SettingsPage::OrganizationAgents.label(),
+                )));
             };
             choose(&state.pool, org, member, "slack").await?;
             let mut result = self::state(&state.pool, org, member).await?;
@@ -615,7 +732,7 @@ async fn put_profile(
         let link: Option<(Uuid, String)> = sqlx::query_as(
             "SELECT i.id,l.external_user_id FROM chat_installs i \
              JOIN chat_links l ON l.install_id=i.id AND l.actor_id=$2 AND l.revoked_at IS NULL \
-             WHERE i.org_id=$1 AND i.provider='slack' AND i.revoked_at IS NULL AND i.project_id IS NOT NULL \
+             WHERE i.org_id=$1 AND i.provider='slack' AND i.revoked_at IS NULL \
              ORDER BY l.created_at DESC LIMIT 1",
         )
         .bind(org)
@@ -645,15 +762,38 @@ async fn put_profile(
             return Err(AppError::NotFound);
         }
         let mut tx = state.pool.begin().await?;
-        save_profile(
-            &mut *tx,
-            org,
-            member,
-            &connection.to_string(),
-            &body.profile,
-        )
-        .await?;
+        save_profile(&mut tx, org, member, &connection.to_string(), &body.profile).await?;
         tx.commit().await?;
     }
     Ok(Json(self::state(&state.pool, org, member).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_updates_attaches_personal_agents_settings_url() {
+        let base = json!({
+            "setUp": false,
+            "declined": false,
+            "destinations": [],
+            "lastDeliveredAt": null,
+            "slack": null,
+        });
+        let enriched = attach_settings_url(base, "https://studio.example/");
+        assert_eq!(
+            enriched["settingsUrl"],
+            "https://studio.example/#settings/agents"
+        );
+        assert_eq!(
+            enriched["slackSetupUrl"],
+            "https://studio.example/#settings/organization-agents"
+        );
+        let with_slack = attach_settings_url(
+            json!({"slack": {"workspace": "Acme", "linked": false, "chosen": false}}),
+            "https://studio.example/",
+        );
+        assert!(with_slack.get("slackSetupUrl").is_none(), "{with_slack}");
+    }
 }

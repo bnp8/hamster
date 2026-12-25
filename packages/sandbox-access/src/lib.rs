@@ -17,6 +17,7 @@ mod owner_workloads;
 pub mod policy;
 mod power;
 mod preparation_targets;
+pub mod provider_credentials;
 pub mod provision;
 pub mod proxy;
 mod recheck;
@@ -27,6 +28,7 @@ mod source_credentials;
 pub mod start_image;
 pub mod store;
 mod stream_token;
+mod studio_trust;
 mod templates;
 mod thread_image;
 
@@ -95,6 +97,7 @@ pub struct App {
     pub device_flows: Arc<system_github_authority::DeviceFlows>,
     /// Hosted model calls in progress, which a stop waits for.
     pub drain: drain::Drain,
+    pub provider_credentials: provider_credentials::Gateway,
 }
 
 impl App {
@@ -191,6 +194,10 @@ pub fn router(app: App) -> Router {
         )
         .route("/v1/tenants/{tenant}/workspace/idle", get(provision::idle))
         .route(
+            "/v1/tenants/{tenant}/workspace/studio-trust",
+            put(studio_trust::replace),
+        )
+        .route(
             "/v1/tenants/{tenant}/workspace/owner-images",
             put(owner_workloads::assign),
         )
@@ -215,6 +222,10 @@ pub fn router(app: App) -> Router {
         .route("/v1/owner/workloads", post(owner_workloads::refresh))
         .route("/v1/owner/model-calls", post(drain::hold))
         .route(
+            "/v1/provider-credentials",
+            post(provider_credentials::export),
+        )
+        .route(
             route::APP,
             get(github::identity)
                 .put(github::set_app)
@@ -225,6 +236,7 @@ pub fn router(app: App) -> Router {
         .route(route::DEVICE_LINK, post(github::device_link))
         .route(route::LINKS, get(github::links))
         .route(route::MEMBER, delete(github::unlink))
+        .route(route::MEMBER_SYNC, post(github::sync))
         .route(route::REPOSITORIES, get(github::repositories))
         .route(
             route::INSTALLATION,
@@ -232,6 +244,7 @@ pub fn router(app: App) -> Router {
         )
         .route(route::TOKENS, post(github::token))
         .route(route::CHECKS, post(github::checks))
+        .route(route::PULLS, post(github::open_pull_request))
         .route("/openshell.v1.OpenShell/{method}", post(proxy::forward))
         .layer(axum::middleware::from_fn(platform_telemetry::observe_http))
         .with_state(app)
@@ -276,6 +289,12 @@ pub async fn serve_handing_over(
 pub struct ApiError(pub axum::http::StatusCode, pub &'static str);
 impl axum::response::IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
+        self.response(None)
+    }
+}
+impl ApiError {
+    fn response(self, runtime: Option<runtime::Runtime>) -> axum::response::Response {
+        use axum::response::IntoResponse;
         platform_telemetry::failure(
             if self.0.is_server_error() {
                 "platform_error"
@@ -286,11 +305,11 @@ impl axum::response::IntoResponse for ApiError {
             "sandbox-access",
             self.1,
         );
-        (
-            self.0,
-            axum::Json(serde_json::json!({"error":{"code":self.1,"message":self.1}})),
-        )
-            .into_response()
+        let mut error = serde_json::json!({"code":self.1,"message":self.1});
+        if let Some(runtime) = runtime {
+            error["runtime"] = serde_json::json!(runtime);
+        }
+        (self.0, axum::Json(serde_json::json!({"error":error}))).into_response()
     }
 }
 

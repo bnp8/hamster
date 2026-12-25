@@ -5,6 +5,8 @@
 pub(super) mod docker_move;
 pub(super) mod preparation;
 pub(super) mod size;
+mod start_wait;
+pub(super) mod stopping;
 mod wind_down;
 
 use super::*;
@@ -129,7 +131,22 @@ impl Owner {
         record: &Record,
         work: &Value,
     ) -> Result<String> {
-        let authority = record.authority.clone().context("thread authority")?;
+        let mut authority = record.authority.clone().context("thread authority")?;
+        // A saved uncreated record can carry a size from another runtime or an earlier
+        // host configuration (Foundry, Dec 2026: a Docker replacement inherited the
+        // project's Large size from the Standard runtime). Clamp to the sizes this
+        // runtime actually declares before placing so the sandbox wakes without manual
+        // state edits.
+        let size = self.placed_size(authority.runtime, authority.size);
+        if authority.size != size {
+            authority.size = size;
+            self.store.update(thread, |mut r| {
+                if let Some(saved) = r.authority.as_mut() {
+                    saved.size = size;
+                }
+                r
+            })?;
+        }
         // Coding sessions bill the member who started the thread (ADR 0006).
         // Studio records whether the member saved a subscription; access and
         // Studio authorize attaching it to this actor's thread only.
@@ -180,6 +197,25 @@ impl Owner {
         Ok(sandbox.id)
     }
 
+    /// The size this host may place for `runtime`. A runtime whose sizes the operator
+    /// did not declare (such as a standalone host's Kata Docker runtime, which already
+    /// runs on the host's whole VM profile) always places the base `Standard` template;
+    /// otherwise sandbox access refuses `<template>-<size>` as differing from the
+    /// operator-pinned template and policy.
+    pub(super) fn placed_size(
+        &self,
+        runtime: crate::openshell::runtime::Runtime,
+        size: delivery::size::Size,
+    ) -> delivery::size::Size {
+        if self.config.step_up_runtimes.contains(&runtime)
+            && self.config.thread_sizes.contains(&size)
+        {
+            size
+        } else {
+            delivery::size::Size::Standard
+        }
+    }
+
     /// Where a thread's new sandbox goes (Settings > Delivery): on the Docker runtime from
     /// the start when its project has Docker always on and this host has both runtimes,
     /// and at the project's default size on a runtime whose sizes the operator declared.
@@ -194,11 +230,7 @@ impl Owner {
             self.config.runtime()
         };
         let mut authority = thread_authority(env, runtime)?;
-        if self.config.step_up_runtimes.contains(&runtime)
-            && self.config.thread_sizes.contains(&delivery.size)
-        {
-            authority.size = delivery.size;
-        }
+        authority.size = self.placed_size(runtime, delivery.size);
         Ok(authority)
     }
 
@@ -225,16 +257,15 @@ impl Owner {
         if docker {
             authority.runtime = Runtime::Docker;
         }
+        authority.size = self.placed_size(authority.runtime, authority.size);
         let size = if authority.runtime == before.runtime || docker {
             before.size
         } else {
             authority.size
         };
-        if size > authority.size
-            && self.config.step_up_runtimes.contains(&authority.runtime)
-            && self.config.thread_sizes.contains(&size)
-        {
-            authority.size = size;
+        let candidate = self.placed_size(authority.runtime, size);
+        if candidate > authority.size {
+            authority.size = candidate;
         }
         Ok(authority)
     }
@@ -243,7 +274,8 @@ impl Owner {
     /// less than the startup window, or fewer than three times, the error stands and the
     /// start is retried. After that, a sandbox the provider still reports stopped or failed
     /// never starts again (a Docker-capable sandbox past its 24-hour limit, Foundry,
-    /// 29 Nov 2026): it is deleted and replaced, as a sandbox stuck starting is.
+    /// 29 Nov 2026): it is deleted and replaced. A start the gateway refused for a reason of
+    /// its own, or that only waits (`thread_start_wait`), never counts.
     pub(super) async fn replace_unstartable(
         &mut self,
         thread: &str,
@@ -251,14 +283,23 @@ impl Owner {
         prior: &Record,
         error: anyhow::Error,
     ) -> Result<()> {
-        if !self.start_keeps_failing(thread, Instant::now()) {
+        if backoff::refused_by_caller(&error) {
+            return Err(error);
+        }
+        let presence = self.presence(prior).await;
+        if let Some(wait) = self.thread_start_wait(thread, prior, &presence) {
+            return Err(wait);
+        }
+        if presence != Presence::DiskLost
+            && !self.start_keeps_failing(thread, Instant::now(), STARTUP_WINDOW)
+        {
             return Err(error);
         }
         let sandbox = prior.sandbox_id.as_deref().context("no recorded sandbox")?;
-        match self.presence(prior).await {
-            Presence::Stopped | Presence::Failed(_) => {}
+        match presence {
+            Presence::Stopped | Presence::Failed(_) | Presence::DiskLost => {}
             Presence::Missing(_) => {
-                self.start_failing.remove(thread);
+                self.forget_refusals(thread);
                 return Ok(());
             }
             _ => return Err(error),
@@ -267,7 +308,7 @@ impl Owner {
             .record(json!({"event": "replacing_unstartable", "threadId": thread,
             "sandboxId": sandbox,
             "error": format!("{error:#}").chars().take(200).collect::<String>()}));
-        self.start_failing.remove(thread);
+        self.forget_refusals(thread);
         if let Err(error) = self.placement.delete(authority, &prior.name, sandbox).await {
             // The replacement takes a new name; the leftover stays in `replaced`.
             self.store
@@ -276,17 +317,6 @@ impl Owner {
                 "error": format!("{error:#}").chars().take(200).collect::<String>()}));
         }
         Ok(())
-    }
-
-    /// Counts one more refused start of the thread's existing sandbox; true once the
-    /// refusals span the startup window and number at least three.
-    pub(super) fn start_keeps_failing(&mut self, thread: &str, now: Instant) -> bool {
-        let (since, count) = self
-            .start_failing
-            .entry(thread.to_owned())
-            .or_insert((now, 0));
-        *count += 1;
-        *count >= 3 && now.duration_since(*since) >= STARTUP_WINDOW
     }
 
     /// The thread's Settings > Delivery, as Studio last handed it over. Chief's team
@@ -363,10 +393,14 @@ impl Owner {
             activate["sandbox"] =
                 json!({"size": authority.size, "docker": self.with_docker(thread, authority)});
         }
+        // Studio tells the agent what became of its files. It compares sandboxes by name
+        // only, and a sandbox a move copied has another name (`recovery::Files` there).
+        activate["disk"] = disk_origin(&record);
         let activation = self.api(activate).await?;
-        if record.start_image.is_some() {
+        if record.start_image.is_some() || record.disk_unsure {
             self.store.update(thread, |r| Record {
                 start_image: None,
+                disk_unsure: false,
                 ..r
             })?;
         }
@@ -397,22 +431,24 @@ impl Owner {
         let generation = work["generation"].as_i64().context("generation")?;
         let record = self.store.get(thread)?.clone();
         let sandbox = record.sandbox_id.clone().context("no recorded sandbox")?;
-        // An owner that stopped after acknowledging resumes at the stop.
-        if work["phase"] == "quiesced" {
-            self.api(
-                json!({"action": "acknowledge", "threadId": thread, "generation": generation}),
-            )
-            .await?;
-        }
-        let mut steps = step_timing::Steps::new("stop", thread);
-        self.discard_thread_promotion(thread, &record).await?;
-        self.unforward(thread).await;
-        steps.mark("discard_promotion_and_unforward");
-        let stopped = self
-            .placement
-            .stop(&self.authority(thread)?, &record.name, &sandbox)
-            .await?;
-        steps.mark("placement_stop");
+        let begin = if self.ending.contains_key(thread) {
+            None
+        } else {
+            // An owner that stopped after acknowledging resumes at the stop.
+            if work["phase"] == "quiesced" {
+                self.api(
+                    json!({"action": "acknowledge", "threadId": thread, "generation": generation}),
+                )
+                .await?;
+            }
+            let mut steps = step_timing::Steps::new("stop", thread);
+            self.discard_thread_promotion(thread, &record).await?;
+            self.unforward(thread).await;
+            steps.mark("discard_promotion_and_unforward");
+            Some(steps)
+        };
+        let paused = self.pause(thread, &record, &sandbox, begin).await?;
+        let (mut steps, stopped) = (paused.steps, paused.result?);
         anyhow::ensure!(
             stopped.id == sandbox && stopped.phase == placement::Phase::Stopped,
             "thread sandbox stop is not confirmed"
@@ -432,34 +468,37 @@ impl Owner {
         Ok(())
     }
 
-    /// A finished thread's environment is deleted once System has its work.
+    /// A finished thread's environment is deleted once System has its work. Studio hears of it
+    /// whatever it wants of the thread by then: it still names the deleted sandbox and counts
+    /// its place. One that it wants again asks for a new sandbox with its next message. The
+    /// record goes last, so that a report that failed is repeated.
     pub(super) async fn retire_thread(&mut self, work: &Value) -> Result<()> {
         let thread = text(work, "threadId")?;
-        if let Some(record) = self.store.records.get(thread).cloned() {
-            self.discard_thread_promotion(thread, &record).await?;
-            self.unforward(thread).await;
-            if let (Some(sandbox), Some(authority)) = (&record.sandbox_id, &record.authority) {
-                self.placement
-                    .delete(authority, &record.name, sandbox)
-                    .await?;
-            }
-            for retained in &record.replaced {
-                let Ok(previous) = serde_json::from_value::<Record>(retained.clone()) else {
-                    continue;
-                };
-                if let (Some(id), Some(authority)) = (&previous.sandbox_id, &previous.authority) {
-                    self.placement.delete(authority, &previous.name, id).await?;
+        let record = self.store.records.get(thread).cloned();
+        if let Some(record) = &record {
+            if !self.ending.contains_key(thread) {
+                // Its unfinished move was discarded before the deletion was written down.
+                if !record.retires() {
+                    self.discard_thread_promotion(thread, record).await?;
                 }
+                self.unforward(thread).await;
             }
+            self.delete_sandboxes(thread, work["want"] == "run").await?;
+        }
+        // Without a sandbox Studio already waits for a new one: a report would withdraw that.
+        if work["want"] == "retire" || !work["sandboxId"].is_null() {
+            self.api(json!({"action": "retired", "threadId": thread,
+                "sandboxId": work["sandboxId"]}))
+                .await?;
+        }
+        self.starts_begun.remove(thread);
+        if let Some(record) = record {
             self.store.remove(thread)?;
             self.store
                 .record(json!({"event": "retired", "threadId": thread,
                 "sandboxName": record.name, "sandboxId": record.sandbox_id}));
         }
-        self.api(json!({"action": "retired", "threadId": thread,
-            "sandboxId": work["sandboxId"]}))
-            .await
-            .map(|_| ())
+        Ok(())
     }
 
     /// Places the thread's media under the boot's `media/`, which the entry moves to
@@ -575,6 +614,45 @@ impl Owner {
         self.store
             .record(json!({"event": "previews_placed", "threadId": thread, "previews": count}));
         Ok(())
+    }
+}
+
+/// How the files on a thread's sandbox came to be there, as Studio is told with each
+/// activation: a move copied them from another sandbox, the sandbox started empty, or the
+/// owner cannot say. An older Studio ignores it.
+fn disk_origin(record: &Record) -> Value {
+    if record.disk_unsure {
+        json!({"origin": "unknown"})
+    } else if record.retained.get("workspaceTransferred") == Some(&Value::Bool(true)) {
+        json!({"origin": "copied", "from": record.copied_from})
+    } else {
+        json!({"origin": "empty"})
+    }
+}
+
+#[cfg(test)]
+mod disk_origin_tests {
+    use super::*;
+
+    #[test]
+    fn a_sandbox_says_where_its_files_come_from() {
+        let mut record = Record::default();
+        assert_eq!(disk_origin(&record), json!({"origin": "empty"}));
+        // A move an earlier owner committed does not name its source.
+        record
+            .retained
+            .insert("workspaceTransferred".into(), json!(true));
+        assert_eq!(
+            disk_origin(&record),
+            json!({"origin": "copied", "from": null})
+        );
+        record.copied_from = Some("sandbox-1".into());
+        assert_eq!(
+            disk_origin(&record),
+            json!({"origin": "copied", "from": "sandbox-1"})
+        );
+        record.disk_unsure = true;
+        assert_eq!(disk_origin(&record), json!({"origin": "unknown"}));
     }
 }
 

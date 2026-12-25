@@ -31,6 +31,7 @@ macro_rules! people_decide {
 
 mod access;
 mod capabilities;
+pub(crate) mod decision_documents;
 mod delivery;
 /// `update delivery` as an agent's call runs it, without the MCP transport.
 #[cfg(test)]
@@ -41,11 +42,12 @@ pub(crate) async fn delivery_execute_for_tests(
 ) -> crate::error::AppResult<serde_json::Value> {
     delivery::execute(state, grant, delivery::SAVE, args).await
 }
+mod connect_setup;
 pub mod events;
 pub(crate) mod feedback;
 pub(crate) mod hosted_feedback;
 pub(crate) mod links;
-mod mcp_apps;
+pub(crate) mod mcp_apps;
 mod media;
 mod media_reads;
 mod models;
@@ -54,8 +56,8 @@ mod people;
 mod prompts;
 mod server;
 pub(crate) mod setup;
-mod signals;
-mod source;
+pub(crate) mod signals;
+pub(crate) mod source;
 mod source_export;
 pub(crate) mod telemetry;
 mod tools;
@@ -63,7 +65,7 @@ mod variables;
 pub(crate) use mcp_apps::DECIDE_ON_REQUEST_AUDIT;
 #[cfg(test)]
 pub(crate) use tools::THREAD_LIST_UNTRUSTED;
-pub(crate) use tools::{FORBIDDEN_RECOVERY, project_path};
+pub(crate) use tools::{FORBIDDEN_RECOVERY, change_operation, project_path};
 
 pub const METADATA_PATH: &str = "/.well-known/oauth-protected-resource/mcp";
 const ROOT_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";

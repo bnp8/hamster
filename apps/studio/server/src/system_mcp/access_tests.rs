@@ -2,6 +2,7 @@ use super::*;
 use crate::source::readiness::OWN_GITHUB_LINK;
 use crate::system_mcp::events::tests::{member, state_for};
 use crate::system_mcp::tests::call_as;
+use crate::system_mcp::tools;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -268,12 +269,14 @@ async fn with_invitations(test: &str) -> anyhow::Result<bool> {
 /// operation an admin of this instance runs for it.
 fn contributor_entries() -> Vec<Value> {
     [
-        ("Only an admin of this instance can invite people.", "invitations.create"),
         (
-            "Only an admin of this instance can see, approve and merge GitHub pull requests in Hamster.",
-            "changes.approve",
+            "Only an admin of this instance can invite people.",
+            "invitations.create",
         ),
-        ("Only an admin of this instance can create a project.", "projects.create"),
+        (
+            "Only an admin of this instance can create a project.",
+            "projects.create",
+        ),
     ]
     .into_iter()
     .map(|(what, action)| {
@@ -291,7 +294,7 @@ fn link_entry() -> Value {
         "actor": "member", "action": "link_own_github_identity",
         "tool": "update", "path": "github/account", "toolAvailable": true,
         "browserAction": "redirectUrl",
-        "page": "#settings/github", "readAfter": "source",
+        "page": "#settings/personal-source", "readAfter": "source",
     }})
 }
 
@@ -357,6 +360,21 @@ async fn postgres_root_access_for_a_self_hosted_contributor() -> anyhow::Result<
             format!("{HEADING}\n\n- {OWN_GITHUB_LINK}\n")
         );
         says_no_admin_only(&read);
+
+        // The repository is selected, but Jay has no linked GitHub account.
+        // A project Contributor cannot approve without repository write access.
+        let (head, base) = ("a".repeat(40), "b".repeat(40));
+        let approval = format!("changes/github:9:7/approval?key=approve-1&head={head}&base={base}");
+        let refused = call(&state, &jay, "update", json!({"path": approval})).await?;
+        let error = &refused["structuredContent"]["error"];
+        assert_eq!(error["code"], "forbidden", "{refused}");
+        assert!(error.get("handoff").is_none());
+        assert!(
+            error["recovery"]
+                .as_str()
+                .unwrap()
+                .contains("write access to the repository on GitHub")
+        );
 
         link_github(&pool, jay.actor_id, "jay").await?;
         let linked = root(&state, &jay).await?;
@@ -621,7 +639,7 @@ fn a_page_step_is_its_page() {
         "admins": [],
         "blocked": [link_entry(), {"what": "The GitHub App is not configured.", "next": {
             "actor": "installation_admin", "action": "check_own_app_support_in_browser",
-            "page": "#settings/integrations", "toolAvailable": false, "readAfter": "source",
+            "page": "#settings/instance-source", "toolAvailable": false, "readAfter": "source",
         }}],
     });
     let mut result =
@@ -632,7 +650,7 @@ fn a_page_step_is_its_page() {
         format!(
             "Index\n\n{HEADING}\n\n\
              - {OWN_GITHUB_LINK}\n\
-             - The GitHub App is not configured. https://studio.test/#settings/integrations\n"
+             - The GitHub App is not configured. https://studio.test/#settings/instance-source\n"
         )
     );
 }
@@ -697,7 +715,7 @@ fn each_entry_says_its_refusal_words() {
         let error = tools::settle(&call, Err(crate::error::AppError::Forbidden)).unwrap_err();
         error["error"]["recovery"].as_str().unwrap().to_owned()
     };
-    let [invite, _, project, app, source] = &ADMIN_ONLY;
+    let [invite, project, app, source] = &ADMIN_ONLY;
     assert!(super::super::server::ADMIN_INVITES.starts_with(invite.what));
     let created = refused(
         tools::Verb::Create,
@@ -799,14 +817,11 @@ async fn postgres_each_entry_follows_its_refusal_check() -> anyhow::Result<()> {
         admin(&pool, &jay, "Jeremiah Harvey").await?;
         hold(&pool, jay.org_id, jay.actor_id, "Contributor", "role").await?;
 
-        let (head, base) = ("a".repeat(40), "b".repeat(40));
-        let approval = format!("changes/github:9:7/approval?key=approve-1&head={head}&base={base}");
         let calls = [
             (
                 "create",
                 json!({"path": "invitations?email=sam@example.com", "body": "Sam"}),
             ),
-            ("update", json!({"path": approval})),
             (
                 "create",
                 json!({"path": "source/project", "body": "Second"}),
@@ -832,6 +847,15 @@ async fn postgres_each_entry_follows_its_refusal_check() -> anyhow::Result<()> {
                 also_hold(&pool, jay.org_id, jay.actor_id, granted).await?;
             }
             let listed = blocked(&root(&state, &jay).await?);
+            // Approval depends on the repository. An unselected repository stays hidden even for admins.
+            let (head, base) = ("a".repeat(40), "b".repeat(40));
+            let approval =
+                format!("changes/github:9:7/approval?key=approve-1&head={head}&base={base}");
+            let missing = call(&state, &jay, "update", json!({"path":approval})).await?;
+            assert_eq!(
+                missing["structuredContent"]["error"]["code"], "not_found",
+                "{missing}"
+            );
             for (what, (tool, arguments)) in &actions {
                 let result = call(&state, &jay, tool, arguments.clone()).await?;
                 let allowed = granted == ["manage_org"];
@@ -843,6 +867,269 @@ async fn postgres_each_entry_follows_its_refusal_check() -> anyhow::Result<()> {
                 assert_eq!(refused(&result), !allowed, "{granted:?}: {what}: {result}");
             }
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_read_root_agent_kit_and_per_connection_declination() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("mcp_agent_kit_decline", |pool| async move {
+        let state = state_for(pool.clone()).await?;
+        let conn1 = member(&state, "jay").await?;
+
+        // Create a second connection for the same member (e.g. second machine / client).
+        let conn2_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent_connections(id,actor_id,org_id,project_id,client_id,label,token_hash,expires_at)
+             VALUES($1,$2,$3,$4,'other','Second coding agent',$5,now()+interval '1 hour')",
+        )
+        .bind(conn2_id)
+        .bind(conn1.actor_id)
+        .bind(conn1.org_id)
+        .bind(conn1.project_id)
+        .bind(format!("hash-{conn2_id}"))
+        .execute(&pool)
+        .await?;
+        let conn2 = Grant {
+            id: conn2_id,
+            client_id: "other".into(),
+            ..conn1.clone()
+        };
+
+        // Create a web-only connection (chatgpt / openai) for the same member.
+        let web_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent_connections(id,actor_id,org_id,project_id,client_id,label,token_hash,expires_at)
+             VALUES($1,$2,$3,$4,'openai','ChatGPT web',$5,now()+interval '1 hour')",
+        )
+        .bind(web_id)
+        .bind(conn1.actor_id)
+        .bind(conn1.org_id)
+        .bind(conn1.project_id)
+        .bind(format!("hash-{web_id}"))
+        .execute(&pool)
+        .await?;
+        let web_conn = Grant {
+            id: web_id,
+            client_id: "openai".into(),
+            ..conn1.clone()
+        };
+
+        // 1. Fresh coding-agent connection receives agentKit { version, mcpUrl } and 2-line rule.
+        let r1 = root(&state, &conn1).await?;
+        let expected_kit = crate::agent_kit::kit(&state);
+        assert_eq!(
+            r1["structuredContent"]["agentKit"],
+            json!({
+                "version": expected_kit.version,
+                "mcpUrl": expected_kit.instance.mcp_url,
+            }),
+            "{r1}"
+        );
+        assert!(text(&r1).contains("## Agent kit"), "{}", text(&r1));
+
+        // 2. Web-only connection omits agentKit.
+        let r_web = root(&state, &web_conn).await?;
+        assert!(
+            r_web["structuredContent"].get("agentKit").is_none(),
+            "{r_web}"
+        );
+        assert!(!text(&r_web).contains("## Agent kit"), "{}", text(&r_web));
+
+        // 3. Declining on conn1 persists agent_kit_declined_at and omits agentKit on subsequent read /.
+        let decline = call(
+            &state,
+            &conn1,
+            "update",
+            json!({"path": "agent-kit/declination?key=decline-conn1"}),
+        )
+        .await?;
+        assert_eq!(decline["isError"], false, "{decline}");
+        assert_eq!(decline["structuredContent"]["declined"], true, "{decline}");
+
+        let declined_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT agent_kit_declined_at FROM agent_connections WHERE id=$1",
+        )
+        .bind(conn1.id)
+        .fetch_one(&pool)
+        .await?;
+        assert!(declined_at.is_some(), "agent_kit_declined_at must be set");
+
+        let r1_after = root(&state, &conn1).await?;
+        assert!(
+            r1_after["structuredContent"].get("agentKit").is_none(),
+            "{r1_after}"
+        );
+        assert!(
+            !text(&r1_after).contains("## Agent kit"),
+            "{}",
+            text(&r1_after)
+        );
+
+        // 4. Second connection for the same member still receives agentKit.
+        let r2 = root(&state, &conn2).await?;
+        assert_eq!(
+            r2["structuredContent"]["agentKit"],
+            json!({
+                "version": expected_kit.version,
+                "mcpUrl": expected_kit.instance.mcp_url,
+            }),
+            "{r2}"
+        );
+
+        // 5. Second member's connection is isolated from conn1's declination.
+        let other_member = member(&state, "sam").await?;
+        let r_other = root(&state, &other_member).await?;
+        assert_eq!(
+            r_other["structuredContent"]["agentKit"],
+            json!({
+                "version": expected_kit.version,
+                "mcpUrl": expected_kit.instance.mcp_url,
+            }),
+            "{r_other}"
+        );
+        let other_declined_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT agent_kit_declined_at FROM agent_connections WHERE id=$1",
+        )
+        .bind(other_member.id)
+        .fetch_one(&pool)
+        .await?;
+        assert!(
+            other_declined_at.is_none(),
+            "declining conn1 must not touch another member's connection"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_agent_kit_claude_host_classification_and_inactive_declination()
+-> anyhow::Result<()> {
+    studio_db::test_util::isolated("mcp_agent_kit_hosts_inactive", |pool| async move {
+        let state = state_for(pool.clone()).await?;
+        let conn1 = member(&state, "jay").await?;
+        let expected_kit = crate::agent_kit::kit(&state);
+
+        // 1. Pinned claude.ai registration omits agentKit; unpinned Claude Code registration receives it.
+        const CLAUDE_WEB_CLIENT_ID: &str = "dcr_claude_web_00000000000000000000000000000000";
+        const CLAUDE_CODE_CLIENT_ID: &str = "dcr_claude_code_0000000000000000000000000000000";
+        sqlx::query(
+            "INSERT INTO agent_oauth_registrations(client_id,name,redirect_uris,expires_at)
+             VALUES
+               ($1,'Claude',ARRAY['https://claude.ai/api/mcp/auth_callback'],now()+interval '1 hour'),
+               ($2,'Claude Code',ARRAY['http://127.0.0.1:41234/callback'],now()+interval '1 hour')",
+        )
+        .bind(CLAUDE_WEB_CLIENT_ID)
+        .bind(CLAUDE_CODE_CLIENT_ID)
+        .execute(&pool)
+        .await?;
+
+        let claude_web_id = Uuid::new_v4();
+        let claude_code_id = Uuid::new_v4();
+        for (id, client_id, label) in [
+            (claude_web_id, CLAUDE_WEB_CLIENT_ID, "Claude web"),
+            (claude_code_id, CLAUDE_CODE_CLIENT_ID, "Claude Code"),
+        ] {
+            sqlx::query(
+                "INSERT INTO agent_connections(id,actor_id,org_id,project_id,client_id,label,token_hash,expires_at)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,now()+interval '1 hour')",
+            )
+            .bind(id)
+            .bind(conn1.actor_id)
+            .bind(conn1.org_id)
+            .bind(conn1.project_id)
+            .bind(client_id)
+            .bind(label)
+            .bind(format!("hash-{id}"))
+            .execute(&pool)
+            .await?;
+        }
+        let claude_web_conn = Grant {
+            id: claude_web_id,
+            client_id: CLAUDE_WEB_CLIENT_ID.into(),
+            ..conn1.clone()
+        };
+        let claude_code_conn = Grant {
+            id: claude_code_id,
+            client_id: CLAUDE_CODE_CLIENT_ID.into(),
+            ..conn1.clone()
+        };
+
+        let r_claude_web = root(&state, &claude_web_conn).await?;
+        assert!(
+            r_claude_web["structuredContent"].get("agentKit").is_none(),
+            "pinned claude.ai host must omit agentKit: {r_claude_web}"
+        );
+        let r_claude_code = root(&state, &claude_code_conn).await?;
+        assert_eq!(
+            r_claude_code["structuredContent"]["agentKit"],
+            json!({
+                "version": expected_kit.version,
+                "mcpUrl": expected_kit.instance.mcp_url,
+            }),
+            "unpinned Claude Code host must receive agentKit: {r_claude_code}"
+        );
+
+        // 2. Revoked and expired connections return declined: false and leave agent_kit_declined_at NULL.
+        let revoked_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent_connections(id,actor_id,org_id,project_id,client_id,label,token_hash,expires_at,revoked_at)
+             VALUES($1,$2,$3,$4,'other','Revoked agent',$5,now()+interval '1 hour',now())",
+        )
+        .bind(revoked_id)
+        .bind(conn1.actor_id)
+        .bind(conn1.org_id)
+        .bind(conn1.project_id)
+        .bind(format!("hash-{revoked_id}"))
+        .execute(&pool)
+        .await?;
+        let revoked_grant = Grant {
+            id: revoked_id,
+            client_id: "other".into(),
+            ..conn1.clone()
+        };
+        let revoked_res = crate::agent_kit::decline(&state, &revoked_grant).await?;
+        assert_eq!(revoked_res["declined"], false, "{revoked_res}");
+        let revoked_declined_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT agent_kit_declined_at FROM agent_connections WHERE id=$1",
+        )
+        .bind(revoked_id)
+        .fetch_one(&pool)
+        .await?;
+        assert!(revoked_declined_at.is_none());
+
+        let expired_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent_connections(id,actor_id,org_id,project_id,client_id,label,token_hash,expires_at)
+             VALUES($1,$2,$3,$4,'other','Expired agent',$5,now()-interval '1 hour')",
+        )
+        .bind(expired_id)
+        .bind(conn1.actor_id)
+        .bind(conn1.org_id)
+        .bind(conn1.project_id)
+        .bind(format!("hash-{expired_id}"))
+        .execute(&pool)
+        .await?;
+        let expired_grant = Grant {
+            id: expired_id,
+            client_id: "other".into(),
+            ..conn1.clone()
+        };
+        let expired_res = crate::agent_kit::decline(&state, &expired_grant).await?;
+        assert_eq!(expired_res["declined"], false, "{expired_res}");
+        let expired_declined_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT agent_kit_declined_at FROM agent_connections WHERE id=$1",
+        )
+        .bind(expired_id)
+        .fetch_one(&pool)
+        .await?;
+        assert!(expired_declined_at.is_none());
+
         Ok(())
     })
     .await

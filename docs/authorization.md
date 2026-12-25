@@ -41,9 +41,10 @@ teammate message: `teammates?grantors=<action>` names who can grant it, and the
 grantor's assistant offers only the role System resolves for that project, saving
 the grant after the grantor confirms. Settings > Access remains the other route.
 
-Internal access tokens use Ed25519 signatures, explicit issuer and audience,
-`iat`, `exp` and `jti`, and a maximum lifetime of five minutes. Receivers verify
-signature and claims before using the principal. System also checks active token
+Internal access tokens support RSA signatures with keys of at least 3072 bits
+and P-384 signatures. Tokens carry an explicit issuer and audience, `iat`, `exp` and `jti`,
+and a maximum lifetime of five minutes. Receivers verify signature and claims
+before using the principal. System also checks active token
 status with Zitadel and current database grants. A live-binding token is recorded
 against its exact agent, binding and generation; the same stable principal cannot
 use a token from an old generation against a new one.
@@ -53,7 +54,7 @@ private host files. They never enter an agent workspace, tool arguments or guest
 environment. Service clients reread renewal credentials when obtaining a new
 token. Tokens and secrets are omitted from logs and ordinary debug output.
 
-Session context uses a separate, one-minute Ed25519 proof with type
+Session context uses a separate, one-minute P-384 (ES384) proof with type
 `system-session+jwt`. Its issuer and subject identify the actual signer; its
 audience selects the receiving service. Organization, conversation, acting
 member and delegation are signed context, not replacement principal IDs.
@@ -178,20 +179,22 @@ nobody opened never reads as held. A
 completed thread stays suspended rather than retired while all of these hold: a
 preview was used (or the thread completed) in the last 14 days, a rolling window
 that each open and each authorize with a port renews; some generation declared a
-port; no wake has been pending for more than 15 minutes; and the starter's grant is
+port; its sandbox is not known to be gone; and the starter's grant is
 unrevoked and unexpired, with a token, on an active account. Its link in Studio and
 in an assistant's `read threads/<id>` then wakes it like any sleeping thread's, with
 no model turn, but only while the starter can still execute the thread; a completed
 thread never restarts in another sandbox. When any condition fails, the lifecycle
-owner retires it and deletes its sandbox; its previews are then not found. A failed
+owner retires it and deletes its sandbox; its previews are then not found. A pending
+wake keeps the sandbox, however long it waits: it ends only once the thread is lost, or
+its owner offered another sandbox because the recorded one is gone. A failed
 thread's previews open under the same conditions, but its sandbox is not retired
 when they lapse, so `team.retry` can run it again.
 Where the tenant sets a thread sandbox budget (`STUDIO_THREAD_SANDBOX_CONCURRENCY`
 running, `STUDIO_THREAD_SANDBOX_LIMIT` kept, the numbers its sandbox quota enforces),
 Studio asks the owner for no start beyond it: a new thread or a wake waits queued,
 as an unfinished thread's status says, until a slot frees, earliest first. A queued wake is
-still pending, so a completed thread's retention ends after 15 minutes of it as
-above. A new thread that waits only for a kept slot first retires the suspended
+still pending, so a completed thread keeps its sandbox while it waits, as above.
+A new thread that waits only for a kept slot first retires the suspended
 completed thread whose retention runs from longest ago (`retire_reason`
 `capacity`), ending its retention early; unfinished, failed, running or waking
 threads are never retired for room.

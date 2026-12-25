@@ -1,6 +1,13 @@
 # Notes a local session publishes
 
-Each is one `create knowledge/<path>?key=<key>` with the OKF Markdown as body. When the
+First check whether there is anything to publish. Applying an existing rule
+to a single case is implementation work, even if someone asks you to record it.
+Put it on the change or in a code comment. If you cannot, reply with the wording
+and leave shared knowledge untouched.
+
+Before creating a record, search for the question it answers across decisions, scopes, methods, lessons and notes. Read likely matches. Revise the existing record when the audience and scope agree. For a known passage, go straight to its current version. If several records cover the same ground, preserve the clearest identity, useful evidence and release-specific exceptions. Retire redundant records under the applicable permissions once the survivor is effective. Create a new record only for a distinct question or when no existing record is a suitable home.
+
+A genuinely new record is one `create knowledge/<path>?key=<key>` with the OKF Markdown as body. When the
 work file has `thread:`, add `&thread=<threadId>`, so the note shows on that thread; the
 result's `thread` says it is there. Read `ontology/knowledge` once before the first write
 in a conversation. Use a stable key built from the path, so a retry applies once. Read
@@ -21,15 +28,19 @@ lessons (plus an optional **Result** note at close-out).
 ## Lesson
 
 One lesson per document. A lesson applies as soon as it is published, with no accept:
-every later thread it matches (a delivery sandbox, or a local session reading the thread's
-guidance) gets it with its text, as a lesson to know. It never binds like a decision.
+every later thread it matches — and every local or delivery session whose runtime signals
+match its `triggers` — gets it with its text. It never binds like a decision.
 
-Search first (`search knowledge?q=<symptom words>&type=lesson`). When a lesson already
-covers it, revise that one (see "Revising a document") instead of adding another:
-publishing a lesson whose title closely matches an existing one for the same work is
-refused, and the refusal names it. When the new lesson replaces an older one, name it under
-`supersedes`; the older one then stops being listed. A person retires a lesson that no
-longer holds.
+Before publishing, check the **4-part publishing bar**:
+1. **Team-wide and reproducible** on a clean checkout or sandbox (never laptop-specific home
+   paths, Homebrew paths, local slot state, or personal machine quirks — put those in private
+   memory with `create memory` or drop them).
+2. **Still true after this change merges** (never a bug your own branch just fixed or a
+   one-off verification recipe — keep those on the change description or Result note).
+3. **Concrete trigger** (`triggers` with `paths`, `errors`, or `commands`, plus Symptom and Fix).
+4. **Revise before creating:** search first (`search knowledge?q=<symptom words>&type=lesson`)
+   across all topics. When an existing lesson covers it, revise that one instead of adding
+   another; publishing a near-duplicate or a lesson with personal machine paths is refused.
 
 - **Path:** `lessons/<short-slug>.md`; key `lesson-<short-slug>`.
 
@@ -37,6 +48,10 @@ longer holds.
 ---
 type: lesson
 title: '<Symptom in a few words> — <fix in a few words>'
+triggers:
+  paths: ['<repo directory prefix, e.g. apps/studio/server/src/knowledge_files>']
+  errors: ['<exact error substring or exit symptom>']
+  commands: ['<command token, e.g. cargo test>']
 supabuild:
   applies_to: [<its topic: the scope or component keys it is about, from the context search>]
   recorded: <YYYY-MM-DD>
@@ -75,9 +90,20 @@ under `notes/lessons/` still count as lessons.
 
 ## Decision
 
-A real design choice: two or more reasonable options, and the choice changes how
-others build. It goes up as a proposal for a person to accept. Check first that
-`search knowledge/context` does not already settle it.
+Propose only a choice teammates need to make between reasonable options that affect
+how people use or build the product. Check `search knowledge/context` first. If the
+choice is settled or only concerns this implementation, use the change description
+or a code comment. If neither is available, give the wording in your reply.
+
+Write standalone Markdown for someone who missed the thread, even on revisions.
+Aim for about 100 words in a few short paragraphs. Link to a page for detail.
+For architecture decisions, keep the affected contracts, owner and evidence in
+the decision itself. Explain unfamiliar terms.
+Keep risks distinct from observed facts in both body and rationale. Preserve “may”
+when the source gives no frequency. Ask about gaps that affect the choice. Keep
+the reasoning in the body. Keep to one choice. If a source also mentions a test
+fix or a rule that applies whichever option wins, omit it from the proposal.
+Never ask for approval of a fix alongside the product choice.
 
 - **Path:** `decisions/<short-slug>.md`; key `decision-<short-slug>`.
 
@@ -88,24 +114,37 @@ title: '<The choice, stated as the rule it would set>'
 supabuild:
   status: proposed
   applies_to: [<scope or component keys>]
-  rationale: 'Proposed by <name> from local work on <repo> branch <branch>. <One sentence on why it matters now.>'
-  supersedes: <path of the accepted record it replaces, or omit>
+  rationale: '<Why the recommended option matters to the people affected.>'
+  supersedes: <ID or path of the accepted decision this replaces, or omit>
   links:
   - rel: references
     target: <documentId or path of related guidance>
 ---
 
-# <The choice>
+<In one or two plain sentences, name the feature or migration, explain what it
+does and describe the problem people face.>
 
-## Decision
-What is decided, in numbered rules.
+<What should we do? Why prefer it to the other realistic options? Explain what
+happens if we leave things as they are.>
 
-## Options considered
-Each option and why it lost or won.
-
-## Consequences
-What changes for code, people and existing records.
+<Who will notice a difference if the team accepts this, and what changes for them?>
 ```
+
+Example body for a proposal to delay notifications during quiet hours
+
+> Project alerts reach everyone as soon as a task changes. A teammate working
+> late can wake people in another time zone.
+>
+> Hold routine alerts during each recipient’s quiet hours. Sending everything
+> immediately risks waking people. Muting everything could hide an urgent page.
+>
+> If accepted, teammates get routine updates in the morning. Urgent pages
+> still reach them right away.
+
+For team-wide decisions, omit `deciders` (leaving the proposal open to all approvers) and
+do not loop `shares` over the whole team — it routes automatically to the organization or
+project Slack Alignment channel when configured. Only name specific `deciders` or call
+`shares` when targeting specific people.
 
 Tell the developer it waits for a person's decision. When the result shows
 `ownProposal`, say nobody else has reviewed it and offer to ask a teammate who can
@@ -127,6 +166,8 @@ A document keeps one id and gains versions; never publish a copy at a new path (
 3. **Anything that changes the meaning** waits for a decision:
    `create knowledge/<documentId>/revisions?key=<key>&revision=<revision>&reason=<why>` with the
    full new OKF Markdown as body (add `&respondsTo=<messageId>` when it answers a message).
+   - For a decision, keep the [full proposal](#decision) readable on its own. Explain
+     the current situation and the proposed change in the body, even on a revision.
    - A proposal gets the new text and stays proposed; anyone who may edit it can revise it.
    - A rejected proposal reopens as a proposal; its rejection stays in its history.
    - An accepted document keeps its text: the new text becomes its pending version, which

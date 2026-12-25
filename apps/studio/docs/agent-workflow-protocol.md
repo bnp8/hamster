@@ -223,11 +223,26 @@ audited as an agent operation (`system_mcp/people.rs`):
 - `create grants?role=<roleId>&member=<memberId>` (or `&group=<groupId>`, and
   `&resource=<resourceId>`, this project by default) and `update grants/<grantId>/removal` grant and
   remove a role (`authz::create_grant_as`, `authz::remove_grant_as`: Manage access and the
-  right to delegate each of the role's actions on the resource). Studio has no single role per
-  member, so a role change is a grant and a removal.
+  right to delegate each of the role's actions on the resource). Granting Admin, Contributor or
+  Read only replaces the one the member already holds there; a custom role adds to it.
+
+The guidance sends agents to the Settings rows for these changes, because the rows keep the
+pages' rules: a change the page doesn't offer the person is refused, a change to the
+connection's own person stays with the person, and organization-wide changes need a connection
+that covers every project. The rows are `settings/organization/people` (`people/suspend`,
+`people/restore`, `people/set-workspace-role`, `people/reset-workspace-role`,
+`people/set-project-role`, `people/remove-project-role`), `settings/organization/groups`
+(`groups/add-member`, `groups/remove-member`) and `settings/project/access` (`access/share`,
+`access/revoke`). The `members`, `members/<memberId>/…` and `grants` paths above stay as compatibility paths
+for clients that call them, with their own request and response contracts. They keep a change
+to the connection's own person with the person, and suspending, restoring, group membership and
+a grant outside the connection's projects need a connection that covers every project. Reading
+`members` and the invitation paths check no coverage, and none of these paths checks what the
+page offers the person now. Not every older request has a Settings equivalent: an older
+`create grants` can name any resource, while Project access always grants on the selected project.
 
 A member's agent chooses the model each job runs on through the same Studio functions as
-Settings > Models (`provider_models::{settings_for, catalog_for, save_default}`), audited as an
+Settings → Personal → Inference / Instance → Inference (Models tab) (`provider_models::{settings_for, catalog_for, save_default}`), audited as an
 agent operation (`system_mcp/models.rs`): `read models`, `read
 models/connections/<connectionId>/catalog`, `update
 models/defaults/<job>?scope=personal|instance&connection=<connectionId>` with the model ID as
@@ -235,6 +250,13 @@ body, and `update models/defaults/<job>/removal?scope=personal|instance`. Every 
 their own `personal` choice. The `instance` scope needs the installation administrator role
 (`identity_administrators`); the agent has no browser session, so the check is the role alone,
 not the page's current-session match. Others get `forbidden` with recovery to `scope=personal`.
+The guidance sends agents to `settings/personal/inference/models` and
+`settings/instance/inference/models` (`inference/models/default`, `inference/models/reasoning`,
+and on the personal page `inference/models/coding-agent`) instead; the `models` paths still
+work, with their own requests and answers. In the same way, project delivery settings are `settings/project/delivery/general`
+(older: `read delivery`, `update delivery`), and project variables and secrets are the rows
+`settings/project/variables/<variableId>` (older: `read variables`, `update variables/<variableId>`,
+its `removal` and `update secrets/<secretId>/removal`; creating a variable stays `create variables`).
 
 Other verbs on `invitations` return `method_not_allowed` with recovery to `read invitations`.
 This path adds no first-run offer and leaves `read /` and `read help` suggestions
@@ -300,7 +322,7 @@ agent itself.
 ask, a Studio record returned as tool content, not an MCP protocol state: `invocationId`
 with the ask's own `status` of `completed` (`result.text`), `failed` (`error`) or
 `input_required` (`inputRequests`) as soon as the turn settles, or `working` (with
-`pollAfterMs`) after about 50 seconds. Studio reads the agent's session as it runs, so the
+`pollAfterMs`) after about 50 seconds; an ask its asker stopped reads `cancelled`. Studio reads the agent's session as it runs, so the
 answer returns the moment the turn ends. A request with `_meta.progressToken` receives
 `notifications/progress` while it waits, naming the tool the agent is running; progress does
 not lengthen the hold, because clients give up on a call within minutes however much progress
@@ -330,9 +352,18 @@ copies the session's latest events into Studio first.
 questions, with the answer as `body` or `?option=<optionId>`; use one call per request.
 The same ask continues; if the session that asked has ended, the answer is refused (`gone`)
 and not sent: ask again with a new key, the question and the answer in the body.
-`update discovery/<invocationId>/cancellation` is the cancel call, and today it
-stops nothing: a finished ask comes back unchanged, and an ask still working or waiting for
-input is refused with `conflict`, because a running ask can't be cancelled yet.
+`update discovery/<invocationId>/cancellation[?key=<key>]` cancels the ask. An ask still
+working or waiting for input stops: Studio asks the agent harness to cancel the conversation's
+running turn and the tasks it owns (`POST /eve/v1/session/<sessionId>/cancel` with
+`{"tasks":true}`), so only that conversation stops and Chief's workspace and its other
+conversations run on. An ask still queued for a starting workspace is withdrawn and never sent.
+Studio records the cancel against the ask's delivery (`conversation_ask_cancellations`), ends the
+ask's open questions (`ask_cancelled`) and the ask reads `cancelled`, with `cancellation`
+(`cancelledAt`, `byAsker`, `stopped`), `progress`, `published` and `startedThreads`: what the turn
+published and the threads it started stay. A finished or cancelled ask comes back unchanged;
+the same `key` applies once. Only the asker, or an admin of the instance, can cancel; while the
+ask is being handed to Chief the cancel is refused as `unavailable` and is retried as it is.
+Studio's Chief view offers the same cancel as Stop (`POST /api/v1/conversations/<id>/cancellation`).
 
 An ask does not stay `working` forever. It fails with `error.reason` and
 `error.recovery` when its session ends before answering (`session_ended`), when
@@ -422,11 +453,13 @@ thread (`kind: knowledge_acceptance`) it also lists their `documentIds`. `involv
 the thread's members and the local sessions working on it.
 
 A local session (a member's own Claude Code or Codex) joins a thread record with
-`create threads/<threadId>/participants?key=<key>[&repository=<repository>][&branch=<branch>]`,
-with what it works on as an optional body. Joining needs only `read` on the thread: it
+`create threads/<threadId>/participants?key=<key>[&repository=<fullName>][&branch=<branch>]`,
+with what it works on as an optional body. Use the checkout's `fullName` from `read source`, not its `repositoryId`.
+If no repository matches, use the checkout folder name from the kit's join line if it gives one; otherwise omit `repository`.
+Omit `repository` if the name is over 200 bytes; never shorten it. Joining needs only `read` on the thread: it
 lists the member as a participant with role `member` (an owner or reviewer keeps their
 role), writes no grant, and records "<name> is working on this from a local session on
-<repository> <branch>" as an audit event (`local_session`); the thread shows each
+<repository> <branch>" (leaving out either field if it was not sent) as an audit event (`local_session`); the thread shows each
 member's newest one in `involved.localSessions` (and `localSessions` in Studio's thread
 detail). A retry with the same key applies once. Joining starts no agent work.
 
@@ -605,7 +638,7 @@ instructions a Studio-configured routine is given.
   once per conversation, and the steps after a yes. `read /` returns the same `suggestion`
   and a `messageDeliveryNextStep` (`action` and `routes`). It always returns
   `pendingMessages`, including zero. The offer does not wait for setup: `read /` writes
-  the missing setup (`## Connections for coding work`) after the offer, in the same read. Without a hosted model, setup starts the coding subscription sign-in in the chat (`update providers/subscription`) and links Settings > Providers only when that sign-in cannot start there.
+  the missing setup (`## Connections for coding work`) after the offer, in the same read. Without a hosted model, setup starts the coding subscription sign-in in the chat (`update providers/subscription`) and links Settings → Personal → Inference only when that sign-in cannot start there.
   For `none` (`set_up_message_delivery`), the steps after a yes create a webhook routine,
   then call `update webhook`. An `openai` connection (ChatGPT)
   subscribes itself in a ChatGPT Work chat (web, or desktop with Cloud selected) or a dot,

@@ -3,7 +3,7 @@ import { FileCheck2, FileClock, FileText, FileX2, Maximize2 } from "lucide-react
 import { Button } from "@/components/ui/button";
 import { EmptyList } from "@/components/EmptyList";
 import { ListRow } from "@/components/ListRow";
-import { StatusPill } from "@/components/StatusPill";
+import { StatusPill, type StatusTone } from "@/components/StatusPill";
 import { standingLabel } from "../../knowledge.mjs";
 import { PersonAvatar } from "@/components/PersonAvatar";
 import { INLINE_ROWS, MORE_ROWS, rowMeta, type ActionOutcome, type DecisionRow, type ErrorCard } from "../../mcp-apps-cards.mjs";
@@ -77,9 +77,12 @@ export function useCardAction(progress: string | ((key: string) => string), done
   return { run, busy, locked, exit, notice };
 }
 
-/** A list's overflow as a text action: every row, fullscreen, when the host offers it. */
-export function showAllAction(): Action | false {
-  return bridge.canExpand() && { label: "Show all", onClick: () => void bridge.expand() };
+/** A list's overflow as a text action: every row in place (`inPlace`), with Show less to fold it back, on a host that
+ * grows lists in place (`expandsInPlace`); elsewhere every row fullscreen when the host can expand, or no action. */
+export function useShowAll(): { inPlace: boolean; action: Action | false } {
+  const [inPlace, setInPlace] = useState(false);
+  if (!bridge.expandsInPlace()) return { inPlace: false, action: bridge.canExpand() && { label: "Show all", onClick: () => void bridge.expand() } };
+  return { inPlace, action: { label: inPlace ? "Show less" : "Show all", onClick: () => setInPlace(!inPlace) } };
 }
 
 /** The host's fullscreen as a compact icon button at the heading's end; nothing when the host has none. */
@@ -91,12 +94,12 @@ export function ExpandButton({ then }: { then?: () => void }) {
 /** A card's title with its status beside it, and `trailing` controls at its end on the title's first line. With
  * `href`, the title opens that Studio page; linked or not, the title's box is the same height. The pill sits in a slot
  * one title line tall, so it centres on the title's first line, after its last word or on a line of its own. */
-export function Heading({ title, pill, as: Tag = "h2", href, trailing }: { title: string; pill?: ReactNode; as?: "h1" | "h2"; href?: string; trailing?: ReactNode }) {
+export function Heading({ title, pill, tone, as: Tag = "h2", href, trailing }: { title: string; pill?: ReactNode; tone?: StatusTone; as?: "h1" | "h2"; href?: string; trailing?: ReactNode }) {
   const heading = <div className="mcp-apps-heading">
     <Tag className="mcp-apps-title" dir="auto">
       {href ? <a href={href} className="mcp-apps-title-link" onClick={event => { event.preventDefault(); void bridge.open(href); }}>{title}</a> : title}
     </Tag>
-    {pill && <span className="mcp-apps-pill-slot"><StatusPill>{pill}</StatusPill></span>}
+    {pill && <span className="mcp-apps-pill-slot"><StatusPill tone={tone}>{pill}</StatusPill></span>}
   </div>;
   if (!trailing) return heading;
   return <div className="mcp-apps-heading-row">{heading}<div className="mcp-apps-heading-end">{trailing}</div></div>;
@@ -144,11 +147,13 @@ export function standingIcon(standing: string) {
  * on the right, unless the row sits under a section already named for it (`grouped`). */
 export function DecisionListRow({ decision, canDecide, grouped, onOpen }: { decision: DecisionRow; canDecide: boolean; grouped?: boolean; onOpen?: (decision: DecisionRow) => void }) {
   const meta = rowMeta(decision, canDecide, bridge.locale());
+  const subtitle = [decision.projectName, meta.text].filter(Boolean).join(" · ");
+  const subtitleName = [decision.projectName, meta.name].filter(Boolean).join(", ");
   return <ListRow
     icon={standingIcon(decision.standing)}
     title={decision.title}
-    subtitle={meta.text || undefined}
-    subtitleName={meta.name !== meta.text ? meta.name : undefined}
+    subtitle={subtitle || undefined}
+    subtitleName={meta.name !== meta.text ? subtitleName : undefined}
     subtitleLead={meta.person && <PersonAvatar name={meta.person.actor} className="mcp-apps-avatar" />}
     trailing={!grouped && <StatusPill>{standingLabel(decision.standing)}</StatusPill>}
     onClick={() => onOpen ? onOpen(decision) : void bridge.open(decision.studioUrl)}
@@ -159,29 +164,43 @@ export function ErrorState({ card }: { card: ErrorCard }) {
   return <EmptyList role="alert" message={card.hint ? `${card.message} ${card.hint}` : card.message} />;
 }
 
-/** Every card's frame. Inline: a padded card, `ref` its root. Fullscreen: the title and the Studio link on top, one
- * scroll column under it. A host request that failed shows on top of either. */
-export function CardFrame({ full, studioUrl, studioLabel = "Open in Hamster", ref, children }: { full: boolean; studioUrl?: string; studioLabel?: string; ref?: Ref<HTMLDivElement>; children: ReactNode }) {
+/** The one link from a card to its page in Studio. */
+export function StudioButton({ url, label = "Open in Hamster" }: { url: string; label?: string }) {
+  return <Button variant="outline" className="mcp-apps-secondary" onClick={() => void bridge.open(url)}>{label}</Button>;
+}
+
+/** Every card's frame. Inline: a padded card, `ref` its root. Fullscreen: the title and the Studio link on top, the
+ * page scrolling under it; without `topbar`, a page that heads itself. A host request that failed shows on top of
+ * either. */
+export function CardFrame({ full, studioUrl, studioLabel = "Open in Hamster", topbar = true, ref, children }: { full: boolean; studioUrl?: string; studioLabel?: string; topbar?: boolean; ref?: Ref<HTMLDivElement>; children: ReactNode }) {
   const { failure } = useSyncExternalStore(bridge.subscribe, bridge.getState);
   const title = bridge.title();
   const notice = failure && <ErrorState card={{ kind: "error", code: "host", message: failure, hint: "" }} />;
   if (!full) return <div ref={ref} className="mcp-apps-card">{notice}{children}</div>;
   return <div className="mcp-apps-full">
-    <header className="mcp-apps-topbar">
+    {topbar && <header className="mcp-apps-topbar">
       {title && <h1 className="mcp-apps-topbar-title" dir="auto">{title}</h1>}
-      {studioUrl && <Button variant="outline" className="mcp-apps-secondary" onClick={() => void bridge.open(studioUrl)}>{studioLabel}</Button>}
-    </header>
+      {studioUrl && <StudioButton url={studioUrl} label={studioLabel} />}
+    </header>}
     {notice}
     {children}
   </div>;
 }
 
-/** Inline lists show three rows, then eight with Show more. `showAll` offers fullscreen instead, when the host has it. */
+/** Under a list the server cut short: how many of its `total` rows the list shows. */
+export function Remainder({ shown, total }: { shown: number; total: number }) {
+  if (total <= shown) return null;
+  return <p className="mcp-apps-muted">Showing {shown} of {total}.</p>;
+}
+
+/** Inline lists show three rows, then eight with Show more. With `showAll` they show three, then every row (`useShowAll`);
+ * where that offers no action, the Studio link carries the rest. */
 export function useRowLimit(count: number, showAll = false) {
   const [more, setMore] = useState(false);
+  const all = useShowAll();
+  if (showAll) return { limit: all.inPlace ? count : INLINE_ROWS, inPlace: all.inPlace, action: count > INLINE_ROWS && all.action };
   const limit = more ? MORE_ROWS : INLINE_ROWS;
-  const action = count > limit && ((showAll && showAllAction()) || (!more && { label: "Show more", onClick: () => setMore(true) }));
-  return { limit, action };
+  return { limit, inPlace: false, action: count > limit && !more && { label: "Show more", onClick: () => setMore(true) } };
 }
 
 /** A loading card's placeholder, shaped like what loads: `lines` bars, or a decision card's title bar, pill, two

@@ -34,7 +34,7 @@ impl DeploymentProfile {
 /// What this build's configuration accepts beyond the first release, one name a line
 /// for `sandbox-access --capabilities`: `owner-sizes` is an owner placement's `sizes`,
 /// `local-images` is [`Config::local_images`].
-pub const CAPABILITIES: &[&str] = &["owner-sizes", "local-images"];
+pub const CAPABILITIES: &[&str] = &["owner-sizes", "local-images", "hosted-provisioner-token"];
 
 /// The environments the lifecycle owner places: one per thread, one per project.
 pub const OWNER_TEMPLATES: [&str; 2] = [THREAD_TEMPLATE, "team-workspace"];
@@ -99,6 +99,10 @@ pub enum SandboxResourceProfile {
     /// One owner-placed thread or team environment: the Standard size.
     #[serde(rename = "owner-4cpu-8gib")]
     Owner4Cpu8Gib,
+    /// The Standard size on shared hosted servers: it may use 4 vCPU and 8 GiB, but
+    /// reserves only 1 vCPU and 4 GiB, so that more sandboxes fit on one server.
+    #[serde(rename = "owner-4cpu-8gib-reserve-1cpu-4gib")]
+    Owner4Cpu8GibReserve1Cpu4Gib,
     /// The Small size of an owner placement, declared through its `sizes`.
     #[serde(rename = "owner-2cpu-4gib")]
     Owner2Cpu4Gib,
@@ -115,7 +119,7 @@ impl SandboxResourceProfile {
             Self::Hosted2Cpu4Gib => ("2", "4Gi"),
             Self::Local1Cpu2Gib => ("1", "2Gi"),
             Self::Standalone32Cpu128Gib => ("32", "128Gi"),
-            Self::Owner4Cpu8Gib => ("4", "8Gi"),
+            Self::Owner4Cpu8Gib | Self::Owner4Cpu8GibReserve1Cpu4Gib => ("4", "8Gi"),
             Self::Owner2Cpu4Gib => ("2", "4Gi"),
             Self::Owner8Cpu16Gib => ("8", "16Gi"),
             Self::Owner8Cpu32Gib => ("8", "32Gi"),
@@ -125,6 +129,11 @@ impl SandboxResourceProfile {
             memory: memory.into(),
             gpu: None,
         }
+    }
+
+    /// The vCPU and memory to reserve when that is less than the limit.
+    pub(crate) fn reservation(self) -> Option<(&'static str, &'static str)> {
+        (self == Self::Owner4Cpu8GibReserve1Cpu4Gib).then_some(("1", "4Gi"))
     }
 }
 
@@ -205,11 +214,11 @@ pub struct Config {
     #[serde(default)]
     pub local_images: Option<crate::local_image::LocalImages>,
     /// Expected audience of the provisioner's Google ID token. May be empty when
-    /// `local_provisioner_token_file` is set, which replaces the Google path.
+    /// `local_provisioner_token_file` or `provisioner_token_file` replaces the Google path.
     #[serde(default)]
     pub google_audience: String,
     /// Allowlisted Google service accounts. May be empty when
-    /// `local_provisioner_token_file` is set.
+    /// a provisioner token file is set.
     #[serde(default)]
     pub provisioner_emails: BTreeSet<String>,
     /// Absolute path of an owner-only file holding the single local provisioner
@@ -218,6 +227,11 @@ pub struct Config {
     /// provisioner credential and Google ID tokens are refused.
     #[serde(default)]
     pub local_provisioner_token_file: Option<PathBuf>,
+    /// Dedicated control-plane bearer token for a hosted installation behind
+    /// its private TLS boundary. Replaces Google provisioner authentication.
+    /// The file must be absolute, owner-only, and separate from tenant credentials.
+    #[serde(default)]
+    pub provisioner_token_file: Option<PathBuf>,
     pub state_dir: PathBuf,
     pub service_identity_file: PathBuf,
     pub policy_identity_file: PathBuf,
@@ -233,6 +247,13 @@ pub struct Config {
     /// The App loaded from `github_app` at startup.
     #[serde(skip)]
     pub github: Option<std::sync::Arc<system_github_authority::App>>,
+    /// Test-only GitHub API host override for key-mode tests where `github` is `None`.
+    /// Never read from configuration and read only by test builds. It is present in
+    /// every build because the shared fixture (`tests/proxy.rs`) builds a `Config` both
+    /// inside this crate's tests and as an integration test against the plain library.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub github_api_override: Option<String>,
 }
 fn default_recheck() -> u64 {
     30
@@ -373,6 +394,17 @@ impl Config {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         let mut config: Self =
             serde_json::from_slice(&std::fs::read(path).context("read configuration")?)?;
+        if let Some(path) = std::env::var_os("PLATFORM_ACCESS_TOKEN_FILE") {
+            let path = PathBuf::from(path);
+            ensure!(
+                config
+                    .provisioner_token_file
+                    .as_ref()
+                    .is_none_or(|configured| configured == &path),
+                "provisioner token file is configured inconsistently"
+            );
+            config.provisioner_token_file = Some(path);
+        }
         if let Some(runtime) = &mut config.standard_runtime {
             runtime.owner_policies = runtime
                 .owner_placements
@@ -603,12 +635,15 @@ impl Config {
             // A standalone host sizes every Kata guest from its one operator VM profile.
             ensure!(
                 placement.resources == SandboxResourceProfile::Owner4Cpu8Gib
+                    || (placement.resources.reservation().is_some()
+                        && self.deployment_profile == DeploymentProfile::Hosted
+                        && self.selected_runtime == crate::runtime::Runtime::Standard)
                     || (placement.resources == SandboxResourceProfile::Hosted2Cpu4Gib
                         && self.deployment_profile == DeploymentProfile::Hosted
                         && self.selected_runtime == crate::runtime::Runtime::Docker)
                     || (placement.resources == SandboxResourceProfile::Standalone32Cpu128Gib
                         && self.deployment_profile == DeploymentProfile::Standalone),
-                "owner placements require owner-4cpu-8gib, hosted-2cpu-4gib for hosted Docker, or standalone-32cpu-128gib on a standalone host"
+                "owner placements require owner-4cpu-8gib, owner-4cpu-8gib-reserve-1cpu-4gib for the hosted normal runtime, hosted-2cpu-4gib for hosted Docker, or standalone-32cpu-128gib on a standalone host"
             );
             ensure!(
                 placement.policy_file.is_absolute(),
@@ -621,10 +656,11 @@ impl Config {
             sizes.dedup();
             ensure!(
                 placement.sizes.is_empty()
-                    || (placement.resources == SandboxResourceProfile::Owner4Cpu8Gib
+                    || ((placement.resources == SandboxResourceProfile::Owner4Cpu8Gib
+                        || placement.resources.reservation().is_some())
                         && sizes.len() == placement.sizes.len()
                         && !sizes.contains(&crate::sizes::SandboxSize::Standard)),
-                "owner sizes need the owner-4cpu-8gib base and distinct sizes other than standard"
+                "owner sizes need an owner-4cpu-8gib base and distinct sizes other than standard"
             );
         }
         for profile in [
@@ -642,7 +678,8 @@ impl Config {
             );
         }
         ensure!(
-            self.sandbox_resource_profile != SandboxResourceProfile::Owner4Cpu8Gib,
+            self.sandbox_resource_profile != SandboxResourceProfile::Owner4Cpu8Gib
+                && self.sandbox_resource_profile.reservation().is_none(),
             "the owner profile is only for owner placements"
         );
         for provider in &self.owner_installation_providers {
@@ -695,8 +732,11 @@ impl Config {
                 "fixed Studio authorization path required"
             );
         } else {
-            for endpoint in [&self.issuer, &self.gateway_endpoint, &self.google_audience] {
+            for endpoint in [&self.issuer, &self.gateway_endpoint] {
                 secure_url(endpoint)?;
+            }
+            if !self.google_audience.is_empty() {
+                secure_url(&self.google_audience)?;
             }
         }
         if let Some(runtime) = &self.standard_runtime {
@@ -783,7 +823,30 @@ impl Config {
             self.service_identity_file.is_absolute() && self.policy_identity_file.is_absolute(),
             "private service identity files must be absolute"
         );
-        if let Some(path) = &self.local_provisioner_token_file {
+        if let Some(path) = &self.provisioner_token_file {
+            ensure!(
+                self.deployment_profile == DeploymentProfile::Hosted
+                    && self.local_provisioner_token_file.is_none()
+                    && self.google_audience.is_empty()
+                    && self.provisioner_emails.is_empty(),
+                "a hosted provisioner token must be the installation's only provisioner credential"
+            );
+            ensure!(
+                path.is_absolute(),
+                "hosted provisioner token path must be absolute"
+            );
+            ensure!(
+                ![
+                    &self.service_identity_file,
+                    &self.policy_identity_file,
+                    &self.admin_client_cert_file,
+                    &self.admin_client_key_file,
+                    &self.private_ca_file
+                ]
+                .contains(&path),
+                "hosted provisioner token must use a dedicated private file"
+            );
+        } else if let Some(path) = &self.local_provisioner_token_file {
             ensure!(
                 local && self.listen.ip().is_loopback(),
                 "a local provisioner token requires the local profile on a loopback listener"
@@ -1085,6 +1148,35 @@ mod tests {
                 .to_string()
                 .contains("owner placements require")
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_hosted_normal_runtime_may_reserve_less_than_the_limit() {
+        let fixture = crate::test_fixture::fixture().await;
+        let mut config = fixture.app.config.as_ref().clone();
+        let shared: super::SandboxResourceProfile =
+            serde_json::from_str("\"owner-4cpu-8gib-reserve-1cpu-4gib\"").expect("profile");
+        for owner in &mut config.owner_placements {
+            owner.resources = shared;
+        }
+        let refusal = |config: &super::Config| {
+            config
+                .validate()
+                .expect_err("whole reservation required")
+                .to_string()
+        };
+        assert!(refusal(&config).contains("owner placements require"));
+        config.selected_runtime = crate::runtime::Runtime::Standard;
+        config.validate().expect("hosted normal runtime");
+        // Declared sizes stay valid on this base and reserve their whole limit.
+        config.owner_placements[0].sizes = vec![crate::sizes::SandboxSize::Large];
+        config.validate().expect("declared sizes");
+        let large = format!("{}-large", config.owner_placements[0].template);
+        let large = config.placement(&large).expect("declared size").resources;
+        assert_eq!(large, super::SandboxResourceProfile::Owner8Cpu16Gib);
+        assert_eq!(large.reservation(), None);
+        config.sandbox_resource_profile = shared;
+        assert!(refusal(&config).contains("only for owner placements"));
     }
 
     #[test]

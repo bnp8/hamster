@@ -1,5 +1,8 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Cloud, Plug, Terminal } from 'lucide-react';
+import { useAuth } from './auth/AuthBoundary';
+import { settingsQueryKey } from './workspace-query-keys.mjs';
 import { Button } from './components/ui/button';
 import { BackButton } from './components/BackButton';
 import { CopyValue } from './components/CopyValue';
@@ -8,6 +11,7 @@ import { Textarea } from './components/ui/textarea';
 import { Input } from './components/ui/input';
 import { PanelContentHeader } from './components/PanelContentHeader';
 import { PanelAddAction } from './components/PanelAddAction';
+import { PillPicker } from './components/PillPicker';
 import { PageTabs } from './components/PageTabs';
 import { SearchInput } from './components/SearchInput';
 import { DetailRow } from './components/DetailRow';
@@ -17,7 +21,6 @@ import { SettingsRow, SettingsSection, SettingsStatus, SettingsActions } from '.
 import { LoadingPulse } from './components/LoadingPulse';
 import { Field, formClass, reloadWarning } from './admin/AdminControls';
 import { cancelProviderSignIn, changeProvider, connectProvider, loadProviders, providerSignInStatus, startProviderSignIn, submitProviderSignInCode, type LibraryProvider, type ProviderConnection, type ProviderScope, type ProviderSignIn } from './provider-connections';
-import { singleFlight } from './single-flight.mjs';
 import { failedReadOutcome, isAccessRefusal, userMessage } from "./api-errors.mjs";
 import { toast } from './components/ui/sonner';
 import { runAction } from './run-action';
@@ -27,13 +30,17 @@ import { loadModelSettings } from './model-settings';
 const icon = (category: string) => category === 'Subscription' ? <Terminal size={18}/> : category === 'Cloud' ? <Cloud size={18}/> : <Plug size={18}/>;
 export type ProvidersHeader = { title: ReactNode; actions?: ReactNode };
 
-export function Providers({ scope: fixedScope, embedded = false, onHeaderChange }: {
+export function Providers({ scope: fixedScope, embedded = false, onHeaderChange, onOpenInstance }: {
   scope?: ProviderScope;
   embedded?: boolean;
   onHeaderChange?: (header: ProvidersHeader | null) => void;
+  onOpenInstance?: () => void;
 } = {}) {
-  const [data,setData] = useState<Awaited<ReturnType<typeof loadProviders>>|null>(null);
-  const [transportNotices,setTransportNotices] = useState<string[]>([]);
+  const { session } = useAuth();
+  const userId = session.user.id;
+  const queryClient = useQueryClient();
+  const providersKey = useMemo(() => settingsQueryKey('', '', userId, 'providers'), [userId]);
+  const modelSettingsKey = useMemo(() => settingsQueryKey('', '', userId, 'models', 'settings'), [userId]);
   const [adding,setAdding] = useState(false);
   const [search,setSearch] = useState('');
   const [provider,setProvider] = useState<LibraryProvider|null>(null);
@@ -61,15 +68,95 @@ export function Providers({ scope: fixedScope, embedded = false, onHeaderChange 
   const operation = useRef(crypto.randomUUID());
   const mounted = useRef(true);
   const busyRef = useRef(false);
-  const loadGeneration = useRef(0);
-  // The poll's closure can't read `data`; this says whether providers are on screen.
-  const shown = useRef(false);
-  useEffect(()=>{ const controller=new AbortController(); mounted.current=true;
-    const poll=singleFlight(()=>refresh(controller.signal).catch(failure=>{if(!controller.signal.aborted)readFailed(failure,false);}));
-    const load=()=>{if(!document.hidden && !busyRef.current)void poll();};
-    void poll();
-    const timer=window.setInterval(load,10000); document.addEventListener('visibilitychange',load);
-    return()=>{mounted.current=false;controller.abort();window.clearInterval(timer);document.removeEventListener('visibilitychange',load);};},[]);
+
+  // A refusal drops the list and any open form until a good load; a later non-refusal failure leaves it on screen.
+  function refuse(failure:unknown) {
+    queryClient.setQueryData(providersKey, null);
+    setRefusal(userMessage(failure));
+    setLoadError('');
+    close();
+    setSignIn(undefined);
+  }
+  function readFailed(failure:unknown,started:boolean) {
+    const shown = queryClient.getQueryData(providersKey) != null;
+    const outcome=failedReadOutcome(failure,{shown,started});
+    if(outcome==='refused')refuse(failure);
+    else if(outcome==='in-place')setLoadError(userMessage(failure));
+    else if(outcome==='toast')reloadWarning('providers','providers:reload',failure);
+  }
+
+  const providersQuery = useQuery<Awaited<ReturnType<typeof loadProviders>> | null>({
+    queryKey: providersKey,
+    staleTime: 30_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal }) => {
+      try {
+        const next = await loadProviders(signal);
+        if (mounted.current && !signal.aborted) {
+          setLoadError('');
+          setRefusal('');
+          setExisting(current => current ? next.connections.find(connection => connection.id === current.id) ?? current : undefined);
+        }
+        return next;
+      } catch (failure) {
+        if (mounted.current && !signal.aborted) {
+          readFailed(failure, false);
+        }
+        throw failure;
+      }
+    },
+  });
+  const data = providersQuery.data ?? null;
+
+  const modelSettingsQuery = useQuery({
+    queryKey: modelSettingsKey,
+    queryFn: ({ signal }) => loadModelSettings(signal),
+    enabled: (providersQuery.data?.connections.length ?? 0) > 0,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const transportNotices = useMemo(() => {
+    const connections = modelSettingsQuery.data?.connections;
+    if (modelSettingsQuery.isError || !data?.connections.length || !connections) return [];
+    return [...new Set(
+      connections
+        .filter(connection => (!fixedScope || connection.scope === fixedScope) && connection.usable === false && connection.unusableReason === 'hosted_provider_transport_not_configured')
+        .flatMap(connection => connection.unusableMessage ? [connection.unusableMessage] : []),
+    )];
+  }, [data?.connections.length, modelSettingsQuery.data?.connections, modelSettingsQuery.isError, fixedScope]);
+
+  const providersQueryRef = useRef(providersQuery);
+  providersQueryRef.current = providersQuery;
+  const modelSettingsQueryRef = useRef(modelSettingsQuery);
+  modelSettingsQueryRef.current = modelSettingsQuery;
+
+  useEffect(() => {
+    mounted.current = true;
+    const onVisibilityChange = () => {
+      if (!document.hidden && !busyRef.current) {
+        void providersQueryRef.current.refetch({ throwOnError: true, cancelRefetch: false })
+          .then(result => {
+            if (result.data?.connections.length) {
+              void modelSettingsQueryRef.current.refetch({ cancelRefetch: false });
+            }
+          })
+          .catch(() => undefined);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      mounted.current = false;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    setLoadError('');
+    setRefusal('');
+  }, [providersKey]);
+
   // Keyed by the attempt, not the object: a retry's new link keeps the same attempt.
   const attemptId=signIn?.attemptId;
   useEffect(()=>{
@@ -90,33 +177,16 @@ export function Providers({ scope: fixedScope, embedded = false, onHeaderChange 
     void poll();
     return()=>{setSaving(false);controller.abort();clearTimeout(timer);signInWindow.current?.close();void cancelProviderSignIn(attemptId).catch(()=>{});};
   },[attemptId]);
-  async function refresh(signal?: AbortSignal) {
-    const generation=++loadGeneration.current;
-    const next=await loadProviders(signal);
-    if(mounted.current&&!signal?.aborted&&generation===loadGeneration.current){
-      shown.current=true;setData(next);setLoadError('');setRefusal('');
-      setExisting(current=>current?next.connections.find(connection=>connection.id===current.id)??current:undefined);
-    }
-    const settings=next.connections.length?await loadModelSettings(signal).catch(()=>undefined):undefined;
-    const connections=settings?.connections;
-    if(mounted.current&&!signal?.aborted&&generation===loadGeneration.current){
-      setTransportNotices([...new Set(connections?.filter(connection=>(!fixedScope||connection.scope===fixedScope)&&connection.usable===false&&connection.unusableReason==='hosted_provider_transport_not_configured').flatMap(connection=>connection.unusableMessage?[connection.unusableMessage]:[])??[])]);
-    }
-  }
-  // A refusal drops the list and any open form until a good load; a later non-refusal failure leaves it on screen.
-  function refuse(failure:unknown) {shown.current=false;setData(null);setTransportNotices([]);setRefusal(userMessage(failure));close();setSignIn(undefined);}
-  function readFailed(failure:unknown,started:boolean) {
-    const outcome=failedReadOutcome(failure,{shown:shown.current,started});
-    if(outcome==='refused')refuse(failure);
-    else if(outcome==='in-place')setLoadError(userMessage(failure));
-    else if(outcome==='toast')reloadWarning('providers','providers:reload',failure);
-  }
+
   // The reload after a successful change: its failure is not the change's failure.
-  async function reload() {await refresh().catch(failure=>{if(mounted.current)readFailed(failure,true);});}
-  async function act(work:()=>Promise<void>,toastId?:string) {if(busyRef.current)return;busyRef.current=true;setBusy(true);setError('');setOversizedFile(undefined);try{await runAction(work,{toastId,onFormError:message=>{if(mounted.current)setError(message);},describe:async failure=>{let message=userMessage(failure);try{await refresh();}catch(readFailure){if(isAccessRefusal(readFailure))refuse(readFailure);else message=`${message} Could not refresh provider status.`;}return message;}});}finally{busyRef.current=false;if(mounted.current)setBusy(false);}}
+  async function reload() {
+    void queryClient.invalidateQueries({ queryKey: settingsQueryKey('', '', userId, 'models') });
+    await providersQuery.refetch({ throwOnError: true }).catch(failure=>{if(mounted.current)readFailed(failure,true);});
+  }
+  async function act(work:()=>Promise<void>,toastId?:string) {if(busyRef.current)return;busyRef.current=true;setBusy(true);setError('');setOversizedFile(undefined);try{await runAction(work,{toastId,onFormError:message=>{if(mounted.current)setError(message);},describe:async failure=>{let message=userMessage(failure);try{await providersQuery.refetch({ throwOnError: true });}catch(readFailure){if(isAccessRefusal(readFailure))refuse(readFailure);else message=`${message} Could not refresh provider status.`;}return message;}});}finally{busyRef.current=false;if(mounted.current)setBusy(false);}}
   // Shows only the server's answer for this one connection until the reload confirms it; a finished revoke comes back 'revoked', which the list omits.
   function applied({state,...changed}:Omit<ProviderConnection,'state'>&{state:ProviderConnection['state']|'revoked'}) {
-    setData(current=>current&&{...current,connections:state==='revoked'?current.connections.filter(item=>item.id!==changed.id):current.connections.some(item=>item.id===changed.id)?current.connections.map(item=>item.id===changed.id?{...changed,state}:item):[...current.connections,{...changed,state}]});
+    queryClient.setQueryData<Awaited<ReturnType<typeof loadProviders>> | null>(providersKey, current=>current&&{...current,connections:state==='revoked'?current.connections.filter(item=>item.id!==changed.id):current.connections.some(item=>item.id===changed.id)?current.connections.map(item=>item.id===changed.id?{...changed,state}:item):[...current.connections,{...changed,state}]});
   }
   async function disconnect(connection:ProviderConnection) { await act(async()=>{try{applied(await changeProvider(connection,'revoke'));}finally{setRemoving(undefined);}await reload();},'providers:disconnect'); }
   function close() {setProvider(null);setAdding(false);setExisting(undefined);setValues({});setRemoving(undefined);setError('');setOversizedFile(undefined);}
@@ -132,6 +202,7 @@ export function Providers({ scope: fixedScope, embedded = false, onHeaderChange 
   const matches=library.filter(item=>`${item.name} ${item.category}`.toLowerCase().includes(search.toLowerCase()));
   const listed = data?.connections.filter(connection => (!connection.capability || connection.capability === 'inference') && (!fixedScope || connection.scope === fixedScope)) ?? [];
   const legacy = fixedScope === 'instance' ? data?.connections.filter(connection => connection.scope === 'organization') ?? [] : [];
+  const hasInstanceProviders = data?.connections.some(connection => connection.scope === 'instance' && (!connection.capability || connection.capability === 'inference'));
   const signingIn=!!signIn;
   async function beginSignIn(){
     // A blocked popup keeps this page, which takes the code back; "Open sign-in" opens the link.
@@ -176,7 +247,7 @@ export function Providers({ scope: fixedScope, embedded = false, onHeaderChange 
     {(refusal||loadError||(!provider&&error))&&<p role="alert" className="text-sm text-destructive">{refusal||loadError||error}</p>}
     {!adding&&!provider&&transportNotices.map(message=><SettingsStatus key={message} label="Provider transport unavailable" description={message} />)}
     {!data && !refusal && !loadError && <LoadingPulse label="Loading providers…" />}
-    {!data && !refusal && loadError && <Button variant="secondary" size="sm" className="justify-self-start" onClick={()=>{setLoadError('');void refresh().catch(failure=>readFailed(failure,true));}}>Try again</Button>}
+    {!data && !refusal && loadError && <Button variant="secondary" size="sm" className="justify-self-start" onClick={()=>{setLoadError('');void providersQuery.refetch({ throwOnError: true }).catch(failure=>{if(mounted.current)readFailed(failure,true);});}}>Try again</Button>}
     {adding&&!provider&&<>
       {!!library.length && <SearchInput label="Search providers" value={search} autoFocus onChange={setSearch}/>}
       {data && !library.length && <SettingsStatus label="No providers available" />}
@@ -194,7 +265,7 @@ export function Providers({ scope: fixedScope, embedded = false, onHeaderChange 
         {value:'instance',label:'Entire instance',disabled:busy||signingIn||!!existing&&!existing.reconnect||!data?.canManageInstance},
       ]}/>}/>}
       {selectedMethod.instruction&&<p className="text-sm text-muted-foreground">{selectedMethod.instruction}</p>}
-      {selectedMethod.flow!=='oauth'&&selectedMethod.fields.map(field=><Field key={field.id} label={field.label}>{field.multiline
+      {selectedMethod.flow!=='oauth'&&selectedMethod.fields.map(field=><Field key={field.id} label={field.label}>{field.choices?.length ? <PillPicker variant="field" ariaLabel={field.label} value={values[field.id]??field.defaultValue} onChange={value=>setValues({...values,[field.id]:value})} options={field.choices} disabled={busy||!!existing&&!existing.reconnect}/> : field.multiline
         ? <div className="grid gap-2"><Textarea aria-label={field.label} value={values[field.id]??''} rows={5} spellCheck={false} autoComplete="off" required={field.required} disabled={busy} className="font-mono text-xs" onChange={event=>setValues({...values,[field.id]:event.target.value})}/><Input aria-label="Choose JSON file" type="file" accept=".json,application/json" disabled={busy} onChange={event=>{const file=event.target.files?.[0];if(file){if(file.size>65536){setOversizedFile(field.id);return;}void file.text().then(text=>setValues(current=>({...current,[field.id]:text})));}}}/>{oversizedFile===field.id&&<p role="alert" className="text-sm text-destructive">Choose a JSON file smaller than 64 KiB.</p>}</div>
         : <Input value={values[field.id]??''} type={field.secret?'password':'text'} required={field.required} disabled={busy} readOnly={!!existing&&!existing.reconnect&&!field.secret} maxLength={65536} autoComplete="off" spellCheck={false} onChange={event=>setValues({...values,[field.id]:event.target.value})}/>}</Field>)}
       {signIn&&(saving
@@ -203,7 +274,9 @@ export function Providers({ scope: fixedScope, embedded = false, onHeaderChange 
       {signIn?.codeEntry&&<Field label={`Paste the code from ${provider.name}`}><Input value={code} required disabled={busy} maxLength={4096} autoComplete="off" spellCheck={false} onChange={event=>setCode(event.target.value)}/></Field>}
       <SettingsActions><Button type="button" size="sm" variant="ghost" disabled={busy||saving} onClick={()=>signingIn?void cancelSignIn().then(()=>toast.dismiss('providers:cancel-sign-in'),failure=>toast.error(userMessage(failure),{id:'providers:cancel-sign-in'})):close()}>Cancel</Button>{(!signingIn||signIn?.codeEntry&&!saving)&&<Button type="submit" size="sm" disabled={busy}>{busy?'Connecting…':signingIn?'Continue':selectedMethod.flow==='oauth'?`Sign in with ${provider.name}`:existing&&!existing.reconnect?'Save':'Connect'}</Button>}</SettingsActions>
     </form>}
-    {!adding && !provider && data && !listed.length && !legacy.length && <SettingsStatus label="No providers connected" />}
+    {!adding && !provider && data && !listed.length && !legacy.length && <SettingsStatus label="No providers connected" description={fixedScope === 'personal' && hasInstanceProviders && data.canManageInstance && onOpenInstance ? <>
+      Personal connections override instance providers for your chats and threads.{' '}<a href="#settings/instance-inference" className="underline underline-offset-4" onClick={event => { event.preventDefault(); onOpenInstance(); }}>View instance providers</a>
+    </> : undefined} />}
     {!adding && !provider && <>
       {listed.length > 0 && <SettingsSection><DividedList card>{listed.map(connectionRow)}</DividedList></SettingsSection>}
       {legacy.length > 0 && <SettingsSection label="Organization connections"><DividedList card>{legacy.map(connectionRow)}</DividedList></SettingsSection>}

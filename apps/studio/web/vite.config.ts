@@ -62,7 +62,7 @@ export default defineConfig({
             },
             {
               name: 'vendor-query',
-              test: /node_modules\/@tanstack\/react-query/,
+              test: /node_modules\/@tanstack\/(react-query|query-core)/,
             },
             {
               name: 'vendor-base-ui',
@@ -73,6 +73,6 @@ export default defineConfig({
       },
     },
   },
-  server: {proxy:{"/api":{target:backend,ws:true},"/otlp":{target:backend},"/auth":{target:backend},"/oauth":{target:backend},"^/device($|\\?)":{target:backend},"/.well-known":{target:backend},"/mcp":{target:backend},"/agent-kit":{target:backend},"/git/":{target:backend},"/chatgpt":{target:backend},"^/m/":{target:backend}}},
+  server: {proxy:{"/api":{target:backend,ws:true},"/otlp":{target:backend},"/auth":{target:backend},"/oauth":{target:backend},"^/device($|\\?)":{target:backend},"/.well-known":{target:backend},"/mcp":{target:backend},"/install.sh":{target:backend},"/connect.md":{target:backend},"/agent-kit":{target:backend},"/git/":{target:backend},"/chatgpt":{target:backend},"^/m/":{target:backend}}},
   resolve: { alias: { '@': path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'src') } },
 })

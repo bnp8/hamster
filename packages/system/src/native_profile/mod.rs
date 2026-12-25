@@ -105,6 +105,14 @@ fn environment_name(value: &str) -> bool {
         && !value.starts_with("DOCKER_")
         && value != "ADAM_SANDBOX_NETWORK_BEST_EFFORT"
 }
+/// The OpenShell gateway service, which also runs the sandbox initializer.
+const GATEWAY_SERVICE: &str = "openshell-gateway";
+/// Sandbox preparation runs as the gateway with a cleared environment, so an explicit
+/// local Docker endpoint reaches it only by inheritance. That one name, inherited by
+/// that one service, is the only Docker input a native profile may declare.
+fn inherits_docker_endpoint(service: &str, variable: &str) -> bool {
+    service == GATEWAY_SERVICE && variable == "DOCKER_HOST"
+}
 impl Artifact {
     fn validate(&self) -> Result<()> {
         paths::relative(&self.archive)?;
@@ -119,6 +127,13 @@ impl Artifact {
             "native archive platform does not match this host"
         );
         Ok(())
+    }
+    /// Whether two records name the same archive bytes for the same platform. A prepared
+    /// artifact is kept under its digest and reused by every later release that pins it;
+    /// a reproducible build can publish those same bytes from a new source commit, so the
+    /// commit is provenance and never part of what a receipt must match.
+    fn same_content(&self, other: &Self) -> bool {
+        self.sha256 == other.sha256 && self.bytes == other.bytes && self.platform == other.platform
     }
 }
 
@@ -169,13 +184,13 @@ impl Profile {
             for directory in &service.state_directories {
                 paths::relative(directory)?;
             }
-            for name in service
-                .environment
-                .keys()
-                .chain(&service.inherit_environment)
-            {
+            let inherited = service
+                .inherit_environment
+                .iter()
+                .filter(|variable| !inherits_docker_endpoint(name, variable));
+            for variable in service.environment.keys().chain(inherited) {
                 ensure!(
-                    environment_name(name),
+                    environment_name(variable),
                     "Docker and best-effort sandbox variables are not native inputs"
                 );
             }

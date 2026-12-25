@@ -9,6 +9,7 @@ use std::{
     path::Path as FsPath,
     process::{Command, Stdio},
 };
+use studio_db::test_util::access_rules;
 
 /// A fixture `git` in `root` with its own identity, so it never depends on the
 /// machine's Git configuration.
@@ -1129,6 +1130,7 @@ async fn reconcile_and_reject(pool: sqlx::PgPool) -> anyhow::Result<()> {
         clean,
         "the same inputs give the same commit"
     );
+    drop(checkout);
     // Only the three commits, without history or file contents, give that same commit when
     // their merge base is known.
     let merge_base = git(&repo, &["merge-base", &moved, &change])?;
@@ -1144,6 +1146,7 @@ async fn reconcile_and_reject(pool: sqlx::PgPool) -> anyhow::Result<()> {
         .await?,
         clean
     );
+    drop(commits);
     let available = detail(format!("thread:{thread}")).await?.0;
     assert_eq!(available.state, "available");
     let files: Vec<_> = available
@@ -1205,6 +1208,33 @@ async fn reconcile_and_reject(pool: sqlx::PgPool) -> anyhow::Result<()> {
         (retried.id.as_str(), retried.state.as_str()),
         (accepted.id.as_str(), "pending")
     );
+
+    let reject = |id: String, operation: Uuid, head: &str| {
+        changes::reject(
+            State(state.clone()),
+            user,
+            Path((org, project, id)),
+            Json(super::super::rejection::RejectInput {
+                operation_id: operation,
+                head_sha: head.to_owned(),
+            }),
+        )
+    };
+    // Rejecting a thread's change is audited and changes nobody's access.
+    let dropped = thread_on("Drop the notes").await?;
+    let dropped_branch = format!("threads/{dropped}");
+    git(&repo, &["checkout", "-q", "-b", &dropped_branch, "main"])?;
+    let dropped_head = write(&repo, "DROPPED.md", "dropped")?;
+    git(&repo, &["checkout", "-q", "main"])?;
+    let rules = access_rules(&pool, org).await?;
+    let rejected = reject(format!("thread:{dropped}"), Uuid::new_v4(), &dropped_head).await?;
+    assert_eq!(rejected.0.state, "rejected");
+    assert_eq!(access_rules(&pool, org).await?, rules);
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE org_id=$1 AND action='source.reject' AND data->>'threadId'=$2")
+        .bind(org).bind(dropped.to_string()).fetch_one(&pool).await?;
+    assert_eq!(audited, 1);
+    // The passes below follow the other threads only.
+    git(&repo, &["branch", "-q", "-D", &dropped_branch])?;
 
     finished_thread_resolves_its_conflict(
         &Fixture {
@@ -1305,18 +1335,7 @@ async fn reconcile_and_reject(pool: sqlx::PgPool) -> anyhow::Result<()> {
         ("pending", head.as_str())
     );
 
-    // Rejecting records who rejected which head, retires the branch, and is idempotent.
-    let reject = |id: String, operation: Uuid, head: &str| {
-        changes::reject(
-            State(state.clone()),
-            user,
-            Path((org, project, id)),
-            Json(super::super::rejection::RejectInput {
-                operation_id: operation,
-                head_sha: head.to_owned(),
-            }),
-        )
-    };
+    // Rejecting records who rejected which head, keeps the branch in Our Git, and is idempotent.
     assert!(
         matches!(
             reject(refrozen.id.clone(), Uuid::new_v4(), &change).await,
@@ -1331,9 +1350,10 @@ async fn reconcile_and_reject(pool: sqlx::PgPool) -> anyhow::Result<()> {
         (refrozen.id.as_str(), "rejected")
     );
     assert!(!rejected.can_reject && !rejected.can_approve && !rejected.can_review);
-    assert!(
-        git(&repo, &["branch", "--list", &branch])?.is_empty(),
-        "the thread branch is retired"
+    assert_eq!(
+        git(&repo, &["rev-parse", &branch])?,
+        head,
+        "the thread branch stays in Our Git at the rejected head"
     );
     let retried = reject(refrozen.id.clone(), rejection, &head).await?.0;
     assert_eq!(
@@ -1369,6 +1389,30 @@ async fn reconcile_and_reject(pool: sqlx::PgPool) -> anyhow::Result<()> {
             .unwrap()
             .iter()
             .all(|item| item["threadId"] != json!(thread) || item["state"] == "rejected")
+    );
+    // Pushing a new commit to the kept branch surfaces the new head as available again.
+    git(&repo, &["checkout", "-q", &branch])?;
+    let next_head = write(&repo, "FOLLOWUP.md", "new work after rejection")?;
+    git(&repo, &["checkout", "-q", "main"])?;
+    studio_identity::auth::bump_our_git_refs(&pool, "fixture/repo").await;
+    changes::cache::invalidate_project(project);
+    let relisted = changes::list(
+        State(state.clone()),
+        user,
+        Path((org, project)),
+        Query(Default::default()),
+    )
+    .await?
+    .0;
+    assert!(
+        relisted["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["threadId"] == json!(thread)
+                && item["state"] == "available"
+                && item["headSha"] == json!(next_head)),
+        "a new commit on a kept rejected branch surfaces as available again"
     );
 
     // A live thread with nothing submitted is rejected by its operation; a merged one never is.
@@ -1584,17 +1628,39 @@ async fn finished_thread_resolves_its_conflict(
     sqlx::query("INSERT INTO team_validation_runs(thread_id,operation_id,generation,member_id,command,exit_code,revisions,environment,output_tail,started_at,finished_at) VALUES($1,'verdict-reject',2,$2,$3,1,$4,$5,$6,now(),now())")
         .bind(thread).bind(actor).bind(json!(["oss-verdict","run","--all"]))
         .bind(json!({"/sandbox/repos/repo":{"commit":resolved,"dirty":false}}))
-        .bind(json!({"workingDirectory":"/sandbox/repos/repo"}))
+        .bind(json!({"workingDirectory":"/sandbox/repos/repo", "verdictPayload":{"verdicts":[{"decision":"reject"}]}}))
         .bind("failed check\n  exact output\n").execute(pool).await?;
+    let without_verdict = detail(accepted.id.clone()).await?.0;
+    assert!(without_verdict.can_approve && without_verdict.blockers.is_empty());
+    assert!(
+        without_verdict
+            .checks
+            .iter()
+            .all(|check| check.get("verdictMode").is_none() && check["name"] != "oss-verdict"),
+        "VERDICT_MODE defaults off, so no verdict is attached: {:?}",
+        without_verdict.checks
+    );
+    sqlx::query("INSERT INTO project_variables(id,project_id,name,value,environment,kind) VALUES($1,$2,'VERDICT_MODE','report','','variable')")
+        .bind(Uuid::new_v4())
+        .bind(project)
+        .execute(pool)
+        .await?;
+    changes::cache::invalidate_project(project);
     let with_verdict = detail(accepted.id.clone()).await?.0;
     assert!(with_verdict.can_approve && with_verdict.blockers.is_empty());
     let verdict = with_verdict
         .checks
         .iter()
-        .find(|check| check["name"] == "oss-verdict")
-        .unwrap();
+        .find(|check| check["name"] == "Project verdict")
+        .expect("the --all run reports the project verdict");
+    assert_eq!(verdict["verdictMode"], "report");
+    assert_eq!(verdict["reportOnly"], true);
     assert_eq!(verdict["state"], "failed");
     assert_eq!(verdict["output"], "failed check\n  exact output\n");
+    assert_eq!(
+        verdict["verdictPayload"]["verdicts"][0]["decision"],
+        "reject"
+    );
     assert_eq!(asked().await?.len(), 1);
     assert_eq!(
         work().await?,
@@ -1642,11 +1708,8 @@ async fn finished_thread_resolves_its_conflict(
 /// Requests that fetch a branch's history (`Checkout::fetch`; one fetch may take several),
 /// the download a review avoids. The database tests run one at a time, so one count serves
 /// them all.
-pub(super) static DEEP_FETCHES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 pub(super) fn deep_fetches() -> usize {
-    DEEP_FETCHES.load(std::sync::atomic::Ordering::SeqCst)
+    crate::source::git::branch_fetch_count()
 }
 
 #[derive(Clone)]
@@ -1736,9 +1799,6 @@ async fn source_http(
         Ok(body) => body,
         Err(_) => return axum::http::StatusCode::BAD_REQUEST.into_response(),
     };
-    if body.windows(11).any(|window| window == b"deepen 1000") {
-        DEEP_FETCHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
     let output = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
         use std::io::Write;
         let executable = git(&state.repo, &["--exec-path"])?;

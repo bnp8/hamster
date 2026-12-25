@@ -27,8 +27,9 @@ After identity and Studio are ready:
    the operator account's administrative access. Keep this credential private.
 2. Open the installation's HTTPS Studio origin at `/#setup=<code>`, replacing
    `<code>` with that file's contents. The fragment is not sent to the server.
-3. Create the administrator's account with an email and password, then sign in
-   and open Settings to configure the installation's identity providers.
+3. Create the administrator's account with an email and password, then sign in,
+   name your first project when Hamster asks for one, and open Settings to
+   configure the installation's identity providers.
 
 The capability works only while both Studio's user and organization stores are
 empty. A second claim is refused, including after a restart. It cannot add
@@ -68,6 +69,9 @@ own HTTPS domain behind a reverse proxy (such as Caddy or nginx):
 
 3. Run `system install --config /private/path/system.json` on a fresh
    installation so identity and Hamster both initialize with your HTTPS origin.
+   On an existing installation `system install` keeps the installed
+   configuration, so when you start from the one-line installer, run it with
+   `SYSTEM_SKIP_INSTALL=1` so that this command is the first install.
    Note that `system install` does not run Studio's built-in nginx proxy, so
    handle per-client rate limiting at your reverse proxy (see
    [Request limits behind a proxy](#request-limits-behind-a-proxy)).

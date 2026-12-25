@@ -1,8 +1,9 @@
-//! The built-in coding session: a coding loop on the installation's hosted model, so a
-//! delivery thread can change code when no member has a coding subscription connected.
+//! The built-in coding session: a coding loop on the team's model for built-in coding
+//! (`coding_model`), so a delivery thread can change code when no member has a coding
+//! subscription connected. Its calls go where this sandbox's model calls go ([`Route`]).
 //!
 //! The coding supervisor (`coding::Harness::Native`) launches it as
-//! `system-agent coding-exec native (--session-id|--resume) <id> --state <dir> [--scope <json>] -- <task>`,
+//! `system-agent coding-exec native (--session-id|--resume) <id> --state <dir> [--scope <json>] [--model <json>] -- <task>`,
 //! like the other harnesses: one process per turn, Claude-style JSONL events on stdout
 //! (`coding::summarize` reads them), a session ID the supervisor assigns, and a new process
 //! with `--resume` for every later turn.
@@ -27,13 +28,15 @@
 //! So every tool call runs at most once.
 mod events;
 mod history;
-mod hosted;
-mod tools;
+pub(crate) mod hosted;
+pub(crate) mod tools;
 mod transcript;
 mod turn;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use turn::tests_support;
 
 use anyhow::{Context, bail, ensure};
 use serde_json::Value;
@@ -48,7 +51,35 @@ struct Arguments {
     resume: bool,
     state: PathBuf,
     scope: Option<Value>,
+    /// The model to run on, as the supervisor read it (`coding_model::read`).
+    model: Option<Value>,
     prompt: String,
+}
+
+/// Where the session's model calls go, as every model call of this sandbox goes. The route
+/// never says which model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// The model broker through the sandbox relay, reserved in Studio's coding class.
+    Relay,
+    /// The hosted Vertex model through OpenShell's Vertex provider (hosted instances).
+    Gateway,
+    /// The provider itself with the credential the sandbox holds for it: a self-hosted
+    /// install's OpenRouter, Anthropic, OpenAI or OpenAI-compatible connection.
+    Direct,
+}
+
+/// The route of this sandbox, from the agent's environment (`read`).
+pub(crate) fn route(read: impl Fn(&str) -> Option<String>) -> Route {
+    if read("SYSTEM_AGENT_MODEL_BROKER_RELAY").as_deref() == Some("1") {
+        Route::Relay
+    } else if read("SYSTEM_AGENT_MODEL_PROVIDER").as_deref() == Some("vertex")
+        && read("GOOGLE_VERTEX_AI_TOKEN").is_some_and(|token| !token.is_empty())
+    {
+        Route::Gateway
+    } else {
+        Route::Direct
+    }
 }
 
 fn parse(args: &[String]) -> anyhow::Result<Arguments> {
@@ -56,6 +87,7 @@ fn parse(args: &[String]) -> anyhow::Result<Arguments> {
     let mut resume = false;
     let mut state = None;
     let mut scope = None;
+    let mut model = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -68,6 +100,11 @@ fn parse(args: &[String]) -> anyhow::Result<Arguments> {
             "--scope" => {
                 scope = Some(serde_json::from_str(
                     rest.next().context("--scope needs a value")?,
+                )?)
+            }
+            "--model" => {
+                model = Some(serde_json::from_str(
+                    rest.next().context("--model needs a value")?,
                 )?)
             }
             "--" => break,
@@ -91,6 +128,7 @@ fn parse(args: &[String]) -> anyhow::Result<Arguments> {
         resume,
         state,
         scope,
+        model,
         prompt,
     })
 }
@@ -132,7 +170,7 @@ pub fn main(args: &[String]) -> i32 {
 
 async fn run(arguments: Arguments, events: events::Events) -> i32 {
     let started = async {
-        let relay = hosted::from_environment(arguments.scope.as_ref())?;
+        let relay = hosted::from_environment(arguments.scope.as_ref(), arguments.model.as_ref())?;
         let workspace = std::env::current_dir().context("The session has no working directory")?;
         let tools = tools::Tools::new(workspace, shell_environment(std::env::vars()));
         anyhow::Ok((relay, tools))
@@ -142,12 +180,10 @@ async fn run(arguments: Arguments, events: events::Events) -> i32 {
         Ok(started) => started,
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), "the built-in coding session could not start");
-            events.failed(
-                Some(&arguments.session),
-                "The built-in coding session could not reach the hosted model in this thread. \
-                 Connect a coding subscription in Studio Settings, or ask an organization admin \
-                 to check the hosted model.",
-            );
+            let why = error
+                .downcast_ref::<hosted::Refused>()
+                .map_or(hosted::UNREACHABLE, |refused| refused.0.as_str());
+            events.failed(Some(&arguments.session), why);
             return 1;
         }
     };

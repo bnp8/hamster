@@ -102,7 +102,7 @@ fn verify_seed(config: &Config) -> Result<()> {
     );
     let envelope = fs::read(envelope_path)?;
     let pem = fs::read_to_string(&config.trusted_public_key)?;
-    let release = crate::host_update::verify_envelope(&envelope, &pem)?;
+    let release = crate::host_update::verify_active_envelope(&envelope, &pem)?;
     let bytes = fs::read(&config.catalog_path)?;
     ensure!(
         bytes.len() as u64 == release.catalog.bytes
@@ -296,7 +296,11 @@ fn write_units(config: &Config, catalog: &Value) -> Result<()> {
     Ok(())
 }
 pub(super) fn bootstrap(path: &Path) -> Result<Value> {
-    bootstrap_with_source(path, &crate::host_update::MetadataStorage::new()?)
+    let config = Config::read(path)?;
+    bootstrap_with_source(
+        path,
+        &crate::host_update::MetadataStorage::for_uri(&config.update_manifest_uri)?,
+    )
 }
 pub(super) fn bootstrap_with_source(
     path: &Path,

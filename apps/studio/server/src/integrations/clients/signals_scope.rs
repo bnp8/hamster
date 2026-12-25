@@ -1,6 +1,8 @@
 use crate::error::{AppError, AppResult};
 use serde_json::Value;
 
+/// Signals' lists end at this many records, newest first.
+pub(crate) const LIST_LIMIT: usize = 500;
 /// The telemetry sources a project on the private platform Signals can filter by.
 pub(crate) const PLATFORM_SCOPES: [&str; 4] = ["system", "inference", "delivery", "product"];
 /// The one source a project on shared Signals can filter by: its own Product telemetry.
@@ -67,10 +69,47 @@ pub(super) fn platform_response(
                 .as_str()
                 .is_some_and(|scope| PLATFORM_ONLY.contains(&scope))
     };
-    match segments {
-        ["v1", "telemetry", "traces"] => keep(&mut data, "items", named),
-        ["v1", "telemetry", "traces", _] => keep(&mut data, "spans", named),
+    let key = match segments {
+        ["v1", "telemetry", "traces"] => "items",
+        ["v1", "telemetry", "traces", _] => "spans",
         _ => return Err(AppError::Forbidden),
+    };
+    let continuation_present = data["next_cursor"]
+        .as_str()
+        .is_some_and(|cursor| !cursor.is_empty());
+    if let Some(rows) = data[key].as_array_mut() {
+        let rows_returned = rows.len();
+        let mut rows_missing_attribution = 0;
+        let mut rows_wrong_attribution = 0;
+        let mut rows_bad_scope = 0;
+        rows.retain(|row| {
+            if named(row) {
+                return true;
+            }
+            match row["attributed_project_id"].as_str() {
+                None | Some("") => rows_missing_attribution += 1,
+                Some(project) if project != studio => rows_wrong_attribution += 1,
+                Some(_) => rows_bad_scope += 1,
+            }
+            false
+        });
+        let rows_kept = rows.len();
+        if rows_returned != rows_kept {
+            tracing::warn!(
+                rows_returned,
+                rows_kept,
+                rows_missing_attribution,
+                rows_wrong_attribution,
+                rows_bad_scope,
+                continuation_present,
+                "Studio filtered out platform trace rows"
+            );
+        }
+        if rows_returned > 0 && rows_kept == 0 {
+            if let Some(page) = data.as_object_mut() {
+                page.remove("next_cursor");
+            }
+        }
     }
     Ok(data)
 }
@@ -134,8 +173,15 @@ pub(super) fn named(segments: &[&str]) -> bool {
                 "sources" | "credentials" | "traces" | "errors" | "metrics"
             ]
             | ["v1", "telemetry", "credentials" | "traces", _]
+            | ["v1", "telemetry", "traces", _, "errors"]
             | ["v1", "telemetry", "metrics", "series"]
     )
+}
+
+/// Error text is shown for the project's own applications only: an item that does not say
+/// it is Product is dropped, on the private platform Signals too.
+fn trace_error(record: &Value, tenant: &str, project: &str) -> bool {
+    record["scope"] == "product" && telemetry_row(record, tenant, project)
 }
 
 /// Keeps a Product read to this project's records. A read of one record answers not found
@@ -169,7 +215,12 @@ pub(super) fn response(
         }
         ["v1", "telemetry", "sources" | "credentials"]
         | ["v1", "issues" | "incidents" | "inference"] => {
+            let sent = data["items"].as_array().map_or(0, Vec::len);
             keep(&mut data, "items", product);
+            // Counted before the filter: a full page can miss older records.
+            if sent >= LIST_LIMIT {
+                data["limited"] = Value::Bool(true);
+            }
         }
         ["v1", "findings", _, "resolutions"] => {
             keep(&mut data, "items", |r| owned(r, tenant, project))
@@ -180,12 +231,18 @@ pub(super) fn response(
                 .as_array()
                 .is_some_and(|items| items.iter().any(|event| !owned(event, tenant, project)))
             {
-                return Err(AppError::NotFound);
+                // Only a missing saved event may trigger hand-off recovery.
+                return Err(AppError::Unavailable(
+                    "Signals returned events outside the requested project.".into(),
+                ));
             }
         }
         ["v1", "telemetry", "traces" | "errors" | "metrics"] => keep(&mut data, "items", telemetry),
         ["v1", "telemetry", "metrics", "series"] => keep(&mut data, "series", telemetry),
         ["v1", "telemetry", "traces", _] => keep(&mut data, "spans", telemetry),
+        ["v1", "telemetry", "traces", _, "errors"] => {
+            keep(&mut data, "items", |r| trace_error(r, tenant, project));
+        }
         _ => return Err(AppError::Forbidden),
     }
     Ok(data)
@@ -194,7 +251,7 @@ pub(super) fn response(
 /// The private platform Signals keeps its own scopes, so its lists pass as Signals sends
 /// them; a read of one record still answers not found unless the record is this project's.
 pub(super) fn private_response(
-    data: Value,
+    mut data: Value,
     segments: &[&str],
     tenant: &str,
     project: &str,
@@ -203,6 +260,9 @@ pub(super) fn private_response(
         ["v1", "issues", id] => single(&data["issue"], id, owned(&data["issue"], tenant, project))?,
         ["v1", "findings" | "incidents", id] | ["v1", "telemetry", "credentials", id] => {
             single(&data, id, owned(&data, tenant, project))?;
+        }
+        ["v1", "telemetry", "traces", _, "errors"] => {
+            keep(&mut data, "items", |r| trace_error(r, tenant, project));
         }
         _ => {}
     }
@@ -218,6 +278,86 @@ pub(crate) fn contains_internal_scope(value: &Value) -> bool {
                 || contains_internal_scope(value)
         }),
         _ => false,
+    }
+}
+
+/// The GitHub producer has no read or diagnosis path. Its service bearer is
+/// bound by Signals to one caller, tenant, project and findings:create.
+pub(crate) struct GithubWriter {
+    http: reqwest::Client,
+    url: url::Url,
+    token: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GithubGrant {
+    tenant_id: String,
+    project_id: String,
+    token: String,
+}
+
+impl super::Clients {
+    pub(crate) fn github_writer(&self, project: &str, tenant: &str) -> AppResult<GithubWriter> {
+        let studio = self.signals_project.ok_or(AppError::Forbidden)?;
+        let grant = self.signals_grant(project, tenant)?;
+        let mut writers: std::collections::HashMap<uuid::Uuid, GithubGrant> = serde_json::from_str(
+            &studio_core::env::var("STUDIO_SIGNALS_GITHUB_GRANTS_JSON").unwrap_or_default(),
+        )
+        .map_err(|_| AppError::Forbidden)?;
+        let writer = writers
+            .remove(&studio)
+            .filter(|w| {
+                w.project_id == project && w.tenant_id == tenant && !w.token.trim().is_empty()
+            })
+            .ok_or(AppError::Forbidden)?;
+        let private = self.private_signals(grant);
+        if writers.values().any(|g| g.token == writer.token)
+            || [
+                grant.signals_token.as_deref(),
+                grant.signals_diagnosis_token.as_deref(),
+                private.map(|p| p.token.as_str()),
+                private.and_then(|p| p.diagnosis_token.as_deref()),
+            ]
+            .contains(&Some(writer.token.as_str()))
+        {
+            return Err(AppError::Forbidden);
+        }
+        let base = match private {
+            Some(connection) => super::base(&connection.url)?,
+            None => self.signals.clone().ok_or(AppError::Forbidden)?,
+        };
+        Ok(GithubWriter {
+            http: self.http.clone(),
+            url: super::endpoint(&base, &["v1", "findings"])?,
+            token: writer.token,
+        })
+    }
+}
+
+impl GithubWriter {
+    pub(crate) async fn create(
+        &self,
+        key: &str,
+        thread: uuid::Uuid,
+        summary: &str,
+    ) -> AppResult<()> {
+        let finding = serde_json::json!({
+            "thread_id":thread, "kind":"github", "severity":"medium", "risk":"unknown",
+            "summary":summary, "source_ref":key,
+        });
+        super::json_response(
+            self.http
+                .post(self.url.clone())
+                .timeout(std::time::Duration::from_secs(5))
+                .bearer_auth(&self.token)
+                .header("Idempotency-Key", key)
+                .json(&finding)
+                .send()
+                .await,
+        )
+        .await?;
+        Ok(())
     }
 }
 
@@ -248,6 +388,66 @@ mod tests {
     }
 
     #[test]
+    fn platform_trace_warning_counts_each_drop_once() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&output);
+        crate::logging::keep_log_lines_for_captures();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Log(Arc::clone(&captured)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let segments = &["v1", "telemetry", "traces"];
+            for (row, counts) in [
+                (json!({"scope":"unexpected"}), [1, 0, 0]),
+                (
+                    json!({"scope":"system","attributed_project_id":""}),
+                    [1, 0, 0],
+                ),
+                (
+                    json!({"scope":"unexpected","attributed_project_id":"other"}),
+                    [0, 1, 0],
+                ),
+                (
+                    json!({"scope":"unexpected","attributed_project_id":"p"}),
+                    [0, 0, 1],
+                ),
+            ] {
+                output.lock().unwrap().clear();
+                let page = json!({"items":[row],"next_cursor":"private-marker"});
+                let shown = platform_response(page, segments, "p").unwrap();
+                assert_eq!(shown, json!({"items":[]}));
+                let log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+                let [missing, wrong, scope] = counts;
+                let fields = format!(
+                    "rows_returned=1 rows_kept=0 rows_missing_attribution={missing} rows_wrong_attribution={wrong} rows_bad_scope={scope} continuation_present=true"
+                );
+                assert!(
+                    log.contains(&format!("Studio filtered out platform trace rows {fields}")),
+                    "{log}"
+                );
+                assert!(!log.contains("private-marker"));
+                eprint!("{log}");
+            }
+        });
+    }
+
+    #[test]
     fn platform_traces_keep_only_spans_that_name_this_project() {
         let rows = json!([
             {"trace_id":"own","scope":"system","attributed_project_id":"p"},
@@ -259,8 +459,10 @@ mod tests {
             (&["v1", "telemetry", "traces"][..], "items"),
             (&["v1", "telemetry", "traces", "t"], "spans"),
         ] {
-            let shown = platform_response(json!({key: rows.clone()}), segments, "p").unwrap();
+            let page = json!({key: rows.clone(), "next_cursor": "more"});
+            let shown = platform_response(page, segments, "p").unwrap();
             assert_eq!(shown[key], json!([rows[0]]), "{segments:?}");
+            assert_eq!(shown["next_cursor"], "more", "{segments:?}");
         }
         assert!(
             platform_request(&["v1", "telemetry", "metrics"])
@@ -268,6 +470,22 @@ mod tests {
                 .is_some()
         );
         assert!(platform_request(&["v1", "incidents"]).is_err());
+    }
+
+    #[test]
+    fn platform_traces_stop_paging_when_every_row_is_dropped() {
+        for (segments, key) in [
+            (&["v1", "telemetry", "traces"][..], "items"),
+            (&["v1", "telemetry", "traces", "t"], "spans"),
+        ] {
+            let page = json!({key: [{"scope": "system"}], "next_cursor": "more"});
+            let shown = platform_response(page, segments, "p").unwrap();
+            assert_eq!(shown, json!({key: []}), "{segments:?}");
+
+            let empty = json!({key: [], "next_cursor": "more"});
+            let shown = platform_response(empty.clone(), segments, "p").unwrap();
+            assert_eq!(shown, empty, "{segments:?}");
+        }
     }
 
     #[test]
@@ -303,7 +521,7 @@ mod tests {
     }
 
     /// Every read a Studio call site sends (`Clients::signals_read_query` callers).
-    const CALLED: [&[&str]; 17] = [
+    const CALLED: [&[&str]; 18] = [
         &["v1", "findings"],
         &["v1", "findings", "x"],
         &["v1", "findings", "x", "resolutions"],
@@ -318,6 +536,7 @@ mod tests {
         &["v1", "telemetry", "credentials", "x"],
         &["v1", "telemetry", "traces"],
         &["v1", "telemetry", "traces", "x"],
+        &["v1", "telemetry", "traces", "x", "errors"],
         &["v1", "telemetry", "metrics"],
         &["v1", "telemetry", "metrics", "series"],
         &["v1", "telemetry", "errors"],
@@ -411,5 +630,21 @@ mod tests {
         }
         let list = json!({"items":[foreign]});
         assert!(private_response(list, &["v1", "incidents"], "t", "p").is_ok());
+    }
+
+    #[test]
+    fn error_text_is_kept_only_for_items_that_say_they_are_product() {
+        let segments = &["v1", "telemetry", "traces", "x", "errors"];
+        let data = json!({"items":[
+            {"scope":"product","message":"own"}, {"scope":"system"}, {"message":"unnamed"},
+            {"scope":"product","project_id":"other"}
+        ]});
+        for shown in [
+            response(data.clone(), segments, "t", "p").unwrap(),
+            private_response(data, segments, "t", "p").unwrap(),
+        ] {
+            assert_eq!(shown["items"], json!([{"scope":"product","message":"own"}]));
+        }
+        assert!(platform_request(segments).is_err());
     }
 }

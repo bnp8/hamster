@@ -53,7 +53,7 @@ await page.route('**/api/v1/admin/organizations/org-1/projects/*/access-options'
   optionsReads.push(path);
   const project = session.projects.find(project => path === `/api/v1/admin/organizations/org-1/projects/${project.id}/access-options`);
   assert.ok(project?.canManageAccess, `Options must request an explicitly manageable project: ${path}`);
-  return reply(route, { project: { id: project.id, name: project.name }, members, groups: [], roles });
+  return reply(route, { project: { id: project.id, name: project.name }, members, groups: [], roles, resources: [{ id: 'org-1', name: 'Fixture', kind: 'organization' }] });
 });
 await page.route('**/api/v1/admin/organizations/org-1/grants', route => {
   assert.equal(route.request().method(), 'POST');
@@ -99,6 +99,7 @@ await page.route('**/api/v1/admin/organizations/org-1/resources/*/access', route
 await page.route('**/api/v1/admin/organizations/org-1/{,projects/*/}github', route => reply(route, {
   configured: true, appSlug: 'fixture', installations: [], repositories: [], projects, projectRepositories: [],
 }));
+await page.route('**/api/v1/admin/organizations/*/usage*', route => reply(route, { billed: false, month: '2026-12', decisions: null }));
 await page.route('**/api/v1/admin/organizations/org-1/projects/*/releases', route => {
   reads.push(new URL(route.request().url()).pathname);
   return reply(route, { available: false, configuration: null, builds: [] });
@@ -151,16 +152,16 @@ try {
   assert.equal(await instance.getByRole('button', { name: 'Projects', exact: true }).count(), 0);
   // One Project section, whatever the project count: its switcher picks the project, its pages appear once.
   assert.deepEqual(await page.locator('.settings-navigation-group h3').allTextContents(), ['Personal', 'Instance', 'Project', 'Organization']);
-  assert.deepEqual(await page.getByRole('region', { name: 'Personal', exact: true }).getByRole('button').allTextContents(), ['Appearance', 'Security', 'Agents', 'Inference', 'Source']);
+  assert.deepEqual(await page.getByRole('region', { name: 'Personal', exact: true }).getByRole('button').allTextContents(), ['Profile', 'Appearance', 'Security', 'Agents', 'Inference', 'Source']);
   assert.deepEqual(await instance.getByRole('button').allTextContents(), ['Alerts', 'Inference']);
-  assert.deepEqual(await project.getByRole('button').allTextContents(), ['Variables and secrets', 'Source', 'Delivery', 'Build', 'Dependencies', 'Telemetry', 'Access']);
+  assert.deepEqual(await project.getByRole('button').allTextContents(), ['Variables and secrets', 'Source', 'Delivery', 'Build', 'Knowledge', 'Telemetry', 'Access']);
   assert.deepEqual((await organization.getByRole('button').allTextContents()).slice(0, 3), ['Agents', 'Source', 'People']);
   assert.equal(await organization.getByRole('button', { name: 'Integrations', exact: true }).count(), 0);
   assert.equal(await organization.getByRole('button', { name: 'Telemetry', exact: true }).count(), 0);
   assert.equal(await instance.getByRole('button', { name: 'Updates', exact: true }).count(), 0);
   assert.equal(await organization.getByRole('button', { name: 'Releases', exact: true }).count(), 0);
   assert.equal(await organization.getByRole('button', { name: 'Source', exact: true }).count(), 1);
-  for (const name of ['Source', 'Build', 'Dependencies', 'Variables and secrets', 'Telemetry']) assert.equal(await project.getByRole('button', { name, exact: true }).count(), 1);
+  for (const name of ['Source', 'Delivery', 'Build', 'Knowledge', 'Variables and secrets', 'Telemetry']) assert.equal(await project.getByRole('button', { name, exact: true }).count(), 1);
   assert.equal(await instance.getByRole('button', { name: 'Telemetry', exact: true }).count(), 0);
   assert.equal(await project.getByRole('button', { name: 'Releases', exact: true }).count(), 0);
   assert.equal(await project.getByRole('button', { name: 'Source', exact: true }).getAttribute('aria-current'), 'page');
@@ -194,7 +195,7 @@ try {
   await access.getByRole('button', { name: 'Add access', exact: true }).waitFor();
   assert.ok(reads.includes('/api/v1/admin/organizations/org-1/resources/project-1/access'));
   assert.equal(await access.getByText('Open a project to manage its access.', { exact: true }).count(), 0);
-  assert.ok(overviewReads.length > 0, 'Owners load the organization overview for parent controls');
+  assert.deepEqual(overviewReads, [], 'Project access uses access-options and never loads the organization overview');
   assert.deepEqual(optionsReads, ['/api/v1/admin/organizations/org-1/projects/project-1/access-options']);
   assert.equal(await access.getByRole('combobox', { name: 'Resource', exact: true }).count(), 0);
   // Switching projects stays on Access and preserves that scope in the deep link.
@@ -310,11 +311,11 @@ try {
   // Switching project keeps the page, and the link names the project.
   await project.getByRole('button', { name: 'Variables and secrets', exact: true }).click();
   await choose(switcher, 'Second project');
-  await page.getByText('No variables configured', { exact: true }).waitFor();
+  await page.getByText('No variables or secrets configured', { exact: true }).waitFor();
   await page.waitForURL(/#settings\/projects\/project-2\/variables$/);
   assert.ok(reads.includes('/api/v1/admin/organizations/org-1/projects/project-2/variables'));
   await page.reload();
-  await page.getByText('No variables configured', { exact: true }).waitFor();
+  await page.getByText('No variables or secrets configured', { exact: true }).waitFor();
   assert.equal(await project.getByRole('button', { name: 'Variables and secrets', exact: true }).getAttribute('aria-current'), 'page');
   assert.equal(await switcher.textContent(), 'Second project');
   // Choosing a project from another page opens that project's first page.
@@ -337,7 +338,7 @@ try {
   assert.equal(options.filter(label => label === 'Inference').length, 2);
   for (const group of ['Personal', 'Instance', 'Project', 'Organization']) await page.getByRole('group', { name: group, exact: true }).waitFor();
   await page.getByRole('option', { name: 'Variables and secrets', exact: true }).click();
-  await page.getByText('No variables configured', { exact: true }).waitFor();
+  await page.getByText('No variables or secrets configured', { exact: true }).waitFor();
   assert.equal(await pages.textContent(), 'Project · Variables and secrets');
   await page.waitForURL(/#settings\/projects\/project-1\/variables$/);
   await choose(page.getByRole('combobox', { name: 'Project', exact: true }), 'Second project');
@@ -471,8 +472,10 @@ try {
   assert.equal(grantRequests.length, grantsBeforeNoDelegation);
   assert.equal(revokedGrants.length, revokesBeforeNoDelegation);
   await choose(switcher, 'Second project');
-  await page.getByRole('heading', { name: 'Dependencies', exact: true }).waitFor();
+  await page.getByRole('heading', { name: 'Delivery', exact: true }).waitFor();
+  await page.waitForURL(/#settings\/projects\/project-2\/dependencies$/);
   assert.equal(await page.getByRole('navigation', { name: 'Settings pages' }).getByRole('button', { name: 'Access', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('navigation', { name: 'Settings pages' }).getByRole('button', { name: 'Knowledge', exact: true }).count(), 0);
   await page.setViewportSize({ width: 390, height: 844 });
   await pages.click();
   assert.equal(await page.getByRole('option', { name: 'Access', exact: true }).count(), 0);
@@ -487,18 +490,27 @@ try {
   assert.deepEqual(optionsReads.slice(optionsReadsBeforeDeniedLink), []);
   assert.deepEqual(overviewReads.slice(overviewReadsBeforeSteward), []);
   await page.setViewportSize({ width: 1280, height: 1000 });
-  // A read-only member keeps the project section with only Dependencies and Telemetry.
+  // A read-only member keeps the project section with only Delivery (its Dependencies tab) and Telemetry.
   session = { ...session, projects: projects.map(project => ({ ...project, canManageAccess: false })) };
   await open();
   await page.getByRole('heading', { name: 'Appearance', exact: true }).waitFor();
   assert.deepEqual(await page.locator('.settings-navigation-group h3').allTextContents(), ['Personal', 'Instance', 'Project']);
-  assert.deepEqual(await project.getByRole('button').allTextContents(), ['Dependencies', 'Telemetry']);
+  assert.deepEqual(await project.getByRole('button').allTextContents(), ['Delivery', 'Telemetry']);
   assert.equal(await instance.getByRole('button', { name: 'Integrations', exact: true }).count(), 0);
   assert.equal(await instance.getByRole('button', { name: 'Telemetry', exact: true }).count(), 0);
   await choose(switcher, 'Second project');
-  await page.getByRole('heading', { name: 'Dependencies', exact: true }).waitFor();
+  await page.getByRole('heading', { name: 'Delivery', exact: true }).waitFor();
   await page.waitForURL(/#settings\/projects\/project-2\/dependencies$/);
+  assert.equal(await page.getByRole('navigation', { name: 'Delivery sections' }).count(), 0, 'A member who reads only Dependencies sees no Delivery tabs');
+  assert.equal(await project.getByRole('button', { name: 'Delivery', exact: true }).getAttribute('aria-current'), 'page');
   assert.ok(reads.includes('/api/v1/organizations/org-1/projects/project-2/dependency-preparations'));
+  // A Delivery link opens Dependencies for a member who cannot manage Delivery, never its settings.
+  const deliveryReadsBefore = reads.length;
+  await page.goto(`${server.resolvedUrls.local[0]}tests/source-branches.html#settings/projects/project-2/delivery`);
+  await page.reload();
+  await page.waitForURL(/#settings\/projects\/project-2\/dependencies$/);
+  await page.getByRole('region', { name: 'Dependencies', exact: true }).waitFor();
+  assert.equal(reads.slice(deliveryReadsBefore).some(path => path.endsWith('/delivery-settings')), false, 'No Delivery settings read for a read-only member');
   // Dependencies: a retry reports its outcome as a toast, a failed poll keeps the listing, a refusal replaces it.
   const painted = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const failedPreparationRead = code => page.waitForResponse(response => response.url().endsWith('/dependency-preparations') && response.status() === code);
@@ -540,7 +552,7 @@ try {
   const readsBefore = reads.length;
   await page.goto(`${server.resolvedUrls.local[0]}tests/source-branches.html#settings/projects/project-1/variables`);
   await page.reload();
-  await project.getByRole('button', { name: 'Dependencies', exact: true }).waitFor();
+  await project.getByRole('button', { name: 'Delivery', exact: true }).waitFor();
   await page.getByRole('heading', { name: 'Appearance', exact: true }).waitFor();
   assert.equal(await page.getByRole('navigation', { name: 'Settings pages' }).getByRole('button', { name: 'Appearance', exact: true }).getAttribute('aria-current'), 'page');
   await page.waitForURL(/#settings\/appearance$/);
@@ -563,12 +575,29 @@ try {
   await page.goto(`${server.resolvedUrls.local[0]}#settings/projects/project-3/variables`);
   await switcher.filter({ hasText: 'Third project' }).waitFor();
   await read;
-  await page.getByText('No variables configured', { exact: true }).waitFor();
+  await page.getByText('No variables or secrets configured', { exact: true }).waitFor();
   read = variablesRead('org-1', 'project-1');
   await page.goto(`${server.resolvedUrls.local[0]}#settings/projects/project-1/variables`);
   await switcher.filter({ hasText: 'First project' }).waitFor();
   await read;
-  await page.getByText('No variables configured', { exact: true }).waitFor();
+  await page.getByText('No variables or secrets configured', { exact: true }).waitFor();
+  // An organization page's link opens the organization it names, and a link naming one this session does not belong to opens Appearance.
+  const usageRead = org => page.waitForRequest(request => new URL(request.url()).pathname === `/api/v1/admin/organizations/${org}/usage`);
+  read = usageRead('org-2');
+  await page.goto(`${server.resolvedUrls.local[0]}#settings/usage?organization=org-2`);
+  await read;
+  await page.goto(`${server.resolvedUrls.local[0]}#settings/appearance`);
+  await page.reload();
+  await page.getByRole('heading', { name: 'Appearance', exact: true }).waitFor();
+  const usageReads = [];
+  page.on('request', request => { if (/^\/api\/v1\/admin\/organizations\/[^/]+\/usage$/.test(new URL(request.url()).pathname)) usageReads.push(request.url()); });
+  for (const reload of [false, true, false]) {
+    await page.goto(`${server.resolvedUrls.local[0]}#settings/usage?organization=elsewhere`);
+    if (reload) await page.reload();
+    await page.getByRole('heading', { name: 'Appearance', exact: true }).waitFor();
+    await page.waitForURL(/#settings\/appearance$/);
+  }
+  assert.deepEqual(usageReads, []);
   assert.deepEqual(errors, []);
   console.log('Project section switcher, scoped links, selected-project Access, member and owner pages, empty state and narrow layout passed.');
 } finally {

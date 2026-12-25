@@ -1,9 +1,12 @@
 // MCP Apps card models: each card tool's structuredContent, shaped for the view in src/mcp-apps.
 // The server declares each result's kind and title in `_meta["supabuild/card"]` and sorts its lists.
+import { checkGuidance, wording } from "./verdict-intent.mjs";
 import { FROM_A_CARD, knowledgeHash, knowledgeRoute, standingLabel } from "./knowledge.mjs";
 import { splitFrontmatter } from "./markdown.mjs";
 import { displayTitle } from "./display-title.mjs";
-import { changeLabels } from "./change-labels.mjs";
+import { shortDate } from "./reader-dates.mjs";
+import { changeLabel, changeLabels } from "./change-labels.mjs";
+import { repositoryLabel } from "./repository-label.mjs";
 import { walkthroughImage } from "./walkthrough-line.mjs";
 import surfaceWords from "./surface-words.mjs";
 
@@ -44,6 +47,8 @@ const NOT_FOUND = {
   decision: "This decision isn't in this project, or you can't see it.",
   thread: "This thread isn't in this project, or you can't see it.",
   message: "This message isn't in this project, or you can't see it.",
+  question: "This question isn't in this project, or you can't see it.",
+  incident: "This incident isn't in this project, or you can't see it.",
 };
 
 export function refusal(result, kind) {
@@ -107,6 +112,9 @@ function decisionRow(item) {
     // Why it holds reads better than the body's first line ("Owner: …"), so the row leads with the rationale.
     snippet: inlineText((text(data.rationale) || text(data.snippet)).split("\n")[0].trim()),
     proposedBy: person(data.proposedBy),
+    waitingOnYou: data.waitingOnYou === true,
+    project: text(object(data.project).slug),
+    projectName: text(object(data.project).name),
     studioUrl: text(data.studioUrl),
   };
 }
@@ -130,20 +138,35 @@ export function rowMeta(row, canDecide, locale = undefined, now = new Date()) {
   return { text: why, name: why, person: null };
 }
 
-/** Decisions in the server's order: open_decisions, or find_decisions when the result names its query.
- * `total` counts open_decisions' rows before the server's limit. */
+/** Decisions in the server's order: open_decisions, or find_decisions when the result names its query (a host that
+ * kept the tool list from before find_decisions stopped drawing a card). `total` counts open_decisions' rows before the
+ * server's limit. */
 export function decisionsCard(data) {
   const source = object(data);
-  const decisions = list(source.decisions).map(decisionRow);
+  const decisions = list(source.decisions ?? source.documents).map(decisionRow);
   return {
     kind: "decisions",
     mode: typeof source.query === "string" ? "find" : "open",
     query: text(source.query),
     decisions,
+    projectName: text(object(source.project).name),
+    refreshPath: `${text(object(source.project).path)}decisions/documents`,
+    nextPath: text(object(object(source.nextRead).arguments).path),
+    waitingComplete: source.waitingComplete === true,
+    waitingTotal: typeof source.waitingTotal === "number" ? source.waitingTotal : null,
     total: typeof source.total === "number" ? source.total : decisions.length,
     canDecide: source.canDecide === true,
     studioUrl: text(source.studioUrl),
   };
+}
+
+export function decisionPage(result) {
+  const data = object(result.structuredContent);
+  const next = object(data.nextRead);
+  const valid = Array.isArray(data.documents) && Number.isInteger(data.total)
+    && Number.isInteger(data.waitingTotal) && typeof data.waitingComplete === "boolean"
+    && (data.nextRead == null || (next.tool === "read" && text(object(next.arguments).path)));
+  return cardModel("decisions", result.isError || valid ? result : hostRefused());
 }
 
 // Typed relations in the order a card shows them (what superseded or is superseded first, then what binds, then
@@ -182,6 +205,7 @@ export function decisionCard(data) {
   };
   return {
     kind: "decision",
+    project: text(object(source.project).slug),
     document: {
       id: text(doc.id),
       title: displayTitle(doc, "Untitled decision"),
@@ -202,14 +226,6 @@ export function decisionCard(data) {
   };
 }
 
-/** "Nov 5" (or "Nov 5, 2025" in another year) in the host's locale; "" for a missing or bad time. */
-export function shortDate(at, locale = undefined, now = new Date()) {
-  const date = new Date(at);
-  if (!at || Number.isNaN(date.getTime())) return "";
-  const year = date.getFullYear() === now.getFullYear() ? undefined : "numeric";
-  return date.toLocaleDateString(locale, { month: "short", day: "numeric", year });
-}
-
 /** The decision card's status and refusal words, in one place, so their wording changes in one edit. Pill words come from Studio
  * (`standingLabel`), Activity lines from Studio's `receiptSentence`, and relation labels from RELATION_LABELS. */
 export const CARD_WORDS = {
@@ -228,6 +244,11 @@ export const CARD_WORDS = {
   appliesTo: "Applies to",
   /** The fullscreen list's way back from a decision it opened. */
   allDecisions: "All decisions",
+  waitingOnYou: "Waiting on you",
+  nothingWaiting: "Nothing waiting on you",
+  waitingIncomplete: "Some decisions couldn’t be checked.",
+  /** The inline decisions list's Studio link on a host without fullscreen, when it shows only some. */
+  openAll: total => `Open all ${total} in Hamster`,
   why: "Why",
   relations: "Links",
   activity: "Activity",
@@ -248,12 +269,42 @@ export const CARD_WORDS = {
   messageSent: "Your message",
   messageStates: { pending: "Waiting for you", replied: "Replied", acknowledged: "Got it" },
   recipientStates: { pending: "Waiting", replied: "Replied", acknowledged: "Got it" },
+  /** An access request its recipient settled by giving the access. */
+  accessGiven: "Access given",
   gotIt: "Got it",
   gettingIt: "Sending…",
+  reply: "Reply",
+  replying: "Sending…",
+  replyPlaceholder: "Write a reply…",
+  sendReply: "Send",
   replyInChat: "Reply in chat.",
   replies: "Replies",
   recipients: "Sent to",
   notRecorded: "Couldn’t record that: ",
+  /** The question card: status, inline reply box, and answer confirmation. */
+  questionWaiting: "Needs answer",
+  questionAnswered: "Answered",
+  answerPlaceholder: "Type your answer…",
+  sendAnswer: "Send answer",
+  sendingAnswer: "Sending…",
+  answerRecorded: "Answer recorded.",
+  /** The incident card: severity/status labels, impact section, and actions. */
+  openIncident: "Open incident",
+  openThread: "Open thread",
+  impact: "Impact",
+  incidentStatusLabels: { open: "Open", investigating: "Investigating", mitigated: "Mitigated", resolved: "Resolved", closed: "Closed" },
+  severityLabels: { critical: "Critical", high: "High", medium: "Medium", low: "Low", info: "Info" },
+  /** The source card's connect row; a connected row names the service alone. */
+  connect: name => `Connect ${name}`,
+  connectAction: "Connect",
+  connecting: "Opening…",
+  connected: "Connected",
+  signInNotStarted: "The sign-in didn’t start: ",
+  githubLine: "Install and authorize the Hamster GitHub App to share repositories.",
+  githubAccountLine: "Connect your own GitHub account to list the repositories you can push to.",
+  subscriptionLine: name => `Sign in with your ${name} subscription so Hamster can build with it.`,
+  pasteCode: "Paste the code it shows into this chat.",
+  enterCode: code => `Enter ${code} when it asks for a code.`,
 };
 
 /** Who stands behind the document, as a person chip: for a proposal who proposed it, else the newest decision on it.
@@ -354,7 +405,7 @@ export function captureActivity(progress) {
 
 export function captureCard(data, input) {
   const source = object(data);
-  const status = ["completed", "failed", "input_required", "working"].includes(source.status) ? source.status : "pending";
+  const status = ["completed", "failed", "cancelled", "input_required", "working"].includes(source.status) ? source.status : "pending";
   const requests = Object.entries(object(source.inputRequests)).map(([key, value]) => {
     const request = object(value);
     return {
@@ -406,7 +457,7 @@ function messageBody(value) {
   return {
     messageId: text(source.messageId),
     from: messagePerson(source.from),
-    recipients: list(source.to).map(object).map(item => ({ ...messagePerson(item), state: messageState(item.state) || "pending", respondedAt: text(item.respondedAt) })),
+    recipients: list(source.to).map(object).map(item => ({ ...messagePerson(item), state: messageState(item.state) || "pending", respondedAt: text(item.respondedAt), accessGiven: item.accessGiven === true })),
     body: text(source.body),
     replyTo: text(source.replyTo),
     sentAt: text(source.sentAt),
@@ -431,6 +482,12 @@ export function ackPath(card) {
   return `messages/${id}?key=mcp-app:ack-${id}`;
 }
 
+/** The `update` path that sends a direct reply to a teammate message. */
+export function messageReplyPath(card, operationId) {
+  const id = encodeURIComponent(card.messageId);
+  return `messages/${id}?key=mcp-app:reply-${encodeURIComponent(operationId)}`;
+}
+
 /** An acknowledgement's result: done, or failed with what to tell the person; a changed or missing message re-reads. */
 export function ackOutcome(result) {
   if (!result.isError) return { done: true, message: "", retry: false, refresh: false };
@@ -439,15 +496,74 @@ export function ackOutcome(result) {
   return { done: false, message: `${CARD_WORDS.notRecorded}${message}`, retry: retries(error), refresh: stale(code) };
 }
 
-const DELIVERY_PROBLEMS = {
-  transport_unavailable: "Couldn't reach the delivery workspace",
-  authority_or_session: "Needs a fresh session",
-  legacy_order_unverified: "Message order couldn't be verified",
-  origin_revoked: "Its sender can no longer run this thread",
-  superseded: "Replaced by a newer recovery notice",
-  stopped: "Stopped by a member",
-  change_merged: "Its change was merged, so its work ended",
-};
+/** An open thread question or delivery prompt (`show_question`). */
+export function questionCard(data) {
+  const source = object(data);
+  const options = list(source.options).map(item => {
+    if (typeof item === "string") {
+      const label = text(item);
+      return label ? { id: label, label } : null;
+    }
+    const row = object(item);
+    const id = text(row.id) || text(row.label);
+    const label = text(row.label) || id;
+    return id ? { id, label } : null;
+  }).filter(Boolean);
+  const projectObj = object(source.project);
+  return {
+    kind: "question",
+    threadId: text(source.threadId),
+    threadTitle: text(source.threadTitle) || "Thread",
+    threadState: text(source.threadState),
+    projectName: text(projectObj.name) || text(projectObj.slug),
+    questionId: text(source.questionId),
+    question: text(source.question),
+    answer: text(source.answer),
+    options,
+    openCount: typeof source.openCount === "number" ? source.openCount : 0,
+    studioUrl: text(source.studioUrl),
+  };
+}
+
+/** The `update` path that answers a thread question directly from the Question card. */
+export function questionAnswerPath(card, operationId) {
+  return `threads/${encodeURIComponent(card.threadId)}/questions/${encodeURIComponent(card.questionId)}?key=mcp-app:answer-${encodeURIComponent(operationId)}`;
+}
+
+/** A question answer's result: done, or failed with what to tell the person and whether to retry or refresh. */
+export function questionAnswerOutcome(result) {
+  if (!result.isError) return { done: true, message: "", retry: false, refresh: false };
+  const error = object(object(result.structuredContent).error);
+  const { code, message } = refusal(result, "question");
+  return { done: false, message: `${CARD_WORDS.notRecorded}${message}`, retry: retries(error), refresh: stale(code) };
+}
+
+/** A Signals incident (`show_incident`). */
+export function incidentCard(data) {
+  const source = object(data);
+  const severity = text(source.severity).toLowerCase();
+  const status = text(source.status).toLowerCase() || "open";
+  const severityLabel = CARD_WORDS.severityLabels[severity] || (severity ? capitalize(severity) : "");
+  const statusLabel = CARD_WORDS.incidentStatusLabels[status] || capitalize(status);
+  return {
+    kind: "incident",
+    incidentId: text(source.incidentId),
+    title: text(source.title) || "Incident",
+    severity,
+    severityLabel,
+    status,
+    statusLabel,
+    summary: text(source.summary),
+    impact: text(source.impact),
+    service: text(source.service),
+    environment: text(source.environment),
+    openedAt: text(source.openedAt),
+    threadId: text(source.threadId),
+    threadUrl: text(source.threadUrl),
+    workState: text(source.workState),
+    studioUrl: text(source.studioUrl),
+  };
+}
 
 // Stages that only restate the state beside them; the card then shows the state alone.
 const RESTATED_STAGES = { Working: /^(execution )?in progress$/i, Done: /^(execution complete|verified)$/i };
@@ -463,15 +579,37 @@ const PULL_REQUEST = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
 const SIDE_LABELS = { before: "Before", after: "After" };
 const IMAGE_DATA = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 
-/** A video's member-scoped link (`/m/<mediaId>/original/<expires>/<signature>`), only on Studio's own origin. */
-export function memberVideoUrl(value, studioOrigin) {
+/** A member-scoped link to one rendition of a media item (`/m/<mediaId>/<rendition>/<expires>/<signature>`), only on
+ * Studio's own origin. */
+function memberLink(value, studioOrigin, rendition) {
   const url = text(value);
   if (!studioOrigin || !isStudioUrl(url, studioOrigin)) return "";
   try {
-    return /^\/m\/[0-9a-f-]{36}\/original\/\d+\/[A-Za-z0-9_-]+$/.test(new URL(url).pathname) ? url : "";
+    const [, linked] = new URL(url).pathname.match(/^\/m\/[0-9a-f-]{36}\/(\w+)\/\d+\/[A-Za-z0-9_-]+$/) ?? [];
+    return linked === rendition ? url : "";
   } catch {
     return "";
   }
+}
+
+/** A video's member-scoped link to its original, only on Studio's own origin. */
+export function memberVideoUrl(value, studioOrigin) {
+  return memberLink(value, studioOrigin, "original");
+}
+
+/** What a picture draws: its inline data, or once a member preview link of the same item has loaded (`loaded`: the
+ * item's `id`, the link's `url` and the preview's and the inline image's natural widths), that preview at the inline
+ * image's size, so nothing moves. A link that never loads (expired, access gone, or a host that blocks it) leaves the
+ * inline data. */
+export function pictureSource(image, loaded) {
+  if (!loaded?.url || loaded.id !== image.id || !loaded.preview || !loaded.inline) return { src: image.src };
+  return { srcSet: `${loaded.url} ${loaded.preview / loaded.inline}x` };
+}
+
+/** The preview link a picture still has to load: its link until the item's preview has loaded once, then none. A
+ * polling card hands out a new link on every read; the loaded preview stays and is not fetched again. */
+export function previewToLoad(image, loaded) {
+  return loaded?.id === image.id ? "" : image.preview;
 }
 
 /** In order, a Before and an After with the same pair key are one row, Before first (a walkthrough's Before directly
@@ -498,9 +636,10 @@ export function mediaRows(items) {
 }
 
 /** The widget-only media Studio puts beside a thread's card (`_meta["supabuild/media"]`): rows in Studio's order, a
- * Before / After pair side by side, each named by its caption. An image is drawn only from inline data, never a URL; a
- * video plays from its member-scoped link on Studio's origin, with its poster when it has one. `changes` names the
- * changes an item is evidence on, each with the head it was taken at. */
+ * Before / After pair side by side, each named by its caption. An image (or a video's poster) is drawn from inline data
+ * first, then from its member-scoped preview link on Studio's origin once that loads (`pictureSource`); a video plays
+ * from its member-scoped link there. `changes` names the changes an item is evidence on, each with the head it was
+ * taken at. */
 export function mediaFromMeta(meta, studioOrigin = "") {
   const items = list(object(meta)["supabuild/media"]).map(object)
     // Studio sends each caption as shown ("Before · …"), so `side` only pairs the items.
@@ -512,27 +651,85 @@ export function mediaFromMeta(meta, studioOrigin = "") {
       if (!shown) return null;
       const changes = list(item.changes).map(object).map(change => ({ changeId: text(change.changeId), headSha: text(change.headSha) }))
         .filter(change => change.changeId);
-      return { side: SIDE_LABELS[text(item.side)], pair: text(item.pair), image: { ...shown.image, video, changes } };
+      const preview = src ? memberLink(item.preview, studioOrigin, "preview") : "";
+      return { side: SIDE_LABELS[text(item.side)], pair: text(item.pair), image: { ...shown.image, id: text(item.id), preview, video, changes } };
     })
     .filter(Boolean);
   return { rows: mediaRows(items), images: items.map(item => item.image) };
 }
 
-/** The media that is evidence on `change`, as rows, each image with `takenAt`, the head it was taken at when that is
- * not the change's head now. */
-export function changeEvidence(media, change) {
-  if (!change) return [];
-  const taken = image => image.changes.find(entry => entry.changeId === change.id);
-  return media.rows
-    .filter(row => row.some(taken))
-    .map(row => row.map(image => {
-      const head = taken(image)?.headSha ?? "";
-      return { ...image, takenAt: head && change.headSha && head !== change.headSha ? head : "" };
-    }));
-}
-
 const CHANGE_STATES = new Set(Object.keys(changeLabels));
 const count = value => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+
+/** The server orders obligations and supplies the available actions. Actions open a
+ * confirmation in Studio. Nothing in a contract can supply a tool or an action URL. */
+function verdictPanel(data, studioOrigin) {
+  const status = object(data.verdict);
+  const words = THREAD_WORDS.verdict;
+  const state = text(status.verdict);
+  const labels = words.states;
+  if (!Object.hasOwn(labels, state)) return null;
+  const url = value => studioOrigin && isStudioUrl(text(value), studioOrigin) ? text(value) : "";
+  const change = url(data.studioUrl);
+  const evidence = change && `${change}?tab=evidence`;
+  const actions = list(status.actions);
+  const rows = list(status.obligations).map(object)
+    .filter(row => text(row.id) && text(row.name) && typeof row.status === "string" && Object.hasOwn(words.obligation, row.status))
+    .map(row => {
+      const source = object(row.source);
+      const id = text(row.id);
+      const evidenceUrl = url(row.evidence_url);
+      return {
+        id, name: text(row.name), state: row.status, label: words.obligation[row.status],
+        value: text(row.value), claim: text(row.claim), evidenceUrl,
+        requestUrl: evidence && row.status === "passed" && actions.includes(`request_evidence:${id}`)
+          ? `${evidence}&obligation=${encodeURIComponent(id)}&action=request_evidence` : "",
+        source: text(source.title) && typeof source.kind === "string" && Object.hasOwn(words.source, source.kind)
+          ? { label: words.source[source.kind], title: text(source.title), url: url(source.url) } : null,
+      };
+    });
+  const run = object(status.run);
+  const merge = object(status.merge);
+  const mode = object(status.mode).setting;
+  const fixing = count(merge.fixes_running);
+  const fixingNow = state === "failed" && status.next === "chief_sent_back";
+  let summary = text(status.summary);
+  if (state === "out_of_date" && text(run.commit) && text(run.current_commit) && run.commit !== run.current_commit) {
+    summary = words.stale(run.commit.slice(0, 7), run.current_commit.slice(0, 7));
+  } else if (fixingNow && fixing) {
+    summary = mode === "enforce" ? words.sentBack(fixing) : words.fixing(fixing);
+    if (merge.on_merge === "chief_stops_fixes_and_opens_follow_up_thread") summary += " " + words.followUp;
+  }
+  if (["passed", "failed", "needs_evidence", "merged_with_failures"].includes(state)
+      && text(data.headSha) && text(data.baseSha) && run.commit === data.headSha
+      && run.current_commit === data.headSha && !run.out_of_date && !object(status.contract).historical) {
+    for (const report of list(status.behavior).map(object)) {
+      const [before, after] = list(report.subjects);
+      if (before !== data.baseSha || after !== data.headSha || report.changed !== list(report.differences).length
+          || !Array.isArray(report.unresolved) || report.compared !== report.changed + report.unchanged) continue;
+      const example = report.changed === 1 && report.differences[0];
+      const result = example && example.before && example.after ? wording([example]) : null;
+      const detail = result?.resource && result.summary.length < 180 ? result.summary : "";
+      const changed = report.compared ? `${report.changed} of ${report.compared} examples changed.` : "";
+      const missing = report.unresolved.length ? `${report.unresolved.length} unresolved.` : "";
+      summary = [summary, detail, changed, missing, report.limit_reached && "Some inputs were not tested."].filter(Boolean).join(" ");
+    }
+  }
+  const guidance = checkGuidance(data, !!evidence && actions.includes("try_again"));
+  if (guidance) summary = [summary, guidance].filter(Boolean).join(" ");
+  if (mode === "enforce" && merge.allowed === false) summary = [summary, words.waits, text(status.next_step)].filter(Boolean).join(" ");
+  return {
+    state, label: fixingNow ? words.inProgress : labels[state],
+    tone: state === "passed" ? "done" : fixingNow || ["not_run", "running", "out_of_date"].includes(state) ? "waiting" : "attention",
+    summary, rows, evidence, locked: object(status.contract).locked === true,
+    reviewInStudio: merge.allowed === false || fixing > 0,
+    mode: mode === "enforce" ? words.enforce : mode === "report_only" ? words.report : "",
+    retryUrl: evidence && actions.includes("try_again") ? `${evidence}&action=refresh` : "",
+    reviseUrl: evidence && actions.includes("revise_contract") ? `${evidence}&action=revise_contract` : "",
+    followUpUrl: url(object(merge.follow_up_thread).url),
+    settingsNote: text(status.settings_note), settingsUrl: url(object(status.mode).settings_url),
+  };
+}
 
 /** The thread's Source change (`sourceChange`) as the card shows it, or null. Its Studio link must be Studio's own. */
 export function sourceChange(value, studioOrigin) {
@@ -547,7 +744,8 @@ export function sourceChange(value, studioOrigin) {
     id: text(data.id),
     provider: text(data.provider),
     state,
-    label: changeLabels[state],
+    label: changeLabel({ state, checksWait: object(data.checksWait) }),
+    title: text(data.title),
     canReview: data.canReview === true,
     canApprove: data.canApprove === true,
     access: { review: access.review === true, approve: access.approve === true },
@@ -564,19 +762,32 @@ export function sourceChange(value, studioOrigin) {
     deletions: count(data.deletions),
     project: text(data.project),
     studioUrl: studioOrigin && isStudioUrl(studioUrl, studioOrigin) ? studioUrl : "",
+    verdict: verdictPanel(data, studioOrigin),
   };
+}
+
+/** The thread's changes as rows: each named by its own title, else its branch, else its repository; the repository
+ * under it only when the changes span more than one. */
+export function changeRows(changes) {
+  const spread = new Set(changes.map(change => repositoryLabel(change.repository))).size > 1;
+  return changes.map(change => {
+    const repository = repositoryLabel(change.repository);
+    const title = change.title || change.branch || repository;
+    const subtitle = [spread && title !== repository && repository, change.verdict?.summary].filter(Boolean).join(" · ");
+    return { id: change.id, title, subtitle, label: change.label, studioUrl: change.verdict?.evidence || change.studioUrl };
+  });
 }
 
 export function threadCard(data, meta) {
   const source = object(data);
   const attention = object(source.attention);
+  const closedLabel = object(attention.status).key === "closed" ? text(object(attention.status).label) : "";
   const waiting = object(attention.waitingFor);
   const questions = list(source.questions).map(object).map(item => ({ id: text(item.id), question: text(item.question), answer: text(item.answer) }));
   const deliveries = list(source.deliveries).map(object).map(item => ({
     id: text(item.id),
     sequence: typeof item.sequence === "number" ? item.sequence : null,
     state: text(item.state) || "queued",
-    problem: DELIVERY_PROBLEMS[text(item.failureCode)] ?? (text(item.failureCode) ? "Delivery needs attention" : ""),
   }));
   const studioUrl = text(source.studioUrl);
   let studioOrigin = "";
@@ -587,6 +798,9 @@ export function threadCard(data, meta) {
   }
   const change = sourceChange(source.sourceChange, studioOrigin);
   const changes = list(source.sourceChanges).map(value => sourceChange(value, studioOrigin)).filter(Boolean);
+  const focus = object(source.verdictFocus);
+  const selected = text(focus.changeId) ? changes.find(item => item.id === focus.changeId) ?? (change?.id === focus.changeId ? change : null) : change;
+  const verdict = selected?.verdict;
   // The one-time approval for the change's step, which only the card sees (`_meta`, never the model): submitting and
   // approving send it back.
   const approval = object(object(meta)["supabuild/approval"]);
@@ -595,14 +809,11 @@ export function threadCard(data, meta) {
     kind: "thread",
     threadId: text(source.threadId),
     title: displayTitle(source, "Untitled thread"),
-    state: text(attention.state) || "Working",
-    stage: distinctStage(text(attention.state) || "Working", text(attention.stage)),
+    state: closedLabel || text(attention.state) || "Working",
+    stage: closedLabel ? "" : distinctStage(text(attention.state) || "Working", text(attention.stage)),
     work: text(source.state),
     waiting: text(waiting.message),
     actionRequired: waiting.actionRequired === true,
-    progress: text(source.progress),
-    progressBeforeMerge: attention.progressBeforeMerge === true,
-    questions,
     openQuestions,
     deliveries,
     latestDelivery: deliveries.reduce((latest, item) => !latest || (item.sequence ?? 0) >= (latest.sequence ?? 0) ? item : latest, null),
@@ -612,8 +823,14 @@ export function threadCard(data, meta) {
     previewUrl: list(source.previews).map(object).map(item => text(item.url)).find(url => studioOrigin && isStudioUrl(url, studioOrigin)) ?? "",
     change,
     changes,
-    approvals: { submit: text(approval.submit_change), approve: text(approval.approve_change), ask: text(approval.ask_for_changes) },
+    verdict: verdict ? { ...verdict, contract: focus.contract === true,
+      title: changes.length > 1 ? selected.title || selected.repository : displayTitle(source, "Untitled thread"),
+      row: verdict.rows.find(row => row.id === focus.obligationId) ?? null } : null,
+    approvals: { submit: text(approval.submit_change), approve: text(approval.approve_change) },
     media: mediaFromMeta(meta, studioOrigin),
+    studioOrigin,
+    // The read itself, which the full page tells its timeline from (`thread-card-timeline.mjs`).
+    read: source,
     // Every item the thread holds, which the card shows only some of (Studio sends at most eight in `_meta`).
     mediaCount: {
       images: list(source.media).filter(item => object(item).kind === "image").length,
@@ -622,14 +839,27 @@ export function threadCard(data, meta) {
   };
 }
 
-/** The thread card's words for the change review and the composer, in one place. */
+/** The thread card's words for the change review and its notes, in one place. */
 export const THREAD_WORDS = {
+  verdict: {
+    states: { failed: "Failed", passed: "Passed", needs_evidence: "Needs evidence", not_run: "Not run", running: "Running",
+      out_of_date: "Out of date", unavailable: "Unavailable", error: "Error", no_contract: "No contract", merged_with_failures: "Merged with failures" },
+    obligation: { fixing: "Fixing", failed: "Failed", needs_evidence: "Needs evidence", passed: "Passed", running: "Running", not_run: "Not run" },
+    source: { ask: "Comes from the request", decision: "Comes from a decision", guidance: "Comes from guidance", rule: "Comes from a rule", knowledge: "Comes from knowledge" },
+    inProgress: "In progress", report: "Verdict is set to report-only.", enforce: "Verdict is set to enforce.",
+    stale: (previous, current) => `Result is for ${previous}. Latest is ${current}.`,
+    fixing: n => `${n} ${n === 1 ? "fix" : "fixes"} still running.`,
+    sentBack: n => `Chief sent ${n} failed ${n === 1 ? "obligation" : "obligations"} back to the thread.`,
+    followUp: "If you merge now, Chief stops the fixes and opens a follow-up thread.",
+    waits: "Merge waits for the contract to pass.", openFollowUp: "Open follow-up thread",
+    title: "Verdict", contract: "Contract", locked: "Locked", open: "Open in Studio", evidence: "Open evidence",
+    revise: "Revise contract", request: "Ask for more evidence", retry: "Try again", openVariables: "Open project variables",
+  },
   delivered: "Delivered",
   media: (images, videos) => [images > 0 && `${images} ${images === 1 ? "image" : "images"}`, videos > 0 && `${videos} ${videos === 1 ? "video" : "videos"}`].filter(Boolean).join(" · "),
   files: (count, additions, deletions) => `${count} ${count === 1 ? "file" : "files"} +${additions} \u2212${deletions}`,
   mergingInto: base => base ? `Merging into ${base}` : "Merging",
   mergedInto: base => base ? `Merged into ${base}` : "Merged",
-  mergedAs: sha => `Merged as ${sha.slice(0, 12)}`,
   submit: surfaceWords.submit,
   submitting: "Submitting…",
   submitted: "Submitted for review",
@@ -644,29 +874,16 @@ export const THREAD_WORDS = {
   reviewChangeInStudio: surfaceWords.reviewChangeInStudio,
   needsWrite: project => `Submitting for review needs write access to Git${project ? ` on ${project}` : ""}.`,
   needsMerge: (project, canReview) => `${canReview ? "You can review; approving" : "Approving"} needs merge access${project ? ` on ${project}` : ""}.`,
-  needsAdmin: "Approving a pull request here needs organization admin access in Hamster.",
+  needsPullRequestMerge: "Approving a pull request needs merge access to Git on this project and write access to the repository on GitHub. An admin of this instance can also approve it.",
   held: "This change needs attention in Hamster.",
-  mediaSection: "Media",
-  evidence: "Evidence",
-  takenAt: sha => `Taken at ${sha.slice(0, 7)}`,
   showMedia: "Show the media",
+  earlier: "Earlier on this thread",
   changes: "Changes",
-  moreFiles: count => `${count} more ${count === 1 ? "file" : "files"} in Hamster`,
-  message: "Message the thread",
-  messageHelp: "The thread's agent takes this as its next instruction.",
-  messagePlaceholder: "What should the agent do next?",
-  ask: surfaceWords.ask,
   askHelp: "Sends your request to the thread's Chief.",
-  askPlaceholder: "What should change?",
-  send: "Send",
-  sending: "Sending…",
-  sent: "Sent to the thread.",
-  asked: "Chief has your request.",
   closed: { blocked: "This thread is blocked. Open it in Hamster to continue.", failed: "This thread failed. To retry it, ask in this chat.", merged: "This change is merged.", stopped: "This thread was stopped, so its delivery agent takes no more messages. Message it in Hamster to reach Chief." },
   answerFirst: "To answer a question, reply in this chat.",
   chatCantRun: "This chat couldn’t run that. Review it in Hamster.",
   refused: "Hamster couldn’t do that. Review it in Hamster.",
-  notSent: "Your message wasn’t sent. Try again.",
 };
 
 /** What the change asks of this person next: `act` (submit or approve) when they can do it here, else `note`, the
@@ -680,7 +897,7 @@ export function changeStep(change) {
       return { act: "", note: !change.access.review ? THREAD_WORDS.needsWrite(change.project) : blocker };
     case "pending":
       if (change.canApprove) return { act: "approve", note: "" };
-      if (!change.access.approve) return { act: "", note: change.provider === "github" ? THREAD_WORDS.needsAdmin : THREAD_WORDS.needsMerge(change.project, change.access.review) };
+      if (!change.access.approve) return { act: "", note: change.provider === "github" ? THREAD_WORDS.needsPullRequestMerge : THREAD_WORDS.needsMerge(change.project, change.access.review) };
       return { act: "", note: blocker };
     case "held": return { act: "", note: blocker || THREAD_WORDS.held };
     default: return { act: "", note: "" };
@@ -692,6 +909,8 @@ export function changeStep(change) {
  * widget `_meta`) offers the change's Studio page instead of a button that would be refused. */
 export function changeAct(card) {
   const { act } = changeStep(card.change);
+  // Studio shows the merge warning for active fixes and the reason a contract blocks approval.
+  if (act === "approve" && card.change?.verdict?.reviewInStudio) return "";
   return act && card.approvals[act] ? act : "";
 }
 
@@ -728,11 +947,6 @@ export function threadActionPlan(card) {
   return plan.slice(0, 2).map((action, index) => ({ ...action, primary: index === 0 }));
 }
 
-/** The agent's progress as the card shows it: progress written before its change merged is the last progress
- * (`attention.progressBeforeMerge`), named as Studio's shared-work panel names it. */
-export function threadProgress(card) {
-  return card.progressBeforeMerge && card.progress ? `Last progress: ${card.progress}` : card.progress;
-}
 
 /** The muted line under the title: what the pill doesn't say. With a change: Delivered, the media, then the
  * files (or where it merged); otherwise the stage when it says more than the pill, open questions and a delivery that
@@ -766,22 +980,27 @@ export function changesMerged(card) {
   return changes.length > 0 && changes.every(change => change.state === "merged");
 }
 
-/** How the person can reach the thread from its card: `message` (its delivery agent takes the next instruction:
- * `message threads/<id>`), `ask` (a finished thread: the person's own message goes to the thread's Chief, as Studio's
- * composer sends it; Chief may decline the follow-up), `closed` (blocked, failed or stopped: no message here, with
- * `note`), or none while a question waits for its answer or the thread hasn't started. A stopped or failed thread's open
- * question waits for nobody: Studio refuses its answer (`team_work.rs` team.answer), for good once stopped and until a
- * retry once failed, and no longer asks for one (`team_work/attention.rs` `derive`). A failed or stopped thread whose
- * change is merged says so and asks for no retry: a member may approve a change whose session failed, and a merge ends
- * the work of the thread that made it (`team_work.rs` `end_merged_in_tx`, which stops it). Studio has no retry
- * control for a failed thread; the chat's agent retries it (`create threads/<id>/deliveries/<id>/retries`). */
-export function threadComposer(card) {
-  if (card.work === "failed" || card.work === "stopped") return { mode: "closed", note: changesMerged(card) ? THREAD_WORDS.closed.merged : THREAD_WORDS.closed[card.work] };
-  if (card.openQuestions.length) return { mode: "", note: THREAD_WORDS.answerFirst };
-  if (["queued", "running", "waiting", "ready"].includes(card.work)) return { mode: "message", note: "" };
-  if (card.work === "completed") return { mode: "ask", note: "" };
-  if (card.work === "blocked") return { mode: "closed", note: THREAD_WORDS.closed.blocked };
-  return { mode: "", note: "" };
+/** Whether the line under the title already says the thread's changes merged: every change is merged and its stage is
+ * "Merged" (`team_work/attention.rs` `derive`). Its change rows then carry no pill. A thread with every change merged
+ * whose stage says something else (a question or knowledge waiting, or failed work whose changes merged from other
+ * branches) keeps them. */
+export function changesSaidMerged(card) {
+  return changesMerged(card) && card.stage === "Merged";
+}
+
+/** What the card says about reaching the thread, or nothing. A question waiting for its answer is answered in the chat
+ * (`update threads/<id>/questions/<id>`, which the host's agent can call). Blocked, failed or stopped work says why it
+ * takes no message here. A stopped or failed thread's open question waits for nobody: Studio refuses its answer
+ * (`team_work.rs` team.answer), for good once stopped and until a retry once failed, and no longer asks for one
+ * (`team_work/attention.rs` `derive`). A failed or stopped thread whose change is merged says so and asks for no retry:
+ * a member may approve a change whose session failed, and a merge ends the work of the thread that made it
+ * (`team_work.rs` `end_merged_in_tx`, which stops it). Studio has no retry control for a failed thread; the chat's agent
+ * retries it (`create threads/<id>/deliveries/<id>/retries`). */
+export function threadNote(card) {
+  if (card.work === "failed" || card.work === "stopped") return changesMerged(card) ? THREAD_WORDS.closed.merged : THREAD_WORDS.closed[card.work];
+  if (card.openQuestions.length) return THREAD_WORDS.answerFirst;
+  if (card.work === "blocked") return THREAD_WORDS.closed.blocked;
+  return "";
 }
 
 export function threadsCard(data) {
@@ -792,7 +1011,8 @@ export function threadsCard(data) {
     stage: distinctStage(text(item.state) || text(object(object(item.teamWork).attention).state), text(item.stage) || text(object(object(item.teamWork).attention).stage)),
     studioUrl: text(item.studioUrl),
   }));
-  return { kind: "threads", threads, studioUrl: text(object(data).studioUrl) };
+  const total = object(data).total;
+  return { kind: "threads", threads, total: typeof total === "number" ? total : threads.length, studioUrl: text(object(data).studioUrl) };
 }
 
 const WHY = {
@@ -840,12 +1060,31 @@ export function guidanceCard(data) {
   };
 }
 
-// Before a result arrives (and on a refusal, which declares no kind) the tool that opened the view decides.
-const TOOL_KINDS = { open_decisions: "decisions", find_decisions: "decisions", show_decision: "decision", capture: "capture", show_thread: "thread", show_message: "message", get_guidance: "guidance" };
+// Before a result arrives (and on a refusal, which declares no kind) the tool that opened the view decides. A retired card
+// keeps its entry while hosts can hold the tool list that still binds it to this view: find_decisions draws no card now,
+// and its result declares no kind. Drop the entry with the next view version (AGENTS.md).
+const TOOL_KINDS = { open_decisions: "decisions", find_decisions: "decisions", show_decision: "decision", capture: "capture", show_thread: "thread", show_message: "message", get_guidance: "guidance", show_source: "source", show_question: "question", show_incident: "incident" };
 
 /** Which card to draw: the kind the result declares, else the tool the host names. Either may be absent. */
 export function cardKind(result, tool) {
   return cardMeta(result).kind || TOOL_KINDS[tool] || "";
+}
+
+/** Whether the view runs in ChatGPT, told by `window.openai.requestModal`, which ChatGPT's card frames have and Grok
+ * Bot's `window.openai` shim lacks (the shim has callTool, sendFollowUpMessage, openExternal, requestDisplayMode,
+ * setWidgetState, notifyIntrinsicHeight and requestClose). `setOpenInAppUrl` also counts, for a ChatGPT surface that
+ * offers it. Grok Bot offers no fullscreen and is no ChatGPT side panel, so its cards keep the inline layout. */
+export function isChatGPTHost(openai) {
+  const host = object(openai);
+  return typeof host.requestModal === "function" || typeof host.setOpenInAppUrl === "function";
+}
+
+/** Whether an inline list's Show all grows the card in place: only on a host that lists its display modes without
+ * fullscreen (Grok's desktop app). A host that lists fullscreen (ChatGPT, Claude), or lists none, keeps its Show all fullscreen
+ * when it can expand, and otherwise shows none. */
+export function expandsInPlace(hostContext) {
+  const modes = object(hostContext).availableDisplayModes;
+  return Array.isArray(modes) && modes.length > 0 && !modes.includes("fullscreen");
 }
 
 /** Whether to lay the card out as a page: fullscreen, an entrypoint open, or (in ChatGPT) an inline panel that
@@ -916,6 +1155,122 @@ export function withStructuredContent(result) {
   return result;
 }
 
+/** Safe HTTP(S) URL for a card action link; rejects non-HTTP schemes, whitespace, and control characters. */
+function safeHttpUrl(value) {
+  const url = text(value);
+  if (!url || /[\u0000-\u001f\u007f\s]/.test(url)) return "";
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.host ? url : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Connected source repositories, connection status and `show_source`'s connect row for MCP Card View. Never carries
+ * OAuth tokens or URLs: Connect fetches its sign-in when clicked. */
+export function sourceCard(data) {
+  const source = object(data);
+  const connect = connectRow(source);
+  const provider = text(source.provider).toLowerCase();
+  const repositories = list(source.repositories)
+    .map(item => {
+      const repo = object(item);
+      const fullName = text(repo.fullName || repo.name);
+      if (!fullName) return null;
+      return {
+        fullName,
+        baseBranch: text(repo.baseBranch || repo.defaultBranch),
+        private: repo.private === true,
+      };
+    })
+    .filter(Boolean);
+  const connected = typeof source.connected === "boolean"
+    ? source.connected
+    : provider === "our_git" || repositories.length > 0;
+  const ready = typeof source.ready === "boolean" ? source.ready : connected;
+  const statusLabel = text(source.statusLabel) || (
+    provider === "our_git"
+      ? (ready ? "Built-in Git" : "Unavailable")
+      : connected
+        ? (ready ? "Connected" : "Action needed")
+        : "Not connected"
+  );
+  const summary = text(source.summary) || (
+    repositories.length > 0
+      ? ""
+      : provider === "our_git"
+        ? "This project keeps its code in Hamster."
+        : "Connect GitHub or choose repositories in Hamster so threads can read and change code."
+  );
+  const actionLabel = text(source.actionLabel) || (
+    !connected && provider !== "our_git" ? "Connect GitHub" : "Open in Hamster"
+  );
+  return {
+    kind: "source",
+    provider,
+    connected,
+    ready,
+    statusLabel,
+    summary,
+    repositories,
+    actionLabel,
+    studioUrl: safeHttpUrl(source.studioUrl),
+    ...(connect && { connect }),
+  };
+}
+
+/** What `show_source` connects, by its `service`: the row's name, and the update that starts the sign-in. */
+const CONNECT_SERVICES = {
+  github: { name: "GitHub", connectedName: "GitHub", line: CARD_WORDS.githubLine, path: "github/installations" },
+  "github-account": { name: "your GitHub account", connectedName: "Your GitHub account", line: CARD_WORDS.githubAccountLine, path: "github/account" },
+  claude: { name: "Claude", connectedName: "Claude", line: CARD_WORDS.subscriptionLine("Claude"), path: "providers/subscription", body: "claude" },
+  codex: { name: "Codex", connectedName: "Codex", line: CARD_WORDS.subscriptionLine("Codex"), path: "providers/subscription", body: "codex" },
+  cursor: { name: "Cursor", connectedName: "Cursor", line: CARD_WORDS.subscriptionLine("Cursor"), path: "providers/subscription", body: "cursor" },
+};
+
+/** The source card's connect row for the service `show_source` was asked about, or null for an unknown one. */
+export function connectRow(source) {
+  const connect = object(source.connect);
+  const service = CONNECT_SERVICES[text(connect.service)];
+  if (!service) return null;
+  const connected = connect.connected === true;
+  return {
+    service: text(connect.service),
+    connected,
+    title: connected ? service.connectedName : CARD_WORDS.connect(service.name),
+    description: connected ? "" : service.line,
+  };
+}
+
+/** The update a connect row's Connect button sends, marked as the card's (`via=card`): on a pinned host it is the one
+ * call that starts a sign-in. */
+export function connectCall(service) {
+  const { path, body } = CONNECT_SERVICES[service];
+  return { path: `${path}?via=card`, ...(body && { body }) };
+}
+
+/** A started sign-in: the page Connect opens, from the result's widget-only `_meta` on a pinned host and from the
+ * result itself elsewhere, and what the person does after it. GitHub's device code opens its verification page, which
+ * needs no Studio session. A refusal, or a result with no safe link, says why instead. */
+export function connectOutcome(result) {
+  if (result.isError) return { done: false, url: "", next: "", message: `${CARD_WORDS.signInNotStarted}${refusal(result, "source").message}`, retry: true, refresh: false };
+  const data = object(result.structuredContent);
+  const links = { ...data, ...object(object(result._meta)["supabuild/signIn"]) };
+  const url = safeHttpUrl(links.verificationUri || links.redirectUrl || links.authorizationUrl);
+  if (!url) return { done: false, url: "", next: "", message: CARD_WORDS.unreachable, retry: true, refresh: false };
+  const next = data.codeEntry === true ? CARD_WORDS.pasteCode : text(links.userCode) ? CARD_WORDS.enterCode(text(links.userCode)) : "";
+  return { done: true, url, next, attemptId: text(data.attemptId), codeEntry: data.codeEntry === true, message: "", retry: false, refresh: false };
+}
+
+/** What the model knows once Connect opened a sign-in: a subscription's attempt, which the code the person pastes
+ * finishes. */
+export function connectContext(row, outcome) {
+  const started = `The person opened the sign-in for ${CONNECT_SERVICES[row.service].name} from the card.`;
+  if (!outcome.attemptId) return `${started} Show the card again with show_source once they say it finished.`;
+  return `${started} Its attemptId is ${outcome.attemptId}. ${outcome.codeEntry ? `When they paste the code, send it as the body of update providers/subscription/code?attempt=${outcome.attemptId}.` : `Check it with read providers/subscription/${outcome.attemptId}.`}`;
+}
+
 /** The card model for a result of the given kind. `input` is the tool's arguments, when known. */
 export function cardModel(kind, result, input) {
   if (!result) return kind === "capture" ? captureCard({}, input) : { kind: "loading" };
@@ -924,12 +1279,16 @@ export function cardModel(kind, result, input) {
   const data = result.structuredContent;
   switch (kind) {
     case "decisions": return decisionsCard(data);
-    case "decision": return decisionCard(data);
+    case "decision": return { ...decisionCard(data), project: cardProject(result) };
     case "capture": return captureCard(data, input);
     case "thread": return threadCard(data, result._meta);
     case "message": return messageCard(data);
     case "threads": return threadsCard(data);
     case "guidance": return guidanceCard(data);
+    case "source":
+    case "github": return sourceCard(data);
+    case "question": return questionCard(data);
+    case "incident": return incidentCard(data);
     default: return { kind: "error", code: "unknown_card", message: "This card can't show that result.", hint: "" };
   }
 }
@@ -1002,7 +1361,7 @@ export function cancelledCaptureContext(card) {
  * a host may turn any result into a rejection, so a host refusal is no verdict until the re-read says so. A refusal
  * that retrying can't help links `studioUrl`, the decision's Studio page, and the card offers that instead. A host
  * error that carries none of Studio's JSON never reached Studio, so it can be retried. The thread card's change actions
- * (submit_change, approve_change, ask_for_changes) share it with their own `words` (`chatCantRun`, `refused`). */
+ * (submit_change, approve_change) share it with their own `words` (`chatCantRun`, `refused`). */
 export function decideOutcome(result, studioUrl = "", words = CARD_WORDS) {
   const error = object(object(object(result).structuredContent).error);
   const code = typeof error.code === "string" ? error.code : "";
@@ -1045,16 +1404,6 @@ export function settleChangeOutcome(outcome, read, action) {
   return PAST_STEP[action].includes(read.change?.state) ? { done: true, message: "", retry: false, refresh: false } : outcome;
 }
 
-/** The start of Studio's refusal of `ask_for_changes` when the message was already posted as the person's comment
- * (`system_mcp/mcp_apps.rs` `ChangeAction::outcome`). The refusal carries no flag for it, so its sentence tells. The
- * thread page gets the same fact as `stored` on its command answer, and takes the message as sent. */
-const COMMENT_POSTED = "Your message was posted on the thread as your comment.";
-
-/** Whether a refused ask says its message was posted anyway: sending it again would post it twice. */
-export function commentPosted(outcome) {
-  return !outcome.done && outcome.message.startsWith(COMMENT_POSTED);
-}
-
 /** The decide_proposal operation for an Accept or Reject click. A retry of the same intent reuses the pending one, so
  * a decision that landed but whose answer was lost replays instead of conflicting; the other action starts a new one. */
 export function operationFor(pending, action, mint) {
@@ -1088,7 +1437,7 @@ export function rereadApplies({ started, decides, settling }) {
 /** An open_decisions row brought up to date with the decision the card re-read, so the list shows its new standing. */
 export function refreshedRow(row, card) {
   if (card?.kind !== "decision" || card.document.id !== row.id) return row;
-  return { ...row, title: card.document.title, standing: card.document.standing, proposedBy: card.document.standing === "proposed" ? card.proposedBy : null };
+  return { ...row, title: card.document.title, standing: card.document.standing, waitingOnYou: row.waitingOnYou && card.document.standing === "proposed", proposedBy: card.document.standing === "proposed" ? card.proposedBy : null };
 }
 
 /** A follow-up result from a path tool (a poll or an answer) for the card already shown. Path tools carry no card
@@ -1161,6 +1510,8 @@ export function captureContext(card) {
     case "failed":
       if (!card.proposed?.length) return `${capture} failed: ${fence(card.errorMessage)}. No question is open.`;
       return `${capture} ${savedDocuments(card.proposed)}. Its turn then failed: ${fence(card.errorMessage)}. Do not capture it again; a new capture would save it a second time. No question is open.`;
+    case "cancelled":
+      return `${capture} was cancelled. No question is open.${card.proposed?.length ? ` It ${savedDocuments(card.proposed)}. Those documents are kept.` : ""}`;
     case "working": return `${capture} is working. Chief is drafting the document; no question is open.`;
     default: return `${capture} is waiting to start. No question is open.`;
   }
@@ -1187,6 +1538,24 @@ export function elapsed(since, now = Date.now()) {
 }
 
 /** Only Studio's own pages open through the host's external-link path. */
+/** Text with its Markdown links to this Studio (`studioUrl`'s origin) as parts a card renders as links, such as the
+ * Source settings link Studio adds to a delivery question. Any other link stays its text, as written. */
+export function proseParts(value, studioUrl) {
+  const source = text(value);
+  let origin = "";
+  try { origin = new URL(text(studioUrl)).origin; } catch { origin = ""; }
+  const parts = [];
+  let last = 0;
+  for (const match of source.matchAll(/\[([^\[\]\n]{1,200})\]\((https?:\/\/[^\s()<>]+)\)/g)) {
+    if (!origin || !isStudioUrl(match[2], origin)) continue;
+    if (match.index > last) parts.push({ text: source.slice(last, match.index) });
+    parts.push({ text: match[1], href: match[2] });
+    last = match.index + match[0].length;
+  }
+  if (last < source.length) parts.push({ text: source.slice(last) });
+  return parts;
+}
+
 export function isStudioUrl(url, origin) {
   try {
     const parsed = new URL(url);

@@ -5,33 +5,39 @@ import { LoadingPulse } from "./components/LoadingPulse";
 import { Button } from "./components/ui/button";
 import { TableTitle, TableTitleText } from "./components/ui/table";
 
-export function SignalResults({ loading, error, refresh, empty, children }: {
+export function SignalResults({ loading, error, refresh, empty, emptyAction, children }: {
   loading: boolean;
   error: string;
   refresh: () => void;
-  empty?: string;
+  empty?: ReactNode;
+  emptyAction?: { label: string; onClick: () => void };
   children?: ReactNode;
 }) {
   return <div className="signals-results" aria-busy={loading}>
     {error && <EmptyList role="alert" message={error} action={{ label: "Retry", onClick: refresh }} />}
     {loading && <LoadingPulse label="Loading…" />}
-    {empty && !loading && !error && <EmptyList message={empty} />}
+    {empty && !loading && !error && <EmptyList message={empty} action={emptyAction} />}
     {children}
   </div>;
 }
 
-export function SignalMore({ hasMore, loadingMore, moreError, next }: {
+export function SignalMore({ hasMore, loadingMore, moreError, next, inlineError }: {
   hasMore: boolean;
   loadingMore: boolean;
   moreError: string;
   next: () => Promise<void>;
+  inlineError?: boolean;
 }) {
   if (!hasMore) return null;
-  return <div className="signal-more">
-    <Button size="sm" variant="outline" disabled={loadingMore} onClick={() => void next()}>
-      <BusyLabel busy={loadingMore} busyLabel="Loading…">{moreError ? "Retry" : "Load more"}</BusyLabel>
-    </Button>
-  </div>;
+  return <>
+    {inlineError && moreError && <EmptyList role="alert" message={moreError} />}
+    <div className="signal-more">
+      <Button size="sm" variant="outline" disabled={loadingMore} focusableWhenDisabled={inlineError}
+        onClick={() => void next()}>
+        <BusyLabel busy={loadingMore} busyLabel="Loading…">{moreError ? "Retry" : "Load more"}</BusyLabel>
+      </Button>
+    </div>
+  </>;
 }
 
 export function SignalRowTitle({ title, displayTitle = title, detail, selected, onOpen, mobile }: {

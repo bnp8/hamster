@@ -1,7 +1,8 @@
 import { post, request } from './api';
 import type { ProviderConnection, ProviderScope } from './provider-connections';
 
-export type ModelRole = 'system' | 'discovery' | 'delivery' | 'decisions';
+/** The jobs Settings chooses a model for. A thread's delivery runs on the Discovery model. */
+export type ModelRole = 'system' | 'discovery' | 'decisions';
 export type ModelDefault = { role: ModelRole; scope: ProviderScope; connectionId: string; modelId: string };
 export type EffectiveModel = { provider: string; modelId: string; source: ProviderScope | 'installation' };
 /** A connected provider that cannot serve Studio's agent; `category` comes from the provider library. */
@@ -10,6 +11,10 @@ export type ModelSettingsConnection = ProviderConnection & { usable: boolean; un
 /** What the Decisions job offers: the platform choice, the instance connections that can serve a decision model, and the models. */
 export type DecisionOptions = { platformConnectionId: string; connections: (ModelSettingsConnection & { billed?: boolean })[]; models: { id: string; name: string; libraryId: string }[] };
 export type ModelSettings = { defaults: ModelDefault[]; decisions: DecisionOptions; connections: ModelSettingsConnection[]; unusable: UnusableConnection[]; canManageInstance: boolean; installationDefault: (EffectiveModel & { source: 'installation' }) | null;
+  /** The server's own answer to whether an ask to Chief would be accepted; false means it is refused for want of a model. */
+  chiefHasModel?: boolean;
+  /** Active administrators in a shared organization who can choose Chief's model, populated for non-admins when Chief has no model. */
+  administrators?: string[];
   reasoning: ReasoningSetting[]; reasoningOptions: Record<ProviderScope, ReasoningOptions>;
   /** The member's preferred coding agent; null is automatic. */
   codingAgent: CodingAgent | null };

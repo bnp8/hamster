@@ -10,6 +10,143 @@ struct Credentials {
     revoke: Option<sqlx::PgPool>,
     delay: bool,
 }
+
+struct EndpointCredential;
+#[async_trait::async_trait]
+impl Source for EndpointCredential {
+    async fn resolve(
+        &self,
+        _: &str,
+        _: &str,
+        keys: &[String],
+        _: u64,
+    ) -> Result<std::collections::HashMap<String, ProviderCredentialValue>, tonic::Status> {
+        assert_eq!(keys, &["OPENAI_API_KEY"]);
+        Ok([(
+            "OPENAI_API_KEY".into(),
+            ProviderCredentialValue {
+                value: "endpoint-fixture-key".into(),
+                expiration_time: None,
+            },
+        )]
+        .into())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn postgres_instance_endpoint_claim_is_capability_gated_and_uses_current_connection()
+-> anyhow::Result<()> {
+    let scratch = studio_db::test_util::TestSchema::create("endpoint_claim", 8).await?;
+    let result = endpoint_claim(scratch.pool()).await;
+    scratch.drop().await?;
+    result
+}
+
+async fn endpoint_claim(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    use axum::http::StatusCode;
+    let claims = Claims::new(pool.clone()).await?;
+    // The same registry selection machinery must authorize instance endpoints.
+    sqlx::query("UPDATE provider_connections SET library_id='openai-compatible',slot='openai',scope='instance',owner_user_id=NULL,public_config=$2 WHERE id=$1")
+        .bind(claims.provider).bind(json!({"endpoint":"https://models.example/v1","transport":"chat","models":"fixture-model"})).execute(&pool).await?;
+    sqlx::query("UPDATE provider_model_defaults SET scope='instance',owner_user_id=NULL,model_id='fixture-model' WHERE connection_id=$1")
+        .bind(claims.provider).execute(&pool).await?;
+    *credentials::TEST_SOURCE.lock().unwrap() = Some(std::sync::Arc::new(EndpointCredential));
+    unsafe {
+        std::env::set_var("STUDIO_OPENAI_COMPATIBLE_ENDPOINTS", "1");
+        std::env::remove_var("STUDIO_VERTEX_BROKER_URL");
+    }
+    // No broker advertisement: a connection never appears merely because rollout is set.
+    assert!(!endpoints::available().await);
+    let actor: Uuid = serde_json::from_value(claims.scope["actorId"].clone())?;
+    assert!(
+        settings_for(&claims.state, actor, true).await?["connections"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let broker = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().route("/capabilities", axum::routing::post(|| async {
+            axum::Json(json!({"openaiCompatible":{"transports":["chat","responses"],"publicAddressesOnly":true}}))
+        }))).await.unwrap();
+    });
+    unsafe {
+        std::env::set_var("STUDIO_VERTEX_BROKER_URL", origin);
+    }
+    assert!(endpoints::available().await);
+    save_default(
+        &claims.state,
+        actor,
+        true,
+        Save {
+            scope: "instance".into(),
+            role: "system".into(),
+            connection_id: Some(claims.provider),
+            model_id: Some("fixture-model".into()),
+        },
+    )
+    .await?;
+    assert_eq!(
+        settings_for(&claims.state, actor, true).await?["connections"][0]["usable"],
+        true
+    );
+    assert_eq!(
+        catalog_for(&claims.state, actor, claims.provider).await?["models"][0]["id"],
+        "fixture-model"
+    );
+    for (transport, route) in [("chat", "openai.chat"), ("responses", "openai.responses")] {
+        sqlx::query("UPDATE provider_connections SET public_config=jsonb_set(public_config,'{transport}',$2::jsonb) WHERE id=$1")
+            .bind(claims.provider).bind(json!(transport)).execute(&pool).await?;
+        let request = json!({"scope":claims.scope,"hostedBroker":true,"callId":Uuid::new_v4(),"requestHash":if transport=="chat" {"a".repeat(64)}else{"c".repeat(64)},"provider":route,"modelId":"fixture-model","inputBytes":500,"requestedOutputTokens":100});
+        let receipt = budgets::try_execute(&claims.state, "budget.reserve", &request)
+            .await?
+            .unwrap();
+        assert!(receipt.get("provider_credential").is_none());
+        let mut claim = json!({"tenant_id":claims.tenant,"permit":receipt["callPermit"],"route":route,"model_id":"fixture-model","wire_sha256":"b".repeat(64),"input_bytes":600,"max_output_tokens":100});
+        let refused = http(
+            &claims.app,
+            "/internal/models/claim",
+            claim.clone(),
+            Some(BROKER_AUTHORITY),
+            "",
+            "",
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(!claims.claimed(&receipt).await?);
+        claim["endpoint_capable"] = json!(true);
+        let accepted = http(
+            &claims.app,
+            "/internal/models/claim",
+            claim.clone(),
+            Some(BROKER_AUTHORITY),
+            "",
+            "",
+        )
+        .await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let lease = body(accepted).await;
+        assert_eq!(lease["provider_endpoint"], "https://models.example/v1");
+        assert_eq!(lease["provider_credential"], "endpoint-fixture-key");
+        assert_eq!(
+            http(
+                &claims.app,
+                "/internal/models/claim",
+                claim,
+                Some(BROKER_AUTHORITY),
+                "",
+                ""
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    broker.abort();
+    Ok(())
+}
 #[async_trait::async_trait]
 impl Source for Credentials {
     async fn resolve(
@@ -74,7 +211,7 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
     let (provider, name) = personal_openrouter(&pool, registry_tenant, actor).await?;
     let (scoped, context) = crate::intelligence::budgets::scoped(&state, &scope).await?;
     let choice = selected(&scoped, &context).await?.unwrap();
-    assert_eq!(choice.provider, "openrouter");
+    assert_eq!(choice.provider, ModelProvider::OpenRouter);
     assert_eq!(choice.model_id, "particle-ai/particle-1");
     let (shared, shared_context) =
         crate::intelligence::budgets::scoped(&state, &shared_scope).await?;
@@ -119,6 +256,15 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
         selected(&scoped, &context).await?.unwrap().connection_id,
         provider,
         "personal Chief keeps the personal default ahead of the instance fallback"
+    );
+    // A teammate's turn in the same Chief conversation runs on their own choice: here the
+    // instance's, never the starter's personal provider.
+    let mut teammate = context.clone();
+    teammate.actor_id = Uuid::new_v4();
+    assert_eq!(
+        selected(&scoped, &teammate).await?.unwrap().connection_id,
+        instance,
+        "a participant's turn never uses the starter's personal provider"
     );
     let request = json!({"scope":scope,"hostedBroker":true,"callId":Uuid::new_v4(),
         "requestHash":"a".repeat(64),"provider":"openrouter.chat","modelId":"particle-ai/particle-1",
@@ -483,8 +629,7 @@ async fn postgres_cancelled_openrouter_call_leaves_room_for_the_next_call() -> a
 
 // #443's incident for a personal OpenRouter call: a call that was claimed and then
 // reported cancelled keeps its reservation until its deadline, and the next calls in the
-// same conversation are still admitted. Run where the Vertex rule binds (100 tokens) and
-// where a third of the window binds (50 tokens).
+// same conversation are admitted with the same reservation, past the hourly 64 KiB.
 async fn cancelled_openrouter_call(pool: sqlx::PgPool) -> anyhow::Result<()> {
     studio_db::migrate(&pool).await?;
     let mut cfg = crate::model_access::smoke::config();
@@ -497,15 +642,8 @@ async fn cancelled_openrouter_call(pool: sqlx::PgPool) -> anyhow::Result<()> {
     let actor: Uuid = serde_json::from_value(session["user"]["id"].clone())?;
     let org: Uuid = serde_json::from_value(session["organizations"][0]["id"].clone())?;
     let (provider, _) = personal_openrouter(&pool, registry_tenant, actor).await?;
-    // (requested tokens, each of the first two reservations, the third reservation)
-    for (tokens, each, third) in [
-        // The Vertex rule (16 KiB + 100 x 64 = 22,784) is more than a third of the 64 KiB
-        // window (21,845), so each call reserves the Vertex rule and two fit in full.
-        (100, 22_784, 65_536 - 2 * 22_784),
-        // A third of the window (21,845) is between the Vertex rule (19,584) and the
-        // framed need (16 KiB + 50 x 1024 = 67,584), so three calls fit in full.
-        (50, 21_845, 21_845),
-    ] {
+    // What each call's tokens can produce: 16 KiB and 1,024 bytes a token.
+    for (tokens, each) in [(100, 118_784), (50, 67_584)] {
         let scope = conversation(&state, actor, org).await?;
         sqlx::query("UPDATE agent_conversations SET thread_id=NULL WHERE id=$1")
             .bind(serde_json::from_value::<Uuid>(
@@ -531,14 +669,8 @@ async fn cancelled_openrouter_call(pool: sqlx::PgPool) -> anyhow::Result<()> {
             axum::http::StatusCode::OK
         );
         let (_, _, second) = reserve_and_claim(&state, &pool, &scope, tokens).await?;
-        // The cancelled call still holds its whole reservation, not the 1,000 bytes it
-        // relayed, so the third call gets only what the first two left.
         let (_, _, last) = reserve_and_claim(&state, &pool, &scope, tokens).await?;
-        assert_eq!(
-            [first, second, last],
-            [each, each, third],
-            "{tokens} tokens"
-        );
+        assert_eq!([first, second, last], [each, each, each], "{tokens} tokens");
     }
     Ok(())
 }
@@ -631,8 +763,7 @@ async fn postgres_direct_admission_counts_a_window_as_the_hosted_path_does() -> 
 }
 
 // One conversation window, two admissions: four hosted calls that the broker settled
-// `failed` with no output byte use none of its four calls, so a direct-provider call is
-// still admitted, and both paths then count the same one call.
+// `failed` with no output byte count nothing, and both paths then count the same one call.
 async fn direct_after_free_failures(pool: sqlx::PgPool) -> anyhow::Result<()> {
     studio_db::migrate(&pool).await?;
     let cfg = crate::model_access::smoke::config();
@@ -902,6 +1033,9 @@ async fn claim_after_slow_export(pool: sqlx::PgPool) -> anyhow::Result<()> {
     let claims = Claims::new(pool.clone()).await?;
     claims.export(true);
     let first = claims.reserve().await?;
+    // The agent names a failure of this call as the person's own, not the team's.
+    assert_eq!(first["personalConnection"], true);
+    assert_eq!(first["personalModel"], true);
     assert_eq!(
         claims.claim(&first).await.0,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1083,4 +1217,138 @@ async fn export(
     let (_, context) =
         crate::intelligence::budgets::scoped(state, &row.get::<Value, _>("scope")).await?;
     credentials::from_source(state, &context, row, source, lifetime).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn postgres_hosted_source_exports_current_key_to_broker() -> anyhow::Result<()> {
+    let scratch = studio_db::test_util::TestSchema::create("hosted_credential_source", 8).await?;
+    let result = hosted_source_claim(scratch.pool()).await;
+    scratch.drop().await?;
+    result
+}
+
+async fn hosted_source_claim(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    use axum::http::StatusCode;
+    let claims = Claims::new(pool.clone()).await?;
+    let holder = system_sandbox_access::test_util::ProviderHolder::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let router = holder.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    sqlx::query("UPDATE provider_connections SET tenant_id='tenant' WHERE id=$1")
+        .bind(claims.provider)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE provider_model_defaults SET tenant_id='tenant' WHERE connection_id=$1")
+        .bind(claims.provider)
+        .execute(&pool)
+        .await?;
+    *credentials::TEST_SOURCE.lock().unwrap() = None;
+    unsafe {
+        std::env::remove_var("STUDIO_PROVIDER_CREDENTIALS_CONFIG");
+        std::env::set_var("STUDIO_PROVIDER_CREDENTIALS_SOURCE", "sandbox-access");
+        std::env::set_var("STUDIO_SANDBOX_ACCESS_URL", origin);
+        std::env::set_var("STUDIO_SANDBOX_ACCESS_TENANT", "tenant");
+        std::env::set_var("SYSTEM_SERVICE_IDENTITY_FILE", holder.identity_file());
+    }
+    assert!(credential_source::available());
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_url = format!("http://{}/api/v1/chat/completions", upstream.local_addr()?);
+    let upstream_app = axum::Router::new().route("/api/v1/chat/completions", axum::routing::post(|headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+        let key = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default();
+        assert!(matches!(key, "Bearer local-test-key-first" | "Bearer local-test-key-rotated"));
+        assert_eq!(body["model"], "particle-ai/particle-1");
+        ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], "data: {\"choices\":[{\"delta\":{\"content\":\"Local provider reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    }));
+    let upstream_server =
+        tokio::spawn(async move { axum::serve(upstream, upstream_app).await.unwrap() });
+    for library in ["openrouter", "openai", "anthropic"] {
+        assert!(selection::hosted_provider_unusable_reason(library)?.is_none());
+    }
+    for (index, key) in ["local-test-key-first", "local-test-key-rotated"]
+        .into_iter()
+        .enumerate()
+    {
+        holder.save(&claims.name, "OPENROUTER_API_KEY", key).await;
+        let receipt = claims.reserve().await?;
+        assert!(receipt.get("provider_credential").is_none());
+        let started = std::time::Instant::now();
+        let (status, lease) = claims.claim(&receipt).await;
+        assert_eq!(status, StatusCode::OK, "claim refused: {status}");
+        assert_eq!(lease["provider_credential"], key);
+        // The host receives the lease key; the sandbox's permit above contains none.
+        // Exercise the provider request against a local OpenRouter-shaped endpoint.
+        // This is a transport stub, not a real OpenRouter/Chief qualification.
+        let reply = reqwest::Client::new().post(&upstream_url)
+            .bearer_auth(lease["provider_credential"].as_str().unwrap())
+            .json(&json!({"model":"particle-ai/particle-1","messages":[{"role":"user","content":"Reply"}],"stream":true}))
+            .send().await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(reply.text().await?.contains("Local provider reply"));
+        println!(
+            "local OpenRouter-shaped stub: authenticated request and streamed reply verified; no live provider called"
+        );
+        assert_eq!(
+            super::saved_openrouter::export_named("tenant", &claims.name)
+                .await?
+                .as_str(),
+            key
+        );
+        println!(
+            "hosted Studio -> authenticated Access -> primary gateway -> broker claim: round={index}, status={status}, elapsed_ms={:.3}, current key verified (value omitted)",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        let completed = http(&claims.app, "/internal/models/complete", json!({
+            "tenant_id":claims.tenant,"call_id":lease["call_id"],"lease_id":lease["lease_id"],
+            "connection_id":claims.provider,"connection_revision":1,"outcome":"completed","output_bytes":12,"input_tokens":4,"output_tokens":2
+        }), Some(BROKER_AUTHORITY), "", "").await;
+        assert_eq!(completed.status(), StatusCode::OK);
+    }
+    // Compare the existing Standalone source with the new hosted source against the
+    // same gateway. Repeated resolution also proves that the transport carries no key cache.
+    for hosted in [false, true] {
+        unsafe {
+            std::env::set_var(
+                "STUDIO_PROVIDER_CREDENTIALS_CONFIG",
+                holder.primary_config(),
+            );
+            if hosted {
+                std::env::set_var("STUDIO_PROVIDER_CREDENTIALS_SOURCE", "sandbox-access");
+            } else {
+                std::env::remove_var("STUDIO_PROVIDER_CREDENTIALS_SOURCE");
+            }
+        }
+        let mut timings = Vec::new();
+        for _ in 0..20 {
+            let started = std::time::Instant::now();
+            assert_eq!(
+                super::saved_openrouter::export_named("tenant", &claims.name)
+                    .await?
+                    .as_str(),
+                "local-test-key-rotated"
+            );
+            timings.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        timings.sort_by(f64::total_cmp);
+        println!(
+            "credential source: {}, 20 resolutions, p50_ms={:.3}, p95_ms={:.3}; values omitted",
+            if hosted {
+                "hosted Access"
+            } else {
+                "Standalone Primary"
+            },
+            timings[10],
+            timings[18]
+        );
+    }
+    unsafe {
+        std::env::remove_var("STUDIO_PROVIDER_CREDENTIALS_SOURCE");
+        std::env::remove_var("STUDIO_PROVIDER_CREDENTIALS_CONFIG");
+        std::env::remove_var("STUDIO_SANDBOX_ACCESS_URL");
+    }
+    assert!(!credential_source::available());
+    upstream_server.abort();
+    server.abort();
+    Ok(())
 }

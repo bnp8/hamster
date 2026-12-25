@@ -46,7 +46,7 @@ async fn update(
 ) -> AppResult<Json<Value>> {
     let provider = admin(&state, &user, org, &provider).await?;
     let row = sqlx::query(
-        "SELECT id,app_id,client_id,client_reference,verification_reference,project_id,verified_at IS NOT NULL AS verified FROM chat_installs WHERE org_id=$1 AND provider=$2 AND revoked_at IS NULL AND app_id IS NOT NULL",
+        "SELECT id,app_id,client_id,client_reference,verification_reference,verified_at IS NOT NULL AS verified FROM chat_installs WHERE org_id=$1 AND provider=$2 AND revoked_at IS NULL AND app_id IS NOT NULL",
     )
     .bind(org)
     .bind(provider.as_str())
@@ -70,14 +70,23 @@ async fn update(
         .await?;
     let install: Uuid = row.get("id");
     if !added_permissions {
-        mark_current(
+        if mark_current(
             &state.pool,
             install,
             org,
             provider.as_str(),
             provider.app_version(),
         )
-        .await?;
+        .await?
+        {
+            super::slack::update_notice::settle_soon(
+                &state,
+                provider,
+                install,
+                provider.app_version(),
+                Some(user.user_id),
+            );
+        }
         tracing::info!(%org, %install, app = %app_id, "chat app updated");
         return Ok(Json(json!({ "authorizeUrl": null })));
     }
@@ -112,8 +121,8 @@ async fn update(
             client_id: &client_id,
             client_ref: &client_ref,
             verification_ref: verification_ref.as_deref(),
-            project: row.get("project_id"),
             verified: row.get("verified"),
+            initiated_by: Some(user.user_id),
         },
         &redirect,
     )
@@ -140,8 +149,8 @@ async fn mark_current(
     provider: &str,
     version: i64,
 ) -> AppResult<bool> {
-    Ok(sqlx::query(
-        "UPDATE chat_installs SET app_version=$2, updated_at=now() WHERE id=$1 AND NOT EXISTS (SELECT 1 FROM chat_setups WHERE org_id=$3 AND provider=$4 AND expires_at>now())",
+    let updated = sqlx::query(
+        "UPDATE chat_installs SET app_version=$2, update_notified_version=GREATEST(update_notified_version, $2), updated_at=now() WHERE id=$1 AND NOT EXISTS (SELECT 1 FROM chat_setups WHERE org_id=$3 AND provider=$4 AND expires_at>now())",
     )
     .bind(install)
     .bind(version)
@@ -150,7 +159,11 @@ async fn mark_current(
     .execute(pool)
     .await?
     .rows_affected()
-        == 1)
+        == 1;
+    if updated {
+        super::slack::invalidate_install_caches(install);
+    }
+    Ok(updated)
 }
 
 async fn copy_secret(from: Uuid, to: Uuid, reference: String) -> AppResult<String> {
@@ -175,6 +188,13 @@ mod tests {
             assert_eq!(version, 1);
             sqlx::query("DELETE FROM chat_setups").execute(&pool).await?;
             assert!(super::mark_current(&pool, install, org, "slack", 2).await?);
+            let notified: i64 = sqlx::query_scalar(
+                "SELECT update_notified_version FROM chat_installs WHERE id=$1",
+            )
+            .bind(install)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(notified, 2);
             Ok(())
         })
         .await

@@ -90,26 +90,30 @@ where
     PF: std::future::Future<Output = ()>,
 {
     let started = tokio::time::Instant::now();
-    let deadline = started + wait;
+    let settle_deadline = started + wait;
+    let confirm_deadline = started + wait.max(CHIEF_START_CONFIRM_MIN);
     let new_ask = operation == "chief.start" && chief::new_ask(arguments);
+    let confirm_timeout_error = || {
+        AppError::Unavailable(
+            concat!(
+                studio_core::product_name!(),
+                " could not confirm in time that Chief has the ask. \
+                 Send it again with the same key: it applies once."
+            )
+            .into(),
+        )
+    };
     // The first send and read have their own bounded retries, but nothing else bounds them:
-    // hold them to the call's deadline too. A retry with the same key applies once.
+    // hold them to the confirmation deadline (at least `CHIEF_START_CONFIRM_MIN` so short
+    // settle holds like Slack's `ASK_HOLD` still confirm delivery). A retry with the same key
+    // applies once.
     let mut first = if operation == "chief.start" {
         tokio::time::timeout_at(
-            deadline,
+            confirm_deadline,
             Box::pin(perform(state, guard, grant, operation, arguments)),
         )
         .await
-        .unwrap_or_else(|_| {
-            Err(AppError::Unavailable(
-                concat!(
-                    studio_core::product_name!(),
-                    " could not confirm in time that Chief has the ask. \
-                     Send it again with the same key: it applies once."
-                )
-                .into(),
-            ))
-        })
+        .unwrap_or_else(|_| Err(confirm_timeout_error()))
     } else {
         perform(state, guard, grant, operation, arguments).await
     };
@@ -120,32 +124,39 @@ where
             .as_ref()
             .is_err_and(crate::team_work::workspace::is_starting)
     {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = settle_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         report(started.elapsed(), Some("Chief is starting.".into())).await;
         tokio::time::sleep(remaining.min(std::time::Duration::from_secs(1))).await;
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= settle_deadline {
             break;
         }
         let guard = agent_access::operation_guard(state, grant.id).await?;
         let current = agent_access::active_grant(state, grant.id, grant.project_id).await?;
-        first = perform(state, guard, &current, operation, arguments).await;
+        first = tokio::time::timeout_at(
+            confirm_deadline,
+            Box::pin(perform(state, guard, &current, operation, arguments)),
+        )
+        .await
+        .unwrap_or_else(|_| Err(confirm_timeout_error()));
     }
     // A new ask the workspace refused at every try while starting is kept, not dropped:
     // Studio's Chief message dispatcher sends it once the route is up. One it did not
     // queue keeps its refusal.
     if new_ask
-        && first.as_ref().is_err_and(|error| {
-            matches!(error, AppError::Unavailable(_))
-                && crate::team_work::workspace::is_starting(error)
-        })
+        && let Err(refused) = &first
+        && matches!(refused, AppError::Unavailable(_))
+        && crate::team_work::workspace::is_starting(refused)
     {
         let guard = agent_access::operation_guard(state, grant.id).await?;
         let current = agent_access::active_grant(state, grant.id, grant.project_id).await?;
         let scoped = scoped_state(state, &current);
-        if let Some(queued) = chief::queue(&scoped, &current, arguments).await.transpose() {
+        if let Some(queued) = chief::queue(&scoped, &current, arguments, refused)
+            .await
+            .transpose()
+        {
             first = queued;
             agent_access::audit_operation(&scoped, &current, operation, arguments, first.is_ok())
                 .await?;
@@ -154,6 +165,7 @@ where
     }
     let first = first?;
     if wait.is_zero()
+        || tokio::time::Instant::now() >= settle_deadline
         || !holds(operation, arguments)
         || first["status"] != "working"
         || first["teammateAsk"] == true
@@ -171,7 +183,7 @@ where
         let conversation = super::conversations::load(&scoped, grant.actor_id, id, "read").await?;
         super::conversations::transcripts::Live::open(&scoped, &conversation, grant.actor_id).await
     };
-    let live = match tokio::time::timeout_at(deadline, open).await {
+    let live = match tokio::time::timeout_at(settle_deadline, open).await {
         Ok(Ok(Some(live))) => tokio::sync::Mutex::new(live),
         Ok(Ok(None)) | Err(_) => return Ok(follow(state, grant, first).await),
         Ok(Err(error)) => {
@@ -187,13 +199,13 @@ where
     };
     let next = || async {
         use super::conversations::transcripts::Read;
-        Ok(match live.lock().await.next(deadline).await? {
+        Ok(match live.lock().await.next(settle_deadline).await? {
             Read::Events(events) => chief::signal(&events),
             Read::Quiet => chief::Signal::Quiet,
             Read::Lost => chief::Signal::Lost,
         })
     };
-    let settled = chief::settle(first, deadline, next, &reread, |activity| {
+    let settled = chief::settle(first, settle_deadline, next, &reread, |activity| {
         report(started.elapsed(), activity)
     })
     .await;
@@ -208,6 +220,10 @@ where
     };
     Ok(follow(state, grant, settled).await)
 }
+
+/// Minimum budget for `chief.start` delivery confirmation, decoupled from the settle hold `wait`
+/// so short holds (such as Slack's `ASK_HOLD`) still confirm delivery to Chief.
+const CHIEF_START_CONFIRM_MIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Longest the last progress read before a held call returns may take.
 const FRESH_READ: std::time::Duration = std::time::Duration::from_secs(3);
@@ -235,7 +251,7 @@ fn holds(operation: &str, arguments: &Value) -> bool {
 }
 
 /// The application state an operation runs under: authorization scoped to the grant's project.
-fn scoped_state(state: &AppState, grant: &Grant) -> AppState {
+pub(crate) fn scoped_state(state: &AppState, grant: &Grant) -> AppState {
     AppState {
         authz: std::sync::Arc::new(state.authz.within_project(
             grant.org_id,
@@ -295,10 +311,8 @@ fn matches_words(item: &Value, words: &[String]) -> bool {
     words.iter().all(|word| text.contains(word.as_str()))
 }
 
-fn select_threads(threads: Value, args: &Value) -> Value {
-    let Value::Array(items) = threads else {
-        return threads;
-    };
+/// Whether a listed thread passes `q` and `state`, as `select_threads` keeps it.
+fn keeps_thread(item: &Value, args: &Value) -> bool {
     let words: Vec<String> = args["q"]
         .as_str()
         .map(|q| q.split_whitespace().map(str::to_lowercase).collect())
@@ -312,6 +326,17 @@ fn select_threads(threads: Value, args: &Value) -> Value {
     });
     // Closed (a stopped delivery included) is its own state, not Done.
     let closed = |item: &Value| item["teamWork"]["attention"]["status"]["key"] == "closed";
+    wanted.is_none_or(|state| match state {
+        "Closed" => closed(item),
+        "Done" => item["state"] == state && !closed(item),
+        _ => item["state"] == state,
+    }) && matches_words(item, &words)
+}
+
+fn select_threads(threads: Value, args: &Value) -> Value {
+    let Value::Array(items) = threads else {
+        return threads;
+    };
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
     let limit = args["limit"]
         .as_u64()
@@ -319,14 +344,7 @@ fn select_threads(threads: Value, args: &Value) -> Value {
     Value::Array(
         items
             .into_iter()
-            .filter(|item| {
-                wanted.is_none_or(|state| match state {
-                    "Closed" => closed(item),
-                    "Done" => item["state"] == state && !closed(item),
-                    _ => item["state"] == state,
-                })
-            })
-            .filter(|item| matches_words(item, &words))
+            .filter(|item| keeps_thread(item, args))
             .skip(offset)
             .take(limit)
             .map(with_new_work)
@@ -425,6 +443,7 @@ async fn execute_observed(
     args: &Value,
 ) -> AppResult<Value> {
     match operation {
+        crate::system_mcp::decision_documents::READ => crate::system_mcp::decision_documents::read(state, grant, args).await,
         "collaboration.decisions" => decisions::read(state, grant, args).await,
         "collaboration.feature" => features::read(state, grant, args).await,
         "team.start" | "team.get" | "team.answer" | "team.message" | "team.retry" | "team.stop" => {
@@ -440,6 +459,7 @@ async fn execute_observed(
         | "knowledge.accepted"
         | "knowledge.search"
         | "knowledge.list"
+        | "knowledge.lesson_index"
         | "knowledge.neighbors"
         | "knowledge.context"
         | "vocabulary.glossary"
@@ -473,6 +493,9 @@ async fn execute_observed(
         | "messages.respond" => crate::team_messages::execute(state, grant, operation, args).await,
         operation if crate::thread_conversation::operations::OPERATIONS.contains(&operation) => {
             Box::pin(crate::thread_conversation::operations::execute(state, grant, operation, args)).await
+        }
+        "threads.holds" | "threads.holds.place" | "threads.holds.renew" | "threads.holds.lift" => {
+            crate::managed_releases::thread_holds::execute(state, grant, operation, args).await
         }
         "help.get" => crate::system_mcp::events::settings::help(state, grant).await,
         "webhook.get" | "webhook.save" | "webhook.remove" | "notifications.get"
@@ -543,22 +566,39 @@ async fn execute_observed(
                 .as_str()
                 .map(|q| q.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>())
                 .filter(|words| !words.is_empty());
+            // With a `limit`, reading stops once `offset + limit` threads pass the filters:
+            // `select_threads` keeps only the first `offset + limit` of them, so later pages
+            // cannot change the answer. Without filters the first page is only that long.
+            // Without a `limit` every page is read as before.
+            let wanted = args["limit"].as_u64().map(|limit| {
+                (args["offset"].as_u64().unwrap_or(0)).saturating_add(limit) as usize
+            });
+            let first = match wanted {
+                Some(wanted) if !every => {
+                    (wanted.min(workspace::MAX_PAGE as usize) as i64).max(1)
+                }
+                _ => workspace::MAX_PAGE,
+            };
             let mut threads = Vec::new();
             let mut cursor: Option<String> = None;
             loop {
+                let size = if cursor.is_none() { first } else { workspace::MAX_PAGE };
                 let (page, next) = workspace::list_matching_page(
                     state,
                     grant.actor_id,
                     Some(grant.org_id),
                     Some(grant.project_id),
                     cursor.as_deref(),
-                    workspace::MAX_PAGE,
+                    size,
                     words.as_deref(),
                 )
                 .await?;
                 threads.extend(page);
+                let enough = wanted.is_some_and(|wanted| {
+                    threads.iter().filter(|item| keeps_thread(item, args)).count() >= wanted
+                });
                 match next {
-                    Some(next) if every => cursor = Some(next),
+                    Some(next) if every && !enough => cursor = Some(next),
                     _ => break,
                 }
             }
@@ -597,6 +637,24 @@ async fn execute_observed(
                 "use": "decisions and method bind the work. lessons are what earlier work learned that matches this thread, best match first: they apply without an accept; know each one and apply it where it fits. The strongest come with their text; a lesson with full false comes with one line: read it when it fits. Name each lesson you applied on the change's \"Lessons applied:\" line by the first 8 characters of its fileId. vocabulary names the words to use.",
             }))
         }
+        // Records lessons injected by local session hooks and post-trigger recoveries on a thread.
+        "threads.lesson_uses" => {
+            let thread = target(state, grant, args, "threadId").await?;
+            let body = args["body"].as_str().unwrap_or_default();
+            let records = crate::knowledge_files::lesson_uses::TriggerRecord::parse_local_body(body)?;
+            let recorded = crate::knowledge_files::lesson_uses::record_triggers(
+                state,
+                thread,
+                Some(grant.actor_id),
+                &records,
+                true,
+            )
+            .await?;
+            Ok(json!({
+                "threadId": thread,
+                "recorded": recorded,
+            }))
+        }
         // A member joins a thread they can read from a local session (`workspace/join.rs`).
         "threads.join" => {
             let thread = target(state, grant, args, "threadId").await?;
@@ -606,6 +664,8 @@ async fn execute_observed(
                     session.insert(key.into(), value.clone());
                 }
             }
+            // The member's own comments on the thread reach this connection while it is live.
+            session.insert("connection".into(), json!(grant.id));
             workspace::execute_command(
                 state,
                 grant.actor_id,
@@ -629,6 +689,19 @@ async fn execute_observed(
                 thread,
             ))
             .await;
+            // A session that joins inside another active thread's scope links the two threads
+            // and reads the other's progress, help and holds (`workspace/scope.rs`).
+            if let Some(scope) = workspace::scope::on_join(
+                state,
+                grant.actor_id,
+                grant.org_id,
+                thread,
+                args["repository"].as_str(),
+            )
+            .await
+            {
+                joined["scope"] = scope;
+            }
             Ok(joined)
         }
         // The overlap check on demand, before a thread is opened or joined.
@@ -717,8 +790,9 @@ async fn execute_observed(
         )),
         "threads.command" => {
             let thread = target(state, grant, args, "threadId").await?;
-            let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let mut payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
             command_scope(state, grant, &payload).await?;
+            workspace::from_agent(text(args, "action")?, &mut payload, Some(grant.id));
             let expected_version = args
                 .get("expectedVersion")
                 .filter(|v| !v.is_null())
@@ -774,22 +848,72 @@ async fn execute_observed(
             )
             .await
         }
+        "changes.get" => {
+            let change_id = text(args, "changeId")?.to_owned();
+            Box::pin(crate::source::change_as_member(state, grant, &change_id)).await
+        }
+        "changes.approve" => {
+            let change_id = text(args, "changeId")?.to_owned();
+            let head_sha = text(args, "headSha")?.to_owned();
+            let op_key = text(args, "operationId")?;
+            let operation =
+                crate::system_mcp::change_operation("changes.approve", grant, op_key);
+            let base_sha = args
+                .get("baseSha")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let merge_method = args
+                .get("mergeMethod")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Box::pin(crate::source::approve_as_member(
+                state,
+                grant,
+                &change_id,
+                head_sha,
+                base_sha,
+                merge_method,
+                operation,
+            ))
+            .await
+        }
+        "changes.reject" => {
+            let change_id = text(args, "changeId")?.to_owned();
+            let head_sha = text(args, "headSha")?.to_owned();
+            let op_key = text(args, "operationId")?;
+            let operation =
+                crate::system_mcp::change_operation("changes.reject", grant, op_key);
+            Box::pin(crate::source::reject_as_member(
+                state, grant, &change_id, head_sha, operation,
+            ))
+            .await
+        }
         _ => Err(AppError::Invalid("Unsupported agent operation.".into())),
     }
 }
 
 mod chief;
+pub(crate) use chief::activity_for as tool_activity;
 #[cfg(test)]
-pub(crate) use chief::observed_threads;
+pub(crate) use chief::followed;
+#[cfg(test)]
+pub(crate) use chief::{created_media as chief_created_media, observed_threads};
 pub(crate) mod decisions;
 pub(crate) mod features;
+pub(crate) mod progress;
 #[cfg(test)]
 pub(crate) use chief::studio_ask;
 pub(crate) use chief::{
-    ASK_WAIT, LOST_AFTER, NOT_DELIVERED, NOT_SENT, SILENT_AFTER, UNCONFIRMED,
-    creation_operation as ask_creation_operation, invocation as discovery_invocation, keep_alive,
-    sweep_discovery,
+    ASK_WAIT, LOST_AFTER, NOT_DELIVERED, NOT_SENT, SILENT_AFTER, UNCONFIRMED, cancel_ask,
+    creation_operation as ask_creation_operation, invocation as discovery_invocation,
+    offered_setup, sweep_discovery,
 };
+#[cfg(test)]
+pub(crate) use chief::{Continuing, ContinuingTimesForTest};
 #[cfg(test)]
 mod held_ask_smoke;
 #[cfg(test)]

@@ -52,7 +52,8 @@ pub enum Harness {
     Claude,
     Codex,
     Cursor,
-    /// The built-in coding session (`native_coding`): the hosted model, no subscription.
+    /// The built-in coding session (`native_coding`): the installation's own model (hosted,
+    /// or a connected provider's), no subscription.
     Native,
 }
 
@@ -89,6 +90,9 @@ pub enum Input {
 /// context, so a session of twenty minutes costs four calls at this limit and ten at 120 s.
 const INSPECT_WAIT_MAX_SECS: u64 = 300;
 
+/// The largest task or message one turn of a session takes.
+const TASK_MAX_BYTES: usize = 32_000;
+
 /// An inspect's wait: none by default, at most `INSPECT_WAIT_MAX_SECS`.
 fn inspect_wait(seconds: Option<u64>) -> std::time::Duration {
     std::time::Duration::from_secs(seconds.unwrap_or(0).min(INSPECT_WAIT_MAX_SECS))
@@ -104,9 +108,9 @@ fn inspect_wait(seconds: Option<u64>) -> std::time::Duration {
 pub fn tool_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["action","attempt_id"],"properties":{
         "action":{"type":"string","enum":["inspect","cancel"]},
-        "operation_id":{"type":"string","description":"Required for cancel: a stable ID; retry an uncertain result with the same ID."},
+        "operation_id":{"type":"string","description":"Required for cancel, and only for it: a stable ID; retry an uncertain result with the same ID."},
         "attempt_id":{"type":"string","description":"The attemptId a delivery_run result named."},
-        "wait_seconds":{"type":"integer","minimum":0,"maximum":INSPECT_WAIT_MAX_SECS,"description":"For inspect: wait up to this many seconds while the session runs, returning as soon as it stops. Omit to return at once."}
+        "wait_seconds":{"type":"integer","minimum":0,"maximum":INSPECT_WAIT_MAX_SECS,"description":"Only for inspect: wait up to this many seconds while the session runs, returning as soon as it stops. Omit to return at once."}
     }})
 }
 
@@ -380,6 +384,9 @@ pub struct Supervisor {
     /// The broker scope of the turn that starts or steers a session, which a built-in
     /// coding session reserves its model calls in (`StudioClient::for_coding_session`).
     scope: Option<Value>,
+    /// For a built-in coding session, the model it runs on (`coding_model::read`). For a
+    /// subscription, the thread's model, of which only the web search setting is read.
+    model: Option<Value>,
 }
 
 impl Supervisor {
@@ -392,6 +399,7 @@ impl Supervisor {
             app: sandbox_dirs().1,
             generation: binding.generation,
             scope: None,
+            model: None,
         })
     }
 
@@ -402,6 +410,7 @@ impl Supervisor {
             app: app.into(),
             generation,
             scope: None,
+            model: None,
         }
     }
 
@@ -575,13 +584,46 @@ impl Supervisor {
                     "--verbose",
                     "--dangerously-skip-permissions",
                 ]);
+                command.args([
+                    "--mcp-config",
+                    &serde_json::json!({"mcpServers":{"hamster-web":{
+                        "command":"/usr/local/bin/system-agent", "args":["web-tools"]
+                    }}})
+                    .to_string(),
+                ]);
+                command.args([
+                    "--disallowedTools",
+                    if self.model.as_ref().is_some_and(|m| m["webSearch"] == true) {
+                        "WebFetch"
+                    } else {
+                        "WebSearch,WebFetch"
+                    },
+                ]);
                 let session = session.context("Claude sessions need a native ID")?;
                 command.args([if resume { "--resume" } else { "--session-id" }, session]);
             }
             Harness::Codex => {
                 command = tokio::process::Command::new("/usr/local/bin/system-agent");
-                command.args(["coding-exec", "codex"]);
+                command.args([
+                    "coding-exec",
+                    "codex",
+                    "-c",
+                    "mcp_servers.hamster-web.command=\"/usr/local/bin/system-agent\"",
+                    "-c",
+                    "mcp_servers.hamster-web.args=[\"web-tools\"]",
+                    "-c",
+                    if self.model.as_ref().is_some_and(|m| m["webSearch"] == true) {
+                        "web_search=\"live\""
+                    } else {
+                        "web_search=\"disabled\""
+                    },
+                ]);
                 command.arg("exec");
+                if lesson_hooks_available() {
+                    // Codex runs only hooks it has persisted trust for, and the coding home is
+                    // new each session; the lesson hooks are System's own, written below.
+                    command.arg("--dangerously-bypass-hook-trust");
+                }
                 if resume {
                     command.args([
                         "resume",
@@ -630,11 +672,15 @@ impl Supervisor {
                 if let Some(scope) = &self.scope {
                     command.args(["--scope", &scope.to_string()]);
                 }
+                if let Some(model) = &self.model {
+                    command.args(["--model", &model.to_string()]);
+                }
                 command.arg("--").arg(text);
             }
         }
         let home = self.root.join("home");
         std::fs::create_dir_all(&home)?;
+        install_lesson_hooks(harness, &home, &self.root.join("codex-home"));
         command
             .current_dir(&self.app)
             .env_clear()
@@ -683,6 +729,12 @@ impl Supervisor {
         command.envs(subscription_env(harness, snapshot)?);
         if harness == Harness::Native {
             command.envs(native_env(std::env::vars()));
+            if native_route() != crate::native_coding::Route::Relay {
+                command.envs(session_key(
+                    self.model.as_ref(),
+                    crate::provider_environment::var,
+                )?);
+            }
         }
         command.envs(trace.iter().map(|(key, value)| (key, value)));
         Ok(command)
@@ -757,6 +809,7 @@ impl Supervisor {
                     app,
                     generation,
                     scope: None,
+                    model: None,
                 };
                 match supervisor.lock() {
                     Ok(_guard) => {
@@ -784,9 +837,13 @@ impl Supervisor {
         harness: Harness,
         prompt: &str,
     ) -> anyhow::Result<Value> {
+        ensure!(!prompt.trim().is_empty(), "The coding task is empty.");
         ensure!(
-            !prompt.trim().is_empty() && prompt.len() <= 32_000,
-            "Provide a bounded coding task"
+            prompt.len() <= TASK_MAX_BYTES,
+            "Nothing started: the coding task is {} bytes and at most {TASK_MAX_BYTES} fit. \
+             Call again with a shorter message that names documents and files instead of \
+             copying them.",
+            prompt.len()
         );
         ensure!(
             self.app.is_dir(),
@@ -838,7 +895,7 @@ impl Supervisor {
         message: &str,
     ) -> anyhow::Result<Value> {
         ensure!(
-            !message.trim().is_empty() && message.len() <= 32_000,
+            !message.trim().is_empty() && message.len() <= TASK_MAX_BYTES,
             "Provide a bounded steer"
         );
         let guard = self.lock()?;
@@ -1010,7 +1067,12 @@ impl Supervisor {
             "cancelled"
         } else if turn.cancel_outcome.is_some() {
             "cancel_failed"
-        } else if turn.generation != self.generation && turn.exit_code.is_none() {
+        } else if turn.generation != self.generation
+            && turn.exit_code.is_none()
+            // A sandbox stop sends SIGTERM and the agent may still record it: the session was
+            // well. Any other signal, the out-of-memory killer's for one, ended it by itself.
+            && turn.exit_signal.is_none_or(|signal| signal == libc::SIGTERM)
+        {
             "interrupted"
         } else if summary.error
             || turn.exit_code.is_some_and(|c| c != 0)
@@ -1341,6 +1403,76 @@ fn summarize(path: &Path) -> anyhow::Result<Summary> {
     Ok(summary)
 }
 
+/// Installs lightweight local lesson-trigger hooks for Claude Code and Codex inside a delivery
+/// sandbox when `/sandbox/knowledge/lesson-index.json` is present. Purely additive and silent
+/// on failure so older Studios or missing indexes never block a coding session.
+fn lesson_hooks_available() -> bool {
+    Path::new("/sandbox/knowledge/lesson-index.json").exists()
+}
+
+fn install_lesson_hooks(harness: Harness, home: &Path, codex_home: &Path) {
+    if !lesson_hooks_available() {
+        return;
+    }
+    let pre_cmd = "/usr/local/bin/system-agent knowledge match-hook --phase pre";
+    let post_cmd = "/usr/local/bin/system-agent knowledge match-hook --phase post";
+    match harness {
+        Harness::Claude => {
+            let dir = home.join(".claude");
+            let path = dir.join("settings.json");
+            let _ = std::fs::create_dir_all(&dir);
+            let mut root: Value = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = root.as_object_mut() {
+                obj.entry("hooks").or_insert_with(|| {
+                    json!({
+                        "PreToolUse": [{
+                            "matcher": "^(Edit|Write|MultiEdit|NotebookEdit)$",
+                            "hooks": [{"type": "command", "command": pre_cmd, "timeout": 5}]
+                        }],
+                        "PostToolUse": [{
+                            "matcher": "^Bash$",
+                            "hooks": [{"type": "command", "command": post_cmd, "timeout": 5}]
+                        }],
+                        // Claude Code reports a failing command here, not to PostToolUse.
+                        "PostToolUseFailure": [{
+                            "matcher": "^Bash$",
+                            "hooks": [{"type": "command", "command": post_cmd, "timeout": 5}]
+                        }]
+                    })
+                });
+                if let Ok(text) = serde_json::to_string_pretty(&root) {
+                    let _ = std::fs::write(&path, text);
+                }
+            }
+        }
+        Harness::Codex => {
+            let _ = std::fs::create_dir_all(codex_home);
+            let path = codex_home.join("hooks.json");
+            if !path.exists() {
+                let doc = json!({
+                    "hooks": {
+                        "PreToolUse": [{
+                            "matcher": "^(apply_patch|Edit|Write)$",
+                            "hooks": [{"type": "command", "command": pre_cmd, "timeout": 5}]
+                        }],
+                        "PostToolUse": [{
+                            "matcher": "^Bash$",
+                            "hooks": [{"type": "command", "command": post_cmd, "timeout": 5}]
+                        }]
+                    }
+                });
+                if let Ok(text) = serde_json::to_string_pretty(&doc) {
+                    let _ = std::fs::write(&path, text);
+                }
+            }
+        }
+        Harness::Cursor | Harness::Native => {}
+    }
+}
+
 /// What a built-in coding session needs from the supervisor's environment (`vars`, normally
 /// `std::env::vars()`) to reserve and send hosted model calls through the sandbox relay, and
 /// nothing else ([`crate::native_coding::SESSION_ONLY`]). Its shell commands never get these.
@@ -1365,6 +1497,49 @@ fn subscription_env(
         }
     }
     Ok(found)
+}
+
+/// The credential reference a built-in coding session needs for its `model`, read with
+/// `snapshot` (the refreshed provider environment): an OpenShell placeholder, never the key
+/// itself. The relay route needs none: the broker holds the key.
+fn session_key(
+    model: Option<&Value>,
+    snapshot: impl Fn(&str) -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let Some(key) = model
+        .and_then(|model| model["provider"].as_str())
+        .and_then(crate::model_selection::coding_key)
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(snapshot(key)?
+        .filter(|reference| !reference.is_empty())
+        .map(|reference| (key.to_owned(), reference))
+        .into_iter()
+        .collect())
+}
+
+/// The thread's model and web search setting, for the subscriptions' sessions: the Settings
+/// choice Studio's `model.selection` returns, else the packaged model this agent runs on.
+async fn delivery_model(client: &StudioClient) -> anyhow::Result<Value> {
+    let packaged = crate::coding_model::packaged()?;
+    let answer = client
+        .execute(
+            "model.selection",
+            json!({"role":"delivery","model":packaged.clone(),"webSearchCapable":true,"endpointCapable":true}),
+        )
+        .await
+        .context("The thread's model could not be read")?;
+    let mut selected = match &answer["selection"] {
+        Value::Null => packaged,
+        selection => selection.clone(),
+    };
+    selected["webSearch"] = json!(answer["webSearch"] == true);
+    Ok(selected)
+}
+
+fn native_route() -> crate::native_coding::Route {
+    crate::native_coding::route(|key| std::env::var(key).ok())
 }
 
 fn native_env(vars: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
@@ -1631,11 +1806,62 @@ fn applied(attempt_id: &str, error: anyhow::Error) -> anyhow::Error {
     })
 }
 
+/// Best-effort activity after launch; missing metadata must not fail the session.
+async fn record_started_activity(
+    client: &StudioClient,
+    input: &Input,
+    started: &Value,
+    model: Option<&Value>,
+) {
+    // Use the model passed to the process, not the supervising Delivery agent's
+    // selection on hosted routes. The same attempt always writes the same entry.
+    if let Input::Start { harness, .. } = input
+        && started["state"] != "uncertain_launch"
+        && let Some(attempt_id) = started["attemptId"].as_str()
+    {
+        let name = match harness {
+            Harness::Claude => "Claude Code".to_owned(),
+            Harness::Codex => "Codex".to_owned(),
+            Harness::Cursor => "Cursor".to_owned(),
+            Harness::Native => model
+                .and_then(|model| model["modelId"].as_str())
+                .map_or_else(
+                    || "Built-in coding session".to_owned(),
+                    |model| format!("Built-in coding session ({model})"),
+                ),
+        };
+        if let Err(error) = client
+            .execute(
+                "team.comment",
+                json!({
+                    "operationId": format!("coding-agent:{attempt_id}"),
+                    "body": format!("Coding session started: {name}.")
+                }),
+            )
+            .await
+        {
+            tracing::warn!(%error, "the coding session's activity could not be recorded");
+        }
+    }
+}
+
 /// Tool entry: execute, then record the attempt's observable state in System.
 pub async fn execute(client: StudioClient, input: Input) -> anyhow::Result<Value> {
-    let supervisor = Supervisor {
+    let mut supervisor = Supervisor {
         scope: Some(client.broker_scope()),
         ..Supervisor::in_sandbox()?
+    };
+    // Read on start and steer: built-in coding's own model, or the installation's search
+    // choice for a subscription. Inspect and cancel need no model setup.
+    let harness = match &input {
+        Input::Start { harness, .. } => Some(*harness),
+        Input::Steer { attempt_id, .. } => Some(supervisor.attempt(attempt_id)?.harness),
+        Input::Cancel { .. } | Input::Inspect { .. } => None,
+    };
+    supervisor.model = match harness {
+        Some(Harness::Native) => Some(crate::coding_model::read(&client, native_route()).await?),
+        Some(_) => Some(delivery_model(&client).await?),
+        None => None,
     };
     watch_captures(&client);
     let (operation, started, wait) = match &input {
@@ -1678,6 +1904,7 @@ pub async fn execute(client: StudioClient, input: Input) -> anyhow::Result<Value
             std::time::Duration::ZERO,
         ),
     };
+    record_started_activity(&client, &input, &started, supervisor.model.as_ref()).await;
     // Start, steer and cancel had their effect on this attempt; inspect has none.
     let effect = operation.is_some();
     let attempt = started["attemptId"].as_str().map(str::to_owned);
@@ -1707,6 +1934,46 @@ pub async fn execute(client: StudioClient, input: Input) -> anyhow::Result<Value
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn activity_without_an_attempt_id_never_fails_a_launched_session() {
+        use super::{Harness, Input, record_started_activity};
+        use crate::client::StudioClient;
+        use serde_json::json;
+        let server = wiremock::MockServer::start().await;
+        let _env = crate::budgets::smoke::StudioEnvironment::start(&server.uri()).await;
+        let client = StudioClient::for_tests_at(&server.uri());
+        let input = Input::Start {
+            operation_id: "start-1".into(),
+            harness: Harness::Claude,
+            prompt: "Fix the tabs.".into(),
+            wait_seconds: None,
+        };
+        for started in [
+            json!({"state":"running"}),
+            json!({"state":"running","attemptId":null}),
+        ] {
+            record_started_activity(&client, &input, &started, None).await;
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // A rejected comment is equally non-fatal after a confirmed launch.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        record_started_activity(
+            &client,
+            &input,
+            &json!({"state":"running","attemptId":"att-1"}),
+            None,
+        )
+        .await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(String::from_utf8_lossy(&requests[0].body).contains("coding-agent:att-1"));
+    }
+
     #[test]
     fn a_failed_turn_reports_what_its_process_said() {
         use super::summarize;
@@ -1806,6 +2073,21 @@ mod tests {
                 .is_some_and(|error| error.contains("signal 9")),
             "{seen}"
         );
+        // After a sleep the next generation still sees that failure, but not in a session
+        // the sandbox's own stop ended, which resumes.
+        let woken = Supervisor::at(&dir.path().join("coding"), &app, 2);
+        assert_eq!(woken.inspect("att-killed").unwrap()["state"], "failed");
+        s.write(
+            &s.turn_path("att-killed", 1),
+            &Turn {
+                pid: Some(pid),
+                generation: 1,
+                exit_signal: Some(libc::SIGTERM),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(woken.inspect("att-killed").unwrap()["state"], "interrupted");
     }
 
     /// A turn the workspace helper stopped for a Docker request, inspected by the
@@ -2687,6 +2969,51 @@ mod tests {
                 assert!(!env.contains_key(*key), "{harness:?} {key}");
             }
         }
+    }
+
+    /// The session is told its model, and off the relay gets only that provider's credential
+    /// reference.
+    #[test]
+    fn a_built_in_session_gets_its_model_and_only_its_key_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let model = json!({"provider":"openrouter","modelId":"openai/gpt-oss-120b"});
+        let s = Supervisor {
+            model: Some(model.clone()),
+            ..Supervisor::at(&dir.path().join("coding"), &app, 3)
+        };
+        let command = s
+            .command_with(Harness::Native, Some("id-1"), false, "task", &[], &[])
+            .unwrap();
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|arg| arg == "--model").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&args[at + 1]).unwrap(), model);
+        let snapshot = |key: &str| anyhow::Ok(Some(format!("openshell:resolve:env:{key}")));
+        assert_eq!(
+            session_key(Some(&model), snapshot).unwrap(),
+            pairs(&[(
+                "OPENROUTER_API_KEY",
+                "openshell:resolve:env:OPENROUTER_API_KEY"
+            )])
+        );
+        let compatible = json!({"provider":"openai-compatible","modelId":"llama3"});
+        assert_eq!(
+            session_key(Some(&compatible), snapshot).unwrap()[0].0,
+            "OPENAI_API_KEY"
+        );
+        assert!(session_key(None, snapshot).unwrap().is_empty());
+        let vertex = json!({"provider":"vertex","modelId":"gemini"});
+        assert!(session_key(Some(&vertex), snapshot).unwrap().is_empty());
+        assert!(
+            session_key(Some(&model), |_| anyhow::Ok(None))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

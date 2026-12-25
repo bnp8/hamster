@@ -2,7 +2,10 @@
 //! This module selects models; credential ownership remains with the runtime.
 use std::sync::Arc;
 
-use adam::{AgentDefinition, Export, Limit, Limits, ModelOptions, PromptCacheTtl};
+use adam::{
+    AgentDefinition, Export, Limit, Limits, ModelOptions, PromptCacheTtl, SessionUsageLimit,
+};
+use anyhow::Context as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionProfile {
@@ -10,26 +13,55 @@ pub enum ExecutionProfile {
     Local,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelProvider {
-    Anthropic,
-    OpenAi,
-    ChatGpt,
-    OpenRouter,
-    Tuara,
-    Vertex,
+/// The enum, [`ModelProvider::ALL`] and the names come from one list, so a provider cannot be
+/// missing from the checks that run over `ALL`.
+macro_rules! model_providers {
+    ($($variant:ident = $name:literal),+ $(,)?) => {
+        /// The installation's model provider.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum ModelProvider {
+            $($variant),+
+        }
+
+        impl ModelProvider {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            /// The provider name Studio and the packaged environment use.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),+
+                }
+            }
+        }
+    };
+}
+
+model_providers! {
+    Anthropic = "anthropic",
+    OpenAi = "openai",
+    ChatGpt = "chatgpt",
+    OpenRouter = "openrouter",
+    Tuara = "tuara",
+    Vertex = "vertex",
+    Bedrock = "bedrock",
 }
 
 impl ModelProvider {
-    /// The provider name Studio and the packaged environment use.
-    pub fn name(self) -> &'static str {
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|provider| provider.name() == name)
+    }
+
+    fn default_model(self) -> &'static str {
         match self {
-            Self::Anthropic => "anthropic",
-            Self::OpenAi => "openai",
-            Self::ChatGpt => "chatgpt",
-            Self::OpenRouter => "openrouter",
-            Self::Tuara => "tuara",
-            Self::Vertex => "vertex",
+            Self::Anthropic => "claude-sonnet-5",
+            Self::OpenAi | Self::ChatGpt => "gpt-6.1-sol",
+            Self::OpenRouter => OPENROUTER_DEFAULT_MODEL,
+            Self::Tuara => TUARA_DEFAULT_MODEL,
+            Self::Vertex => VERTEX_MODEL,
+            Self::Bedrock => "us.anthropic.claude-sonnet-5-5",
         }
     }
 }
@@ -57,18 +89,10 @@ impl ExecutionConfig {
             "local" => ExecutionProfile::Local,
             _ => anyhow::bail!("SYSTEM_AGENT_PROFILE must be studio or local"),
         };
-        let (provider, default_model) = match provider {
-            "anthropic" => (ModelProvider::Anthropic, "claude-sonnet-5"),
-            "openai" => (ModelProvider::OpenAi, "gpt-6.1-sol"),
-            "chatgpt" => (ModelProvider::ChatGpt, "gpt-6.1-sol"),
-            "openrouter" => (ModelProvider::OpenRouter, OPENROUTER_DEFAULT_MODEL),
-            "tuara" => (ModelProvider::Tuara, TUARA_DEFAULT_MODEL),
-            "vertex" => (ModelProvider::Vertex, VERTEX_MODEL),
-            _ => anyhow::bail!(
-                "SYSTEM_AGENT_MODEL_PROVIDER must be anthropic, openai, chatgpt, openrouter, tuara, or vertex"
-            ),
-        };
-        let model_id = model_id.unwrap_or(default_model);
+        let provider = ModelProvider::named(provider).context(
+            "SYSTEM_AGENT_MODEL_PROVIDER must be anthropic, openai, chatgpt, openrouter, tuara, vertex, or bedrock",
+        )?;
+        let model_id = model_id.unwrap_or(provider.default_model());
         anyhow::ensure!(
             provider != ModelProvider::Vertex || VERTEX_MODELS.contains(&model_id),
             "Choose Gemini 4 Hydrogen, Carbon, or Argon for Vertex."
@@ -112,6 +136,9 @@ impl ExecutionConfig {
                         || read_env("GOOGLE_VERTEX_AI_TOKEN")?.is_some())),
             "Vertex requires the OpenShell sandbox backend"
         );
+        // Compilation reads this same profile to produce model descriptors without
+        // runtime credentials. main validates the Bedrock transport through
+        // model_access::install_from_env before starting any runtime.
         let window = read_env("SYSTEM_AGENT_CONTEXT_WINDOW_TOKENS")?;
         let endpoint = read_env("SYSTEM_AGENT_ANTHROPIC_LOCAL_ENDPOINT")?;
         if let Some(endpoint) = &endpoint {
@@ -149,6 +176,14 @@ impl ExecutionConfig {
                 }),
                 None => adam::models::anthropic(&self.model_id),
             },
+            ModelProvider::Bedrock => adam::StaticModel::Instance(adam::ModelInstance {
+                provider: "anthropic".into(),
+                model_id: self.model_id.clone(),
+                base_url: None,
+                api_key_env: None,
+                api: Some(adam::ModelApi::Messages),
+                provider_options: None,
+            }),
             ModelProvider::OpenAi => adam::models::openai(&self.model_id),
             ModelProvider::ChatGpt => adam::models::chatgpt(&self.model_id),
             ModelProvider::Vertex => adam::StaticModel::Instance(adam::ModelInstance {
@@ -189,9 +224,7 @@ impl ExecutionConfig {
                 // Conversations remain available between visits; delegated work
                 // keeps an absolute deadline in addition to its token budget.
                 session_timeout_ms: Some(Limit::Off(adam_protocol::False)),
-                max_input_tokens_per_session: Some(Limit::Value(1_000_000)),
-                max_output_tokens_per_session: Some(Limit::Value(100_000)),
-                ..Default::default()
+                session_usage: Some(session_usage_limit(1_000_000, 100_000)),
             }),
             ..AgentDefinition::new(model)
         }
@@ -271,9 +304,20 @@ fn with_idle_session_timeout(mut definition: AgentDefinition) -> AgentDefinition
 
 fn with_loop_limits(mut definition: AgentDefinition) -> AgentDefinition {
     let limits = definition.limits.get_or_insert_default();
-    limits.max_input_tokens_per_session = Some(Limit::Value(LOOP_MAX_INPUT_TOKENS_PER_SESSION));
-    limits.max_output_tokens_per_session = Some(Limit::Value(LOOP_MAX_OUTPUT_TOKENS_PER_SESSION));
+    limits.session_usage = Some(session_usage_limit(
+        LOOP_MAX_INPUT_TOKENS_PER_SESSION,
+        LOOP_MAX_OUTPUT_TOKENS_PER_SESSION,
+    ));
     definition
+}
+
+fn session_usage_limit(input_tokens: u64, output_tokens: u64) -> SessionUsageLimit {
+    SessionUsageLimit::new(move |usage| {
+        Ok(
+            usage.window.input_tokens >= input_tokens
+                || usage.window.output_tokens >= output_tokens,
+        )
+    })
 }
 
 /// Chief's turns are a person's messages, usually minutes apart: past the provider's default
@@ -357,6 +401,77 @@ pub fn sandbox() -> Export {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Studio checks that every model in this file has a context limit.
+    #[test]
+    fn every_default_model_is_in_the_list_of_offered_models() {
+        let offered: std::collections::BTreeMap<String, Vec<String>> =
+            serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../contracts/offered-models.json"
+            )))
+            .unwrap();
+        let defaults = ModelProvider::ALL
+            .iter()
+            .map(|provider| (provider.name(), provider.default_model()));
+        let vertex = VERTEX_MODELS.map(|model| (ModelProvider::Vertex.name(), model));
+        for (provider, model) in defaults.chain(vertex) {
+            assert!(
+                offered[provider].iter().any(|offered| offered == model),
+                "add {provider}/{model} to contracts/offered-models.json"
+            );
+        }
+    }
+
+    #[test]
+    fn bedrock_definitions_compile_without_runtime_credentials() {
+        const CHILD: &str = "SYSTEM_TEST_BEDROCK_COMPILE";
+        if std::env::var_os(CHILD).is_some() {
+            let config = ExecutionConfig::from_env().unwrap();
+            assert_eq!(config.model_id, "us.anthropic.claude-sonnet-4-6");
+            let _ = chief_definition("Chief");
+            let _ = delivery_definition("Delivery");
+            assert!(crate::model_access::install_from_env().is_err());
+            return;
+        }
+        for (profile, backend) in [("studio", "openshell"), ("local", "process")] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "execution::tests::bedrock_definitions_compile_without_runtime_credentials",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("SYSTEM_AGENT_PROFILE", profile)
+                .env("SYSTEM_AGENT_SANDBOX_BACKEND", backend)
+                .env("SYSTEM_AGENT_MODEL_PROVIDER", "bedrock")
+                .env("SYSTEM_AGENT_MODEL_ID", "us.anthropic.claude-sonnet-4-6")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn bedrock_keeps_its_model_identity_without_a_guest_credential() {
+        let config = ExecutionConfig::parse("studio", "bedrock", None).unwrap();
+        assert_eq!(config.provider, ModelProvider::Bedrock);
+        assert_eq!(config.model_id, "us.anthropic.claude-sonnet-5-5");
+        let adam::AgentModel::Static(adam::StaticModel::Instance(instance)) =
+            config.definition("supervisor").model
+        else {
+            panic!("explicit descriptor required")
+        };
+        assert_eq!(instance.provider, "anthropic");
+        assert_eq!(instance.api, Some(adam::ModelApi::Messages));
+        assert!(instance.api_key_env.is_none());
+        assert!(instance.base_url.is_none());
+    }
 
     #[test]
     fn vertex_uses_the_native_google_model_without_a_key_environment() {
@@ -477,14 +592,7 @@ mod tests {
                 serde_json::to_value(limits.session_timeout_ms).unwrap(),
                 serde_json::json!(false)
             );
-            assert_eq!(
-                limits.max_input_tokens_per_session,
-                Some(Limit::Value(1_000_000))
-            );
-            assert_eq!(
-                limits.max_output_tokens_per_session,
-                Some(Limit::Value(100_000))
-            );
+            assert_usage_budget(&limits, 1_000_000, 100_000);
         }
     }
 
@@ -499,27 +607,44 @@ mod tests {
         let delivery =
             with_loop_limits(crate::model_selection::definition(config, "delivery", None));
         assert!(delivery.validate().is_ok() && chief.validate().is_ok());
-        assert_eq!(
-            chief.limits.as_ref().unwrap().max_input_tokens_per_session,
-            delivery
-                .limits
-                .as_ref()
-                .unwrap()
-                .max_input_tokens_per_session
-        );
+        assert_usage_budget(chief.limits.as_ref().unwrap(), 10_000_000, 1_000_000);
         let limits = delivery.limits.unwrap();
-        assert_eq!(
-            limits.max_input_tokens_per_session,
-            Some(Limit::Value(10_000_000))
-        );
-        assert_eq!(
-            limits.max_output_tokens_per_session,
-            Some(Limit::Value(1_000_000))
-        );
+        assert_usage_budget(&limits, 10_000_000, 1_000_000);
         assert_eq!(
             serde_json::to_value(limits.session_timeout_ms).unwrap(),
             serde_json::json!(false)
         );
+    }
+
+    fn assert_usage_budget(limits: &Limits, input_tokens: u64, output_tokens: u64) {
+        let Some(SessionUsageLimit::Predicate(policy)) = &limits.session_usage else {
+            panic!("the agent must retain its token budget");
+        };
+        for (input, output, reached) in [
+            (input_tokens - 1, output_tokens - 1, false),
+            (input_tokens, 0, true),
+            (0, output_tokens, true),
+            (0, 0, false),
+        ] {
+            assert_eq!(
+                policy(adam::SessionUsage {
+                    total: adam_protocol::TokenUsage {
+                        input_tokens: input_tokens * 2,
+                        output_tokens: output_tokens * 2,
+                        ..Default::default()
+                    },
+                    window: adam_protocol::TokenUsage {
+                        input_tokens: input,
+                        output_tokens: output,
+                        cache_read_tokens: input,
+                        ..Default::default()
+                    },
+                })
+                .unwrap(),
+                reached,
+                "budget must count all window input and reset after approved continuation"
+            );
+        }
     }
 
     #[test]

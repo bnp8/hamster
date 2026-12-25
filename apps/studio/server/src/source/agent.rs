@@ -100,22 +100,34 @@ pub(crate) async fn create_repository(
     }))
 }
 
-/// The project's selected, active Our Git repository.
-async fn selected_repository(
+/// The project's selected, active Our Git repository. The calls here name none, so they are
+/// refused while the project has more than one.
+pub(crate) async fn selected_repository(
     state: &AppState,
     org: Uuid,
     project: Uuid,
 ) -> AppResult<Option<Uuid>> {
-    Ok(sqlx::query_scalar(
+    let selected: Vec<Uuid> = sqlx::query_scalar(
         "SELECT r.id FROM our_git_repositories r JOIN provider_connections c ON c.id=r.id
          JOIN projects p ON p.id=r.project_id
          WHERE r.project_id=$1 AND p.org_id=$2 AND p.archived_at IS NULL AND r.selected
-           AND c.library_id='our-git' AND c.state='active' ORDER BY r.full_name,r.id LIMIT 1",
+           AND c.library_id='our-git' AND c.state='active' LIMIT 2",
     )
     .bind(project)
     .bind(org)
-    .fetch_optional(&state.pool)
-    .await?)
+    .fetch_all(&state.pool)
+    .await?;
+    if selected.len() > 1 {
+        return Err(AppError::ConflictWithRecovery {
+            message: "This project has more than one repository, and this path can't say which."
+                .into(),
+            recovery: format!(
+                "Read settings/project/source and use the changes it lists, or send the person to {}.",
+                readiness::settings_url(state.config.origin(), project)
+            ),
+        });
+    }
+    Ok(selected.first().copied())
 }
 
 /// `{origin}/#settings/projects/<id>/source?export=<kind>&remote=<address>`: the Source
@@ -212,14 +224,69 @@ pub(crate) async fn export_save(
         kind,
         address.as_str(),
         token,
+        None,
     )
     .await?;
     saved["host"] = json!(address.host_str().unwrap_or_default());
     Ok(saved)
 }
 
-/// Remove the selected repository's export target and revoke its token. Whether one was
-/// removed is in the result; the repository on the other host is not changed.
+/// Set the selected repository's export sync mode to `mirror_only`. `two_way` brings in commits
+/// nobody reviewed here, so the person turns it on.
+pub(crate) async fn export_mode(
+    state: &AppState,
+    actor: Uuid,
+    org: Uuid,
+    project: Uuid,
+    mode: &str,
+) -> AppResult<Value> {
+    require_admin(state, actor, org).await?;
+    let mode = export::SyncMode::parse(mode)
+        .ok_or_else(|| AppError::Invalid("Use mirror_only.".into()))?;
+    if mode == export::SyncMode::TwoWay {
+        return Err(AppError::Invalid(format!(
+            "Merges on the other host skip review here with two_way, so the person turns it on at {}.",
+            readiness::settings_url(state.config.origin(), project)
+        )));
+    }
+    let Some(repository) = selected_repository(state, org, project).await? else {
+        return Err(AppError::NotConfigured(
+            "This project has no Our Git repository. Create one first, then connect the export."
+                .into(),
+        ));
+    };
+    let already: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM source_export_targets WHERE repository_id=$1 AND sync_mode='mirror_only')",
+    )
+    .bind(repository)
+    .fetch_one(&state.pool)
+    .await?;
+    if already {
+        return Err(AppError::Conflict(
+            "This export is already mirror_only.".into(),
+        ));
+    }
+    export::set_mode_in(state, user(actor), org, project, repository, mode).await
+}
+
+/// Import commits from the selected repository's remote host into Our Git without force.
+pub(crate) async fn export_import(
+    state: &AppState,
+    actor: Uuid,
+    org: Uuid,
+    project: Uuid,
+) -> AppResult<Value> {
+    let Some(repository) = selected_repository(state, org, project).await? else {
+        return Err(AppError::NotConfigured(
+            "This project has no Our Git repository.".into(),
+        ));
+    };
+    super::export_import::import_in(state, user(actor), org, project, repository).await
+}
+
+/// Remove the selected repository's export target and revoke its token, as the Source
+/// settings page does for that repository. Other repositories' exports are not changed.
+/// Whether one was removed is in the result; the repository on the other host is not changed.
 pub(crate) async fn export_remove(
     state: &AppState,
     actor: Uuid,
@@ -227,22 +294,16 @@ pub(crate) async fn export_remove(
     project: Uuid,
 ) -> AppResult<Value> {
     require_admin(state, actor, org).await?;
-    let targets: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT t.repository_id FROM source_export_targets t
-         JOIN our_git_repositories r ON r.id=t.repository_id AND r.selected
-         WHERE t.project_id=$1 ORDER BY t.created_at",
-    )
-    .bind(project)
-    .fetch_all(&state.pool)
-    .await?;
-    for id in &targets {
-        match export::remove_in(state, user(actor), org, project, *id).await {
-            // A second call removed it first.
-            Ok(()) | Err(AppError::NotFound) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(json!({"removed": !targets.is_empty()}))
+    let Some(repository) = selected_repository(state, org, project).await? else {
+        return Ok(json!({"removed": false}));
+    };
+    let removed = match export::remove_in(state, user(actor), org, project, repository).await {
+        Ok(()) => true,
+        // It has no export, or a second call removed it first.
+        Err(AppError::NotFound) => false,
+        Err(error) => return Err(error),
+    };
+    Ok(json!({"removed": removed}))
 }
 
 /// The state of the project's export to `remote`, when it has one.

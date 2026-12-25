@@ -47,6 +47,7 @@ import webbrowser
 from pathlib import Path
 
 CLIENT_ID = "hamster-git"
+USER_AGENT = f"{CLIENT_ID}/1.0"
 SERVICE = "hamster-oss-git"
 USERNAME = "hamster-oss"
 SCOPE = "git:write"
@@ -239,7 +240,7 @@ def probe(base, token, path="/api/v1/me", opener=urllib.request.urlopen):
     cannot be reached. 401 means the token is revoked or expired; anything else means Studio
     still knows it."""
     request = urllib.request.Request(base.rstrip("/") + path,
-                                     headers={"Authorization": _basic(token)})
+                                     headers={"Authorization": _basic(token), "User-Agent": USER_AGENT})
     try:
         with opener(request, timeout=PROBE_SECONDS) as response:
             return response.status
@@ -252,7 +253,7 @@ def probe(base, token, path="/api/v1/me", opener=urllib.request.urlopen):
 def _post_form(url, fields, opener=urllib.request.urlopen):
     body = urllib.parse.urlencode(fields).encode()
     request = urllib.request.Request(url, data=body, headers={
-        "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+        "User-Agent": USER_AGENT, "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
     try:
         with opener(request, timeout=30) as response:
             return response.status, json.loads(response.read() or b"{}")
@@ -575,7 +576,7 @@ def configure(origin, hooks_py):
     clears helpers set more widely (osxkeychain, store), so they cannot answer with an old
     token for this host."""
     base = git_base(origin)
-    _git_config("--remove-section", f"credential.{base}")
+    _git_config("--unset-all", f"credential.{base}.helper")
     for value in ("", helper_command(hooks_py, origin)):
         done = _git_config("--add", f"credential.{base}.helper", value)
         if not done or done.returncode != 0:
@@ -584,10 +585,18 @@ def configure(origin, hooks_py):
     return {"gitAddress": base, "helper": helper_command(hooks_py, origin)}
 
 
-def unconfigure(origin):
+def unconfigure(origin, hooks_py):
+    """Remove only the kit's reset and helper, preserving other settings at this address."""
     base = git_base(origin)
-    _git_config("--remove-section", f"credential.{base}")
-    return {"gitAddress": base, "removed": not configured(origin)}
+    helpers = configured(origin)
+    command = helper_command(hooks_py, origin)
+    if command not in helpers:
+        return {"gitAddress": base, "removed": True}
+    key = f"credential.{base}.helper"
+    # If someone added their own helpers, leave their order and reset policy intact.
+    args = [key] if helpers == ["", command] else ["--fixed-value", key, command]
+    done = _git_config("--unset-all", *args)
+    return {"gitAddress": base, "removed": bool(done and done.returncode == 0)}
 
 
 def ls_remote(clone_url, timeout=60):

@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 /// Characters retained from one message.
 pub const EXCERPT: usize = 2_000;
-/// Pending evidence per project; older items beyond this are dropped and counted.
+/// Evidence per project that waits for a run, and as much again set aside; older items beyond
+/// this are dropped, counted and logged.
 pub const PENDING_LIMIT: i64 = 500;
 /// Unprocessed evidence expires after this many days.
 pub const RETENTION_DAYS: i32 = 30;
@@ -185,27 +186,46 @@ pub async fn record_tx(
         .bind(Uuid::new_v4()).bind(org).bind(project).bind(source.as_str()).bind(reference)
         .bind(source.private()).bind(author).bind(&excerpt).bind(support::digest(&excerpt))
         .bind(RETENTION_DAYS).execute(&mut **tx).await?;
-    // Over the cap, agent-written items go first, then the code's, and people's own words last.
-    let dropped = sqlx::query(&format!("UPDATE vocabulary_evidence SET state='expired',excerpt=NULL WHERE id IN (SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND state='pending' ORDER BY CASE {WRITTEN_SQL} WHEN 'person' THEN 0 WHEN 'code' THEN 1 ELSE 2 END,captured_at DESC,id OFFSET $2)"))
+    // What is set aside takes no room from what waits.
+    drop_over_limit(tx, project, &super::dreaming::ready()).await
+}
+
+/// Keeps `PENDING_LIMIT` of the project's evidence that `which` selects: agent-written items go
+/// first, then the code's, and people's own words last, each oldest first. The text of what goes
+/// is deleted, counted in the project's status and logged.
+pub(super) async fn drop_over_limit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project: Uuid,
+    which: &str,
+) -> AppResult<()> {
+    let dropped = sqlx::query(&format!("UPDATE vocabulary_evidence SET state='expired',excerpt=NULL WHERE id IN (SELECT id FROM vocabulary_evidence WHERE project_id=$1 AND {which} ORDER BY CASE {WRITTEN_SQL} WHEN 'person' THEN 0 WHEN 'code' THEN 1 ELSE 2 END,captured_at DESC,id OFFSET $2)"))
         .bind(project).bind(PENDING_LIMIT).execute(&mut **tx).await?.rows_affected();
     if dropped > 0 {
         sqlx::query("UPDATE vocabulary_settings SET dropped=dropped+$2,updated_at=now() WHERE project_id=$1")
             .bind(project).bind(dropped as i64).execute(&mut **tx).await?;
+        tracing::warn!(%project, dropped, limit = PENDING_LIMIT, "Vocabulary evidence over the limit was dropped");
     }
     Ok(())
 }
 
 /// Expires unprocessed evidence past retention, clearing its excerpt.
 pub async fn expire(state: &AppState) -> AppResult<u64> {
-    let rows = sqlx::query("UPDATE vocabulary_evidence SET state='expired',excerpt=NULL WHERE state IN ('pending','held') AND expires_at<=now() RETURNING project_id")
-        .fetch_all(&state.pool).await?;
-    for row in &rows {
-        sqlx::query("UPDATE vocabulary_settings SET expired=expired+1 WHERE project_id=$1")
-            .bind(row.get::<Uuid, _>("project_id"))
-            .execute(&state.pool)
-            .await?;
-    }
-    Ok(rows.len() as u64)
+    let count: i64 = sqlx::query_scalar(
+        "WITH expired AS ( \
+             UPDATE vocabulary_evidence SET state='expired', excerpt=NULL \
+             WHERE state IN ('pending','held') AND expires_at<=now() \
+             RETURNING project_id \
+         ), counts AS ( \
+             SELECT project_id, count(*) AS n FROM expired GROUP BY project_id \
+         ), updated AS ( \
+             UPDATE vocabulary_settings s SET expired=s.expired+c.n \
+             FROM counts c WHERE s.project_id=c.project_id \
+         ) \
+         SELECT COALESCE(sum(n), 0)::bigint FROM counts",
+    )
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(count.max(0) as u64)
 }
 
 /// Shared material changed (new code or docs): names held for corroboration get another look.

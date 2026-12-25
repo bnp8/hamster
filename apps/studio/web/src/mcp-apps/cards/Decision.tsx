@@ -4,13 +4,14 @@ import { ListRow } from "@/components/ListRow";
 import { PersonAvatar } from "@/components/PersonAvatar";
 import { MarkdownView } from "../../MarkdownView";
 import { receiptSentence } from "../../knowledge.mjs";
-import { CARD_WORDS, cardModel, decideOutcome, decisionContext, decisionFacts, decisionLabel, decisionNote, fence, inlineChips, operationFor, pendingOperation, relationGroups, rereadApplies, rereadOnView, rereadOutcome, shortDate, type DecideOperation, type DecisionCard, type PersonChip as Person, type ToolResultLike } from "../../mcp-apps-cards.mjs";
+import { shortDate } from "../../reader-dates.mjs";
+import { CARD_WORDS, cardModel, decideOutcome, decisionContext, decisionFacts, decisionLabel, decisionNote, fence, inlineChips, operationFor, pendingOperation, relationGroups, rereadApplies, rereadOnView, rereadOutcome, type DecideOperation, type DecisionCard, type PersonChip as Person, type ToolResultLike } from "../../mcp-apps-cards.mjs";
 import { bridge } from "../bridge";
 import { Actions, CardFrame, Chip, ExpandButton, Heading, Rows, Section, standingIcon, studioAction, studioLabel, useCardAction, type Action } from "./shared";
 
 /** Reads a decision again with `show_decision`: the result, and the card model it makes. */
-async function readDecision(id: string) {
-  const result = await bridge.callTool("show_decision", { document_id: id });
+async function readDecision(id: string, project = "") {
+  const result = await bridge.callTool("show_decision", { document_id: id, ...(project && { project }) });
   return { result, model: cardModel("decision", result) };
 }
 
@@ -28,13 +29,14 @@ function useDecide(card: DecisionCard, onDecided?: (result: ToolResultLike) => v
   const decide = (action: DecideOperation["action"]) => run(action, async () => {
     decides.current += 1;
     const { id, title, studioUrl } = card.document;
+    const { project } = card;
     const operation = operationFor(pending.current, action, () => crypto.randomUUID());
     pending.current = operation;
-    const outcome = decideOutcome(await bridge.callTool("decide_proposal", { document_id: id, revision: card.revision, action, operation_id: operation.id }), studioUrl);
+    const outcome = decideOutcome(await bridge.callTool("decide_proposal", { document_id: id, revision: card.revision, action, operation_id: operation.id, ...(project && { project }) }), studioUrl);
     if (outcome.done) void bridge.updateModelContext(`The person ${action === "accept" ? "accepted" : "rejected"} ${fence(title)} from the card.`);
     let settled = outcome;
     if (outcome.done || outcome.refresh) {
-      const { result, model } = await readDecision(id);
+      const { result, model } = await readDecision(id, project);
       if (model.kind === "decision") onDecided?.(result);
       if (!outcome.done) settled = rereadOutcome(outcome, model);
     }
@@ -170,8 +172,7 @@ function Activity({ card }: { card: DecisionCard }) {
 
 /** A decision's full record in one column: title and pill, the labelled facts, Why, the document body, then every
  * relation and the activity. Opened from an inline chip that folds in more relations (`landing`), it starts at
- * Links. Accept and Reject sit in the footer below the scrolling record, so a long document never scrolls them
- * out of reach. */
+ * Links. Accept and Reject sit in the footer at the record's end; the record and footer scroll as one page. */
 export function DecisionDetail({ card, onDecided, landing }: { card: DecisionCard; onDecided?: (result: ToolResultLike) => void; landing?: Landing }) {
   const { document } = card;
   const { actions, notice } = useDecide(card, onDecided);
@@ -185,12 +186,12 @@ export function DecisionDetail({ card, onDecided, landing }: { card: DecisionCar
     if (titled) return;
     recovered.current = id;
     let live = true;
-    void readDecision(id).then(({ result, model }) => {
+    void readDecision(id, card.project).then(({ result, model }) => {
       if (!live || model.kind !== "decision" || !model.links.length) return;
-      bridge.showFollowUp(result);
+      (onDecided ?? bridge.showFollowUp)(result);
     });
     return () => { live = false; };
-  }, [card.document.id, card.links]);
+  }, [card.document.id, card.links, card.project, onDecided]);
   const toRelations = () => {
     relations.current?.scrollIntoView({ block: "start" });
     relations.current?.focus({ preventScroll: true });

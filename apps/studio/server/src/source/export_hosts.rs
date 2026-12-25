@@ -48,6 +48,15 @@ pub(super) struct Pull {
     pub(super) url: Option<String>,
 }
 
+/// The host's current state of one mirrored pull request, used for Layer B reconciliation.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PullState {
+    pub(super) merged: bool,
+    pub(super) head_sha: Option<String>,
+    pub(super) merge_sha: Option<String>,
+    pub(super) base: Option<String>,
+}
+
 /// Resolved API target for a Git host repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum HostApi {
@@ -111,29 +120,28 @@ fn path_segments(remote: &url::Url) -> Option<Vec<&str>> {
 fn parse_bitbucket_server(remote: &url::Url) -> AppResult<HostApi> {
     let origin = &remote[..url::Position::BeforePath];
     let mut segments = path_segments(remote).ok_or_else(unsupported)?;
-    let (prefix_segs, project, repo) = if segments.len() >= 3
-        && segments[segments.len() - 3].eq_ignore_ascii_case("scm")
-    {
-        let n = segments.len();
-        (&segments[..n - 3], segments[n - 2], segments[n - 1])
-    } else {
-        if segments.len() >= 5
-            && segments
-                .last()
-                .is_some_and(|s| s.eq_ignore_ascii_case("browse"))
-        {
-            segments.pop();
-        }
-        if segments.len() >= 4
-            && segments[segments.len() - 4].eq_ignore_ascii_case("projects")
-            && segments[segments.len() - 2].eq_ignore_ascii_case("repos")
-        {
+    let (prefix_segs, project, repo) =
+        if segments.len() >= 3 && segments[segments.len() - 3].eq_ignore_ascii_case("scm") {
             let n = segments.len();
-            (&segments[..n - 4], segments[n - 3], segments[n - 1])
+            (&segments[..n - 3], segments[n - 2], segments[n - 1])
         } else {
-            return Err(unsupported());
-        }
-    };
+            if segments.len() >= 5
+                && segments
+                    .last()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("browse"))
+            {
+                segments.pop();
+            }
+            if segments.len() >= 4
+                && segments[segments.len() - 4].eq_ignore_ascii_case("projects")
+                && segments[segments.len() - 2].eq_ignore_ascii_case("repos")
+            {
+                let n = segments.len();
+                (&segments[..n - 4], segments[n - 3], segments[n - 1])
+            } else {
+                return Err(unsupported());
+            }
+        };
     let prefix = if prefix_segs.is_empty() {
         String::new()
     } else {
@@ -188,7 +196,10 @@ pub(super) fn candidates(kind: Kind, remote: &url::Url) -> AppResult<Vec<HostApi
                     let prefix = segments[..split].join("/");
                     let project_path = segments[split..].join("/");
                     list.push(HostApi::Gitlab {
-                        base: format!("{origin}/{prefix}/api/v4/projects/{}", encoded(&project_path)),
+                        base: format!(
+                            "{origin}/{prefix}/api/v4/projects/{}",
+                            encoded(&project_path)
+                        ),
                     });
                 }
             }
@@ -241,7 +252,12 @@ pub(super) fn find_call(api: &HostApi, branch: &str, page: usize) -> Call {
 }
 
 /// The open pull request from `branch` in a `find` response.
-pub(super) fn found(api: &HostApi, remote: &url::Url, branch: &str, response: &Value) -> Option<Pull> {
+pub(super) fn found(
+    api: &HostApi,
+    remote: &url::Url,
+    branch: &str,
+    response: &Value,
+) -> Option<Pull> {
     let list = match api {
         HostApi::BitbucketCloud { .. } | HostApi::BitbucketServer { .. } => &response["values"],
         _ => response,
@@ -436,6 +452,59 @@ pub(super) fn close_call(api: &HostApi, number: &str, version: Option<u64>) -> C
     Call { method, url, body }
 }
 
+/// Read one pull request by its host number.
+pub(super) fn pull_state_call(api: &HostApi, number: &str) -> Call {
+    get(match api {
+        HostApi::Github { base, .. } | HostApi::Gitea { base } => format!("{base}/pulls/{number}"),
+        HostApi::Gitlab { base } => format!("{base}/merge_requests/{number}"),
+        HostApi::BitbucketCloud { base } => format!("{base}/pullrequests/{number}"),
+        HostApi::BitbucketServer { base, .. } => format!("{base}/pull-requests/{number}"),
+    })
+}
+
+fn non_empty_str(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Extract merged state, head SHA, merge commit SHA, and base branch from a host's
+/// pull request JSON response. Missing fields leave the corresponding option `None`.
+pub(super) fn parse_pull_state(api: &HostApi, item: &Value) -> PullState {
+    match api {
+        HostApi::Github { .. } | HostApi::Gitea { .. } => PullState {
+            merged: item["merged"].as_bool().unwrap_or(false),
+            head_sha: non_empty_str(&item["head"]["sha"]),
+            merge_sha: non_empty_str(&item["merge_commit_sha"]),
+            base: non_empty_str(&item["base"]["ref"]),
+        },
+        HostApi::Gitlab { .. } => PullState {
+            merged: item["state"].as_str() == Some("merged"),
+            head_sha: non_empty_str(&item["sha"]),
+            merge_sha: non_empty_str(&item["squash_commit_sha"])
+                .or_else(|| non_empty_str(&item["merge_commit_sha"])),
+            base: non_empty_str(&item["target_branch"]),
+        },
+        HostApi::BitbucketCloud { .. } => PullState {
+            merged: item["state"].as_str() == Some("MERGED"),
+            head_sha: non_empty_str(&item["source"]["commit"]["hash"]),
+            merge_sha: non_empty_str(&item["merge_commit"]["hash"]),
+            base: non_empty_str(&item["destination"]["branch"]["name"]),
+        },
+        HostApi::BitbucketServer { .. } => PullState {
+            merged: item["state"].as_str() == Some("MERGED"),
+            head_sha: non_empty_str(&item["fromRef"]["latestCommit"]),
+            merge_sha: non_empty_str(&item["properties"]["mergeCommit"]["id"]),
+            base: non_empty_str(&item["toRef"]["displayId"]).or_else(|| {
+                non_empty_str(&item["toRef"]["id"])
+                    .and_then(|s| s.strip_prefix("refs/heads/").map(str::to_owned))
+            }),
+        },
+    }
+}
+
 /// Post-merge comment call for hosts that do not automatically mark mirrored PRs merged
 /// (Gitea / Forgejo) or where a merge comment records the Hamster merge SHA (Bitbucket Server).
 pub(super) fn merge_comment_call(api: &HostApi, number: &str, text: &str) -> Option<Call> {
@@ -511,7 +580,10 @@ impl<'a> Client<'a> {
     /// Find an open pull request for `branch`. For Gitea / Forgejo, paginates across
     /// up to `GITEA_MAX_PAGES` pages of `GITEA_PAGE_LIMIT` items, stopping early on a
     /// match or short page.
-    pub(super) async fn find_open(&mut self, branch: &str) -> AppResult<Result<Option<Pull>, Response>> {
+    pub(super) async fn find_open(
+        &mut self,
+        branch: &str,
+    ) -> AppResult<Result<Option<Pull>, Response>> {
         let max_pages = if self.kind == Kind::Gitea {
             GITEA_MAX_PAGES
         } else {
@@ -524,7 +596,8 @@ impl<'a> Client<'a> {
             if !response.status.is_success() {
                 return Ok(Err(response));
             }
-            if let Some(found_pull) = found(self.active_api(), self.remote, branch, &response.json) {
+            if let Some(found_pull) = found(self.active_api(), self.remote, branch, &response.json)
+            {
                 return Ok(Ok(Some(found_pull)));
             }
             if self.kind == Kind::Gitea {
@@ -566,8 +639,13 @@ impl<'a> Client<'a> {
         if let HostApi::BitbucketServer { base, .. } = self.active_api().clone() {
             let get_url = format!("{base}/pull-requests/{number}");
             for attempt in 0..2 {
-                let current =
-                    send(self.kind, self.token, get(get_url.clone()), self.development).await?;
+                let current = send(
+                    self.kind,
+                    self.token,
+                    get(get_url.clone()),
+                    self.development,
+                )
+                .await?;
                 if !current.status.is_success() {
                     return Ok(current);
                 }
@@ -593,15 +671,17 @@ impl<'a> Client<'a> {
         if let HostApi::BitbucketServer { base, .. } = self.active_api().clone() {
             let get_url = format!("{base}/pull-requests/{number}");
             for attempt in 0..2 {
-                let current =
-                    send(self.kind, self.token, get(get_url.clone()), self.development).await?;
+                let current = send(
+                    self.kind,
+                    self.token,
+                    get(get_url.clone()),
+                    self.development,
+                )
+                .await?;
                 if !current.status.is_success() {
                     return Ok(current);
                 }
-                if matches!(
-                    current.json["state"].as_str(),
-                    Some("MERGED" | "DECLINED")
-                ) {
+                if matches!(current.json["state"].as_str(), Some("MERGED" | "DECLINED")) {
                     return Ok(current);
                 }
                 let version = current.json["version"].as_u64();
@@ -639,6 +719,20 @@ impl<'a> Client<'a> {
             return Ok(Some(closed));
         }
         Ok(None)
+    }
+
+    /// Read one pull request's merged state, head SHA, merge commit SHA, and base branch.
+    pub(super) async fn pull_state(
+        &mut self,
+        number: &str,
+    ) -> AppResult<Result<PullState, Response>> {
+        let response = self
+            .send_resolved(|api| pull_state_call(api, number))
+            .await?;
+        if !response.status.is_success() {
+            return Ok(Err(response));
+        }
+        Ok(Ok(parse_pull_state(self.active_api(), &response.json)))
     }
 }
 

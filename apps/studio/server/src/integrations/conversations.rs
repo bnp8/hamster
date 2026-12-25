@@ -27,13 +27,21 @@ pub(super) mod admission;
 #[cfg(test)]
 mod admission_tests;
 #[cfg(test)]
+mod delivery_lock_smoke;
+#[cfg(test)]
 pub(crate) mod fake_harness;
 pub(crate) mod host_context;
 pub(crate) mod questions;
+pub(crate) mod reader_tool;
+pub(crate) mod readers;
+#[cfg(test)]
+mod readers_smoke;
+mod speaker;
 pub(crate) mod summary;
 #[cfg(test)]
 mod summary_smoke;
 pub mod transcripts;
+pub(crate) mod turns;
 #[cfg(test)]
 mod workspace_reads_smoke;
 
@@ -48,6 +56,88 @@ pub fn router() -> Router<AppState> {
             get(admission::observe),
         )
         .route("/api/v1/conversations/{id}/stream", get(stream))
+        .route("/api/v1/conversations/{id}/cancellation", post(cancel))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Cancel {
+    operation_id: String,
+}
+
+pub(crate) enum StopOutcome {
+    Requested,
+    Gone,
+}
+
+/// Asks the harness to cancel the conversation's running turn and the tasks it owns. A turn
+/// that already ended makes this a no-op on the harness side.
+pub(crate) async fn stop_turn(state: &AppState, asker: Uuid, id: Uuid) -> AppResult<StopOutcome> {
+    let conversation = load(state, asker, id, "comment").await?;
+    let Some(session) = conversation.session.clone() else {
+        // Delivered, but no session holds it: nothing runs.
+        return Ok(StopOutcome::Gone);
+    };
+    let request = Clients::configured(conversation.org)?
+        .conversation_request(
+            reqwest::Method::POST,
+            &["eve", "v1", "session", session.as_str(), "cancel"],
+            &conversation,
+            asker,
+            state.authz.external_grant_id(),
+        )?
+        .timeout(Duration::from_secs(20))
+        .json(&json!({"tasks": true}));
+    let response = request.send().await.map_err(|error| {
+        tracing::warn!(conversation_id=%id, %error, "Chief cancel did not reach the harness");
+        AppError::Unavailable("Chief's workspace did not receive the cancel. Cancel again.".into())
+    })?;
+    let status = response.status();
+    // A session the harness no longer holds runs nothing either.
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(StopOutcome::Gone);
+    }
+    if status.is_success() {
+        return Ok(StopOutcome::Requested);
+    }
+    tracing::warn!(conversation_id=%id, %status, "Chief cancel refused by the harness");
+    Err(AppError::Unavailable(
+        "Chief's workspace did not accept the cancel. Cancel again.".into(),
+    ))
+}
+
+/// Stop in the Chief view: cancels the person's running ask in their own Chief conversation,
+/// as `update discovery/<invocationId>/cancellation` does over MCP. A thread's conversation
+/// has its own stop.
+async fn cancel(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Cancel>,
+) -> AppResult<Json<Value>> {
+    let conversation = authorized(&state, user.user_id, id, "comment")
+        .await
+        .map_err(|error| match error {
+            AppError::Forbidden => AppError::NotFound,
+            other => other,
+        })?;
+    let chief: bool = sqlx::query_scalar("SELECT NOT isolated AND creation_operation NOT LIKE 'team:%' FROM agent_conversations WHERE id=$1")
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await?;
+    if conversation.thread.is_some() || !chief || (conversation.reader && !conversation.steers) {
+        return Err(AppError::NotFound);
+    }
+    let asker = crate::agent_access::Grant {
+        id: Uuid::nil(),
+        actor_id: user.user_id,
+        org_id: conversation.org,
+        project_id: conversation.project.unwrap_or(conversation.org),
+        client_id: "studio".into(),
+    };
+    super::external_agents::cancel_ask(&state, &asker, user.user_id, id, Some(&input.operation_id))
+        .await
+        .map(Json)
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -89,6 +179,8 @@ struct StreamQuery {
 pub struct Conversation {
     pub id: Uuid,
     pub org: Uuid,
+    /// The member who started it; the agent session is theirs.
+    pub creator: Uuid,
     pub thread: Option<Uuid>,
     pub project: Option<Uuid>,
     pub session: Option<String>,
@@ -104,14 +196,35 @@ pub struct Conversation {
     pub dream_run: Option<&'static str>,
     /// Present for minion-placed work: route and sign for its current generation.
     pub minion: Option<crate::team_work::minion::Route>,
+    /// Opened by a member who did not start this Chief conversation ([`readers`]).
+    pub reader: bool,
+    /// A reader who takes part in its Slack thread, so may also send turns in it
+    /// ([`readers::steers`]); a member the starter added only reads it.
+    pub steers: bool,
 }
 impl Conversation {
+    /// Whom the agent's session belongs to when `sender` sends a turn: the starter of a
+    /// Chief conversation, whoever sends in it (a participant's turn also carries them as
+    /// its signed speaker); the sender in a thread conversation. The agent namespaces each
+    /// delivery by it.
+    pub(crate) fn session_actor(&self, sender: Uuid) -> Uuid {
+        if self.thread.is_none() {
+            self.creator
+        } else {
+            sender
+        }
+    }
+
     fn projection(&self) -> Value {
         let scope = match self.thread {
             None => Some("personal"),
             _ => None,
         };
-        json!({"id":self.id,"orgId":self.org,"threadId":self.thread,"projectId":self.project,"scope":scope,"agentSessionId":self.session,"applicationId":self.application_id,"applicationRevision":self.application_revision})
+        json!({"id":self.id,"orgId":self.org,"threadId":self.thread,"projectId":self.project,"scope":scope,"agentSessionId":self.session,"applicationId":self.application_id,"applicationRevision":self.application_revision,"access":match (self.reader, self.steers) {
+            (false, _) => "owner",
+            (true, true) => "participant",
+            (true, false) => "reader",
+        }})
     }
 }
 pub async fn load(
@@ -168,9 +281,30 @@ pub(crate) async fn authorized(
     let org = row.get("org_id");
     let creator: Uuid = row.get("creator_id");
     let thread: Option<Uuid> = row.get("thread_id");
-    // Chief belongs to its user. Team participation belongs to thread conversations.
-    if (thread.is_none() || thread == Some(org)) && creator != actor {
-        return Err(AppError::Forbidden);
+    // Chief belongs to its user. Team participation belongs to thread conversations. One
+    // started in a shared Slack conversation, or shared by its starter, its other members
+    // may read and message (`readers`): each message is a turn that acts with its sender's
+    // own permissions. Each sender may stop their own turn.
+    let reader = (thread.is_none() || thread == Some(org)) && creator != actor;
+    let mut steers = false;
+    if reader {
+        if !matches!(action, "read" | "comment") || thread == Some(org) {
+            return Err(AppError::Forbidden);
+        }
+        // Anyone who may open it reads it; only a member of its Slack thread, whose
+        // messages carry their name, sends turns in it. A member the starter added reads.
+        let project = row.get("project_id");
+        steers = readers::steers(state, actor, org, id, project)
+            .await?
+            .is_ok();
+        let allowed = steers
+            || (action == "read"
+                && readers::access(state, actor, org, id, project)
+                    .await?
+                    .is_ok());
+        if !allowed {
+            return Err(AppError::Forbidden);
+        }
     }
     // Shared participation never grants access to the coordinating transcript.
     if let Some(owner) =
@@ -182,7 +316,10 @@ pub(crate) async fn authorized(
     {
         return Err(AppError::Forbidden);
     }
-    state.authz.check(actor, org, id, action).await?;
+    // A reader holds no grant on the private conversation: `readers` stood in for it.
+    if !reader {
+        state.authz.check(actor, org, id, action).await?;
+    }
     if thread == Some(org) {
         make_chief_private(state, actor, org, id).await?;
     }
@@ -263,6 +400,7 @@ pub(crate) async fn authorized(
     Ok(Conversation {
         id,
         org,
+        creator,
         thread: thread.filter(|thread| *thread != org),
         project: row.get("project_id"),
         session: row.get("harness_session_id"),
@@ -278,6 +416,8 @@ pub(crate) async fn authorized(
                 .as_deref(),
         ),
         minion: None,
+        reader,
+        steers,
     })
 }
 
@@ -289,6 +429,8 @@ pub(crate) fn dream_run(isolated: bool, operation: Option<&str>) -> Option<&'sta
         Some("memory")
     } else if operation.starts_with(crate::vocabulary::dreaming::RUN_PREFIX) {
         Some("vocabulary")
+    } else if operation.starts_with(crate::knowledge_files::maintenance::RUN_PREFIX) {
+        Some("knowledge")
     } else if operation.starts_with(crate::signal_discovery::CONVERSATION_PREFIX) {
         Some("signals")
     } else {
@@ -594,6 +736,32 @@ async fn ensure_internal(
     tx.commit().await?;
     Ok(id)
 }
+/// The sender's name when the Chief conversation `id` came from a Slack channel thread
+/// whose app is still connected (`readers`); `None` for any other conversation.
+pub(crate) async fn from_slack_thread(
+    state: &AppState,
+    actor: Uuid,
+    id: Uuid,
+) -> AppResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT u.name FROM chat_ask_origins o JOIN chat_installs i ON i.id=o.install_id AND i.revoked_at IS NULL JOIN users u ON u.id=$2 WHERE o.agent_conversation_id=$1 AND o.continued_elsewhere_at IS NULL AND btrim(u.name)<>''",
+    )
+    .bind(id)
+    .bind(actor)
+    .fetch_optional(&state.pool)
+    .await?)
+}
+
+async fn starter(state: &AppState, actor: Uuid, id: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_conversations WHERE id=$1 AND creator_id=$2)",
+    )
+    .bind(id)
+    .bind(actor)
+    .fetch_one(&state.pool)
+    .await?)
+}
+
 async fn message(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -602,21 +770,59 @@ async fn message(
     Json(input): Json<Message>,
 ) -> AppResult<Response> {
     let started = std::time::Instant::now();
-    let result = if admission::requested(&headers) {
-        admission::accept(&state, user.user_id, id, &input).await
-    } else {
-        send(&state, user.user_id, id, &input.operation_id, &input.text)
-            .await
-            .map(|value| Json(value).into_response())
+    // A conversation from a Slack channel thread stays that thread's: a message typed here
+    // reaches Chief as `Name: words`, as one sent there does, and the answer goes back to
+    // the thread too (`chat::worker::follow_hamster_turn`).
+    let slack = from_slack_thread(&state, user.user_id, id).await?;
+    let (text, chat) = match &slack {
+        Some(speaker) => (
+            crate::chat::addressee::said(speaker, &input.text, &[]),
+            Some(json!({"place":"hamster","speaker":speaker})),
+        ),
+        None => (input.text.clone(), None),
     };
-    crate::tenant_activity::ui_message(
-        &state,
-        user.user_id,
-        id,
-        &input.operation_id,
-        crate::tenant_activity::admitted(&result),
-    )
-    .await;
+    let input = Message {
+        operation_id: input.operation_id,
+        text,
+    };
+    // A participant's turn is sent at once (`send`); browser admission queues only the
+    // starter's own messages.
+    let participant = slack.is_some() && !starter(&state, user.user_id, id).await?;
+    let result = if admission::requested(&headers) && !participant {
+        admission::accept(&state, user.user_id, id, &input, chat.as_ref()).await
+    } else {
+        send_scoped(
+            &state,
+            user.user_id,
+            id,
+            &input.operation_id,
+            &input.text,
+            &[],
+            &[],
+            None,
+            MessageOrigin::Ordinary("human"),
+            chat.as_ref(),
+        )
+        .await
+        .map(|value| Json(value).into_response())
+    };
+    // The message is already with Chief: a failure to follow its answer into the Slack
+    // thread is logged, never reported as a failed send.
+    if slack.is_some()
+        && result.is_ok()
+        && let Err(error) =
+            crate::chat::worker::follow_hamster_turn(&state, id, &input.operation_id).await
+    {
+        tracing::warn!(%error, conversation = %id, operation = %input.operation_id, "the answer to a Hamster message will not post in its Slack thread");
+    }
+    if crate::tenant_activity::admitted(&result) {
+        let state = state.clone();
+        let actor = user.user_id;
+        let operation_id = input.operation_id.clone();
+        tokio::spawn(async move {
+            crate::tenant_activity::ui_message(&state, actor, id, &operation_id, true).await;
+        });
+    }
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let error_code = result
         .as_ref()
@@ -676,13 +882,69 @@ pub(super) async fn send_with_provenance(
     file_ids: &[Uuid],
     provenance: Option<&Value>,
 ) -> AppResult<Value> {
-    let origin = if state.authz.external_grant_id().is_some() {
-        MessageOrigin::Ordinary("external_agent")
-    } else {
-        MessageOrigin::Ordinary("human")
-    };
+    let origin = member_origin(state);
     send_scoped(
-        state, actor, id, operation, text, files, file_ids, provenance, origin,
+        state, actor, id, operation, text, files, file_ids, provenance, origin, None,
+    )
+    .await
+}
+
+fn member_origin(state: &AppState) -> MessageOrigin {
+    MessageOrigin::Ordinary(if state.authz.external_grant_id().is_some() {
+        "external_agent"
+    } else {
+        "human"
+    })
+}
+
+/// [`send`] for a message that failed, with the `chat` facts its first send recorded.
+pub(crate) async fn resend(
+    state: &AppState,
+    actor: Uuid,
+    id: Uuid,
+    operation: &str,
+    text: &str,
+    chat: Option<&Value>,
+) -> AppResult<Value> {
+    let origin = member_origin(state);
+    send_scoped(
+        state,
+        actor,
+        id,
+        operation,
+        text,
+        &[],
+        &[],
+        None,
+        origin,
+        chat,
+    )
+    .await
+}
+
+/// A chat app's message: as [`send_with_provenance`] for an external agent, with `chat`
+/// (`{"place","speaker"}`) saying where it came from (`host_context::message`).
+pub(crate) async fn send_chat(
+    state: &AppState,
+    actor: Uuid,
+    id: Uuid,
+    operation: &str,
+    text: &str,
+    files: &[Value],
+    file_ids: &[Uuid],
+    chat: &Value,
+) -> AppResult<Value> {
+    send_scoped(
+        state,
+        actor,
+        id,
+        operation,
+        text,
+        files,
+        file_ids,
+        None,
+        MessageOrigin::Ordinary("external_agent"),
+        Some(chat),
     )
     .await
 }
@@ -706,6 +968,7 @@ pub(crate) async fn send_system(
         &[],
         None,
         MessageOrigin::Ordinary("system"),
+        None,
     )
     .await
 }
@@ -726,6 +989,7 @@ pub(crate) async fn send_team(
         &[],
         None,
         MessageOrigin::Team,
+        None,
     )
     .await
 }
@@ -803,6 +1067,27 @@ enum MessageOrigin {
 /// built.
 pub(crate) const MESSAGE_MAX: usize = 32_000;
 
+/// `value` with every object's keys in the order Postgres `jsonb` keeps them (shorter
+/// first, then bytewise). A message's request is hashed as Studio built it and hashed again
+/// from its stored copy when a queued send is dispatched (`admission::dispatch_one`), so
+/// the two must serialize alike: `{"chat","text","sourceKind"}`, not `"chat"` last.
+pub(crate) fn stored_order(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, stored_order(value)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(stored_order).collect()),
+        other => other,
+    }
+}
+
 async fn send_scoped(
     state: &AppState,
     actor: Uuid,
@@ -813,6 +1098,7 @@ async fn send_scoped(
     file_ids: &[Uuid],
     provenance: Option<&Value>,
     origin: MessageOrigin,
+    chat: Option<&Value>,
 ) -> AppResult<Value> {
     if !matches!(origin, MessageOrigin::Team) {
         let managed: bool =
@@ -839,7 +1125,7 @@ async fn send_scoped(
         MessageOrigin::Team => "external_agent",
     };
     let conversation = authorized(state, actor, id, "comment").await?;
-    if conversation.dream_run == Some("signals") && source_kind != "system" {
+    if matches!(conversation.dream_run, Some("signals" | "knowledge")) && source_kind != "system" {
         return Err(AppError::Forbidden);
     }
     // A follow-up carries the conversation on: its ended questions leave the person's list.
@@ -848,9 +1134,15 @@ async fn send_scoped(
     if let Some(provenance) = provenance {
         payload["provenance"] = provenance.clone();
     }
+    // Where a chat app's message came from, kept beside the words for the send (and a queued
+    // send) to tell the agent as host context.
+    if let Some(chat) = chat {
+        payload["chat"] = chat.clone();
+    }
     if !file_ids.is_empty() {
         payload["attachments"] = json!(file_ids);
     }
+    let mut payload = stored_order(payload);
     // Requests reserved before the source-kind migration must reconcile with
     // their original hash. They cannot later prove an explicit human preference.
     let previous:Option<Value>=sqlx::query_scalar("SELECT request FROM backend_operations WHERE org_id=$1 AND actor_id=$2 AND operation_id=$3 AND resource_id=$4 AND action='agent_message'").bind(conversation.org).bind(actor).bind(operation).bind(id).fetch_optional(&state.pool).await?;
@@ -1008,6 +1300,31 @@ async fn send_upstream(
     let (mut restored, mut rerouted) = (false, false);
     let mut backoff = wait.map(Backoff::start);
     loop {
+        // A participant's turn goes only to an agent that acts on it as them (`speaker`),
+        // asked again for each attempt: a restored session or a new route may reach another
+        // agent. An agent that does not answer yet is waited for like an unreached delivery.
+        if conversation.reader {
+            match speaker::ensure(
+                &state.pool,
+                &Clients::configured(conversation.org)?,
+                &conversation,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(AppError::AgentUnreachable) => {
+                    let waited = match backoff.as_mut() {
+                        Some(backoff) => backoff.pause().await,
+                        None => false,
+                    };
+                    if !waited {
+                        return Err(AppError::AgentUnreachable);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let attempt = send_upstream_once(
             state,
             actor,
@@ -1130,6 +1447,62 @@ pub(crate) fn message_body(text: &str, files: &[Value]) -> Value {
     parts.extend_from_slice(files);
     Value::Array(parts)
 }
+/// Check the same signed workspace generation that will receive the session POST.
+/// A generation change during either request goes through the usual route repair.
+async fn check_review_agent(
+    clients: &Clients,
+    conversation: &Conversation,
+    actor: Uuid,
+) -> AppResult<Option<Upstream>> {
+    enum Probe {
+        Version,
+        Review,
+        Ordinary,
+    }
+    let mut target = conversation.clone();
+    let mut probe = Probe::Version;
+    loop {
+        let path: &[&str] = match probe {
+            Probe::Version => &["version"],
+            _ => &["eve", "v1", "info"],
+        };
+        let request =
+            clients.conversation_request(reqwest::Method::GET, path, &target, actor, None)?;
+        let (status, body) = clients::receive(request.send().await).await?;
+        if status == StatusCode::UNAUTHORIZED {
+            return Ok(Some(Upstream::Unverified));
+        }
+        if matches!(probe, Probe::Review) && status == StatusCode::FORBIDDEN {
+            // A bad grant or revision also refuses the ordinary signed read.
+            // Never remove the review claim from a session request.
+            target.dream_run = None;
+            probe = Probe::Ordinary;
+            continue;
+        }
+        let reply = clients::interpret(status, &body)?;
+        match probe {
+            Probe::Version if reply["component"] == "agent" => {
+                if let Some(max) = reply["interfaces"]["agent-harness"]["serves"]["max"].as_u64() {
+                    return if max >= 6 {
+                        Ok(None)
+                    } else {
+                        Err(AppError::KnowledgeReviewUnsupported)
+                    };
+                }
+                // Shipped L4–L6 binaries return an empty interfaces map. The info
+                // route verifies the same signed dream_run as session creation.
+                // Its own version describes the info document, not agent-harness.
+                probe = Probe::Review;
+            }
+            Probe::Review if reply["kind"] == "eve-agent-info" => return Ok(None),
+            Probe::Ordinary if reply["kind"] == "eve-agent-info" => {
+                return Err(AppError::KnowledgeReviewUnsupported);
+            }
+            _ => return Err(AppError::AgentUnreachable),
+        }
+    }
+}
+
 async fn send_upstream_once(
     state: &AppState,
     actor: Uuid,
@@ -1142,21 +1515,28 @@ async fn send_upstream_once(
     dispatch: operations::Dispatch,
 ) -> AppResult<Upstream> {
     let clients = Clients::configured(conversation.org)?;
-    // Serializes creation and delivery decisions. The upstream delivery IDs are durable
-    // and remain unchanged after response loss or a Studio process restart.
+    // Serializes creation and delivery decisions for this conversation only. The upstream
+    // delivery IDs are durable and remain unchanged after response loss or a Studio process
+    // restart.
+    //
+    // This transaction stays open while the agent is reached, which can wait for a starting
+    // agent. It must not lock the organization row: revocations and model admissions lock that
+    // row `FOR UPDATE`, so one waiting delivery would hold every one of them back across the
+    // organization. Access is checked before dispatch; the agent's own reads and model calls
+    // are checked again as they happen.
     let mut tx = state.pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!("agent-send:{}", conversation.id))
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SELECT id FROM organizations WHERE id=$1 FOR SHARE")
-        .bind(conversation.org)
-        .fetch_one(&mut *tx)
-        .await?;
-    state
-        .authz
-        .check(actor, conversation.org, conversation.id, "comment")
-        .await?;
+    // A participant holds no grant to recheck: their one participant check for this turn ran
+    // as the conversation was opened for it (`authorized`, `readers`).
+    if !conversation.reader {
+        state
+            .authz
+            .check(actor, conversation.org, conversation.id, "comment")
+            .await?;
+    }
     if let Some(provenance) = provenance {
         let source = provenance["sourceId"]
             .as_str()
@@ -1196,6 +1576,12 @@ async fn send_upstream_once(
     let conversation = &current;
     let mut seed = None;
     let route = conversation.minion.as_ref().map(|r| r.binding);
+    if existing.is_none()
+        && conversation.dream_run == Some("knowledge")
+        && let Some(retry) = check_review_agent(&clients, conversation, actor).await?
+    {
+        return Ok(retry);
+    }
     let session = match existing {
         Some(session) => {
             transcripts::bind(&state.pool, conversation.id, &session, route).await?;
@@ -1248,8 +1634,8 @@ async fn send_upstream_once(
                 })?
                 .to_owned();
             // Commit the binding before sending a message so native tool resolvers
-            // on another Pg connection can verify it. The outer conversation and
-            // organization policy locks remain held throughout dispatch.
+            // on another Pg connection can verify it. The conversation's send lock
+            // remains held throughout dispatch.
             let updated=sqlx::query("UPDATE agent_conversations SET harness_session_id=$2 WHERE id=$1 AND harness_session_id IS NULL").bind(conversation.id).bind(&session).execute(&state.pool).await?.rows_affected();
             if updated != 1 {
                 return Err(AppError::Conflict(
@@ -1281,11 +1667,30 @@ async fn send_upstream_once(
             thread_opening = Some((thread, opening));
         }
     }
+    let (project_directory, conversation_media) =
+        if conversation.thread.is_none() && conversation.dream_run.is_none() {
+            let projects = crate::intelligence::projects::directory_for_conversation(
+                state,
+                conversation.org,
+                actor,
+                conversation.project,
+                conversation.id,
+                state.authz.external_grant_id(),
+            )
+            .await?;
+            let media =
+                conversation_media_entries(&state.pool, conversation.org, conversation.id).await?;
+            (projects, media)
+        } else {
+            (Vec::new(), Vec::new())
+        };
     let stable = host_context::stable(
         actor,
         conversation.org,
         conversation.id,
         thread_opening.as_ref().map(|(t, o)| (*t, o.as_str())),
+        &project_directory,
+        &conversation_media,
     );
     let stable_digest = host_context::digest(&stable);
     // The session already holds this exact context unless it changed since, or this is a retry
@@ -1300,7 +1705,42 @@ async fn send_upstream_once(
         .is_none_or(|(digest, delivery)| digest != stable_digest || delivery == upstream_id);
     let mut context = if resend { stable } else { Vec::new() };
     context.extend(seed);
-    context.extend(host_context::message(source_kind, provenance));
+    let chat_client = if source_kind == "external_agent" {
+        match state.authz.external_grant_id() {
+            Some(grant_id) => {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT client_id FROM agent_connections WHERE id=$1",
+                )
+                .bind(grant_id)
+                .fetch_optional(&state.pool)
+                .await?
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let chat: Option<Value> = if chat_client.is_some() || source_kind == "human" {
+        sqlx::query_scalar("SELECT request->'chat' FROM backend_operations WHERE org_id=$1 AND actor_id=$2 AND operation_id=$3 AND resource_id=$4 AND action='agent_message'")
+            .bind(conversation.org)
+            .bind(actor)
+            .bind(operation)
+            .bind(conversation.id)
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten()
+    } else {
+        None
+    };
+    context.extend(crate::chat::incident_thread::host_entry(state, chat.as_ref()).await?);
+    // Its last entry says that the ask follows, so nothing comes after it.
+    context.extend(host_context::message(
+        source_kind,
+        chat_client.as_deref(),
+        provenance,
+        chat.as_ref(),
+        message.as_str(),
+    ));
     let mut body = json!({"message":message});
     if !context.is_empty() {
         body["context"] = json!(context);
@@ -1372,6 +1812,41 @@ async fn send_upstream_once(
     Ok(Upstream::Sent(
         json!({"conversationId":conversation.id,"agentSessionId":returned,"delivery":receipt,"authorId":actor,"operationId":operation,"provenance":provenance}),
     ))
+}
+
+pub(crate) async fn conversation_media_entries(
+    pool: &sqlx::PgPool,
+    org: Uuid,
+    conversation: Uuid,
+) -> AppResult<Vec<host_context::ConversationMediaEntry>> {
+    let rows: Vec<(Uuid, String, String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT m.id, m.kind, a.source, m.caption, a.attached_at \
+         FROM media_attachments a \
+         JOIN media m ON m.id = a.media_id \
+         WHERE a.target_kind = 'conversation' \
+           AND a.target_id = $1 \
+           AND a.removed_at IS NULL \
+           AND m.org_id = $2 \
+           AND m.state = 'ready' \
+         ORDER BY a.attached_at ASC, a.id ASC \
+         LIMIT 20",
+    )
+    .bind(conversation.to_string())
+    .bind(org)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, kind, source, caption, attached_at)| host_context::ConversationMediaEntry {
+                id,
+                kind,
+                source,
+                caption,
+                attached_at,
+            },
+        )
+        .collect())
 }
 /// Delivers one message, waiting out a session the agent is still starting.
 ///
@@ -1527,7 +2002,8 @@ async fn history_from(
 ) -> AppResult<Value> {
     let id = conversation.id;
     let mut projection = conversation.projection();
-    if freshness == Freshness::Required && before.is_none() {
+    let revalidate = freshness == Freshness::Required && before.is_none();
+    if revalidate {
         if conversation.session.is_some() {
             transcripts::sync(state, conversation, actor).await?;
         }
@@ -1542,13 +2018,64 @@ async fn history_from(
         });
     }
     let page = transcripts::events(&state.pool, id, before).await?;
+    // The stored title, so a reader (who has no list entry for it) sees the same title, and
+    // for a reader the starter's name, whose messages are theirs and not the reader's.
+    let (title, starter): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT c.title,u.name FROM agent_conversations c LEFT JOIN users u ON u.id=c.creator_id WHERE c.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?
+    .unwrap_or_default();
+    projection["title"] = json!(title);
+    if conversation.reader {
+        projection["starterName"] = json!(starter.filter(|n| !n.trim().is_empty()));
+    }
+    // A conversation from a Slack channel thread stays that thread's: Chief's answers to
+    // messages typed here post there too, so the page says so beside the composer.
+    let posts_to_slack: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat_ask_origins o JOIN chat_installs i ON i.id=o.install_id AND i.revoked_at IS NULL WHERE o.agent_conversation_id=$1 AND o.continued_elsewhere_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(&state.pool)
+    .await?;
+    projection["postsToSlackThread"] = json!(posts_to_slack);
+    // Who sent each message, from Studio's own record of the sender (the turn it signed),
+    // never from the message's words: a message here may read `Name: words`, as a chat app
+    // sends a person's words, and the page shows it under its recorded sender only. The most
+    // recent 500, which covers every message a page shows. Only messages sent on to Chief:
+    // a refused or withdrawn one stays its sender's.
+    let said: Vec<(Option<String>, Option<String>, Uuid)> = sqlx::query_as(
+        "SELECT b.request->>'text',u.name,b.actor_id FROM backend_operations b LEFT JOIN users u ON u.id=b.actor_id WHERE b.org_id=$1 AND b.resource_id=$2 AND b.action='agent_message' AND b.state IN ('dispatching','unknown','complete') ORDER BY b.updated_at DESC LIMIT 500",
+    )
+    .bind(conversation.org)
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?;
+    projection["said"] = json!(
+        said.into_iter()
+            .rev()
+            .filter_map(|(text, name, sender)| {
+                Some(json!({
+                    "text": text?,
+                    "speaker": name
+                        .map(|n| host_context::speaker_name(&n))
+                        .filter(|n| !n.is_empty()),
+                    "own": sender == actor,
+                }))
+            })
+            .collect::<Vec<_>>()
+    );
     projection["events"] = json!(page.events);
     projection["pendingMessages"] = json!(admission::pending(state, conversation, actor).await?);
     // Older stored events remain; fetch them with `?before=` (never from the harness).
     projection["before"] = json!(page.before);
-    // A history read can wait on the harness while access or source audiences change.
-    // Revalidate the owning conversation before publishing the collected output.
-    authorized(state, actor, id, "read").await?;
+    // A required-fresh read can wait on the harness while access or source audiences
+    // change: revalidate before publishing the collected output. A best-effort or
+    // `?before=` page reads only stored rows after its entry check, like any other read.
+    if revalidate {
+        authorized(state, actor, id, "read").await?;
+    }
     Ok(projection)
 }
 // A stream stays with the binding that opened it. Checking its liveness is read-only
@@ -1559,6 +2086,56 @@ async fn active_stream_route(state: &AppState, binding: Option<Uuid>) -> AppResu
     };
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM team_delivery_bindings b JOIN team_delivery_environments e ON e.thread_id=b.thread_id AND e.generation=b.generation WHERE b.id=$1 AND b.state='active' AND e.phase IN ('starting','active','suspend_requested','quiesced')) OR EXISTS(SELECT 1 FROM team_workspace_bindings b JOIN team_workspaces w ON w.project_id=b.project_id AND w.generation=b.generation WHERE b.id=$1 AND b.state='active' AND w.phase='active')")
         .bind(binding).fetch_one(&state.pool).await?)
+}
+
+/// How often an open conversation stream re-validates session liveness, route
+/// liveness, and conversation authorization. Stream open always validates before
+/// any bytes are sent; mid-stream checks are bounded to this interval so token
+/// bursts do not multiply into per-chunk DB and authz round-trips.
+const STREAM_REAUTHZ_INTERVAL: Duration = Duration::from_secs(5);
+
+fn throttle_stream_reauthz<S, E, F, Fut>(
+    chunks: S,
+    interval: Duration,
+    verified_at: tokio::time::Instant,
+    check: F,
+) -> impl futures::Stream<Item = Result<Vec<u8>, std::io::Error>>
+where
+    S: futures::Stream<Item = Vec<Result<axum::body::Bytes, E>>> + Send + 'static,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<bool, std::io::Error>> + Send,
+{
+    futures::stream::unfold(
+        (Box::pin(chunks), verified_at, check, false),
+        move |(mut chunks, mut last_checked, check, terminated)| async move {
+            if terminated {
+                return None;
+            }
+            let batch = chunks.next().await?;
+            if last_checked.elapsed() >= interval {
+                match check().await {
+                    Ok(true) => last_checked = tokio::time::Instant::now(),
+                    Ok(false) => {
+                        return Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "Access revoked",
+                            )),
+                            (chunks, last_checked, check, true),
+                        ));
+                    }
+                    Err(error) => return Some((Err(error), (chunks, last_checked, check, true))),
+                }
+            }
+            let bytes = batch.into_iter().try_fold(Vec::new(), |mut output, chunk| {
+                output.extend_from_slice(&chunk.map_err(std::io::Error::other)?);
+                Ok(output)
+            });
+            let failed = bytes.is_err();
+            Some((bytes, (chunks, last_checked, check, failed)))
+        },
+    )
 }
 
 async fn stream(
@@ -1577,6 +2154,7 @@ async fn stream(
         }
         result => result?,
     };
+    let verified_at = tokio::time::Instant::now();
     let session = conversation
         .session
         .as_deref()
@@ -1614,13 +2192,13 @@ async fn stream(
         ));
     }
     let route_binding = conversation.minion.as_ref().map(|route| route.binding);
-    // Reauthorize each outgoing batch without resolving or touching the workspace
-    // route again. Reading already-ready chunks together avoids per-token checks.
-    // ready_chunks never waits to fill a batch.
-    let stream = response
-        .bytes_stream()
-        .ready_chunks(16)
-        .then(move |chunks| {
+    // Reauthorize open streams at most once per STREAM_REAUTHZ_INTERVAL without
+    // resolving or touching the workspace route again.
+    let stream = throttle_stream_reauthz(
+        response.bytes_stream().ready_chunks(16),
+        STREAM_REAUTHZ_INTERVAL,
+        verified_at,
+        move || {
             let state = state.clone();
             async move {
                 let active = crate::auth::session_active(&state, user.session_id, user.user_id)
@@ -1632,19 +2210,12 @@ async fn stream(
                         .map_err(std::io::Error::other)?
                     || authorized(&state, user.user_id, id, "read").await.is_err()
                 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "Access revoked",
-                    ));
+                    return Ok(false);
                 }
-                chunks
-                    .into_iter()
-                    .try_fold(Vec::new(), |mut output, chunk| {
-                        output.extend_from_slice(&chunk.map_err(std::io::Error::other)?);
-                        Ok(output)
-                    })
+                Ok(true)
             }
-        });
+        },
+    );
     let stream = crate::intelligence::outbound_connections::redacted_stream(stream);
     let mut output = (StatusCode::OK, Body::from_stream(stream)).into_response();
     output.headers_mut().insert(
@@ -1924,9 +2495,193 @@ mod dream_run_tests {
             dream_run(true, Some("signals-discovery:r")),
             Some("signals")
         );
+        assert_eq!(
+            dream_run(true, Some("knowledge-dream:r")),
+            Some("knowledge")
+        );
+        assert_eq!(dream_run(false, Some("knowledge-dream:r")), None);
         assert_eq!(dream_run(false, Some("signals-discovery:r")), None);
         assert_eq!(dream_run(false, Some("memory-dream:p:r")), None);
         assert_eq!(dream_run(true, Some("wl-chat")), None);
         assert_eq!(dream_run(true, None), None);
+    }
+}
+
+#[cfg(test)]
+mod stream_reauthz_tests {
+    use super::{STREAM_REAUTHZ_INTERVAL, throttle_stream_reauthz};
+    use axum::body::Bytes;
+    use futures::StreamExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn throttled_stream_skips_reauthz_within_interval_and_rechecks_after_interval() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Result<Bytes, std::io::Error>>>();
+        let incoming = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let checks = Arc::new(AtomicUsize::new(0));
+        let checks_clone = checks.clone();
+        let verified_at = tokio::time::Instant::now();
+        let mut stream = Box::pin(throttle_stream_reauthz(
+            incoming,
+            STREAM_REAUTHZ_INTERVAL,
+            verified_at,
+            move || {
+                let checks = checks_clone.clone();
+                async move {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                }
+            },
+        ));
+
+        // 20 rapid chunks inside the 5s window trigger 0 mid-stream re-authz checks
+        // (before throttling, this ran 20 full session+route+authz checks).
+        for i in 0..20 {
+            tx.send(vec![Ok(Bytes::from(format!("chunk-{i}\n")))])
+                .unwrap();
+            let out = stream.next().await.unwrap().unwrap();
+            assert_eq!(out, format!("chunk-{i}\n").into_bytes());
+        }
+        assert_eq!(checks.load(Ordering::SeqCst), 0);
+
+        // Advance past the interval: the next chunk triggers exactly 1 re-authz check.
+        tokio::time::advance(STREAM_REAUTHZ_INTERVAL + Duration::from_millis(1)).await;
+        for i in 20..25 {
+            tx.send(vec![Ok(Bytes::from(format!("chunk-{i}\n")))])
+                .unwrap();
+            let out = stream.next().await.unwrap().unwrap();
+            assert_eq!(out, format!("chunk-{i}\n").into_bytes());
+        }
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+        // Advance past a second interval: triggers a 2nd re-authz check.
+        tokio::time::advance(STREAM_REAUTHZ_INTERVAL).await;
+        tx.send(vec![Ok(Bytes::from_static(b"chunk-25\n"))])
+            .unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), b"chunk-25\n");
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn throttled_stream_terminates_when_session_is_revoked_after_interval() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Result<Bytes, std::io::Error>>>();
+        let incoming = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let allowed = Arc::new(AtomicBool::new(true));
+        let allowed_clone = allowed.clone();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let checks_clone = checks.clone();
+        let verified_at = tokio::time::Instant::now();
+        let mut stream = Box::pin(throttle_stream_reauthz(
+            incoming,
+            STREAM_REAUTHZ_INTERVAL,
+            verified_at,
+            move || {
+                let allowed = allowed_clone.clone();
+                let checks = checks_clone.clone();
+                async move {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    Ok(allowed.load(Ordering::SeqCst))
+                }
+            },
+        ));
+
+        // First chunk passes immediately.
+        tx.send(vec![Ok(Bytes::from_static(b"ok\n"))]).unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), b"ok\n");
+        assert_eq!(checks.load(Ordering::SeqCst), 0);
+
+        // Revoke access and advance past the re-authz interval.
+        allowed.store(false, Ordering::SeqCst);
+        tokio::time::advance(STREAM_REAUTHZ_INTERVAL).await;
+        tx.send(vec![Ok(Bytes::from_static(b"secret\n"))]).unwrap();
+        tx.send(vec![Ok(Bytes::from_static(b"more-secret\n"))])
+            .unwrap();
+
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+        // Once revoked, the stream terminates and never yields subsequent chunks.
+        assert!(stream.next().await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod stored_order_tests {
+    use serde_json::json;
+
+    /// The order Postgres `jsonb` returns an object's keys in, as `admission::dispatch_one`
+    /// re-reads a queued message.
+    fn jsonb_keys(value: &serde_json::Value) -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        keys
+    }
+
+    #[test]
+    fn a_message_request_hashes_alike_from_its_stored_copy() {
+        let mut built = json!({"text":"Max: hi","sourceKind":"external_agent"});
+        built["chat"] = json!({"speaker":"Max","place":"channel"});
+        built["attachments"] = json!([]);
+        let stored = super::stored_order(built.clone());
+        let keys: Vec<String> = stored.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, jsonb_keys(&stored));
+        assert_eq!(keys, ["chat", "text", "sourceKind", "attachments"]);
+        let inner: Vec<&String> = stored["chat"].as_object().unwrap().keys().collect();
+        assert_eq!(inner, ["place", "speaker"]);
+        assert_eq!(stored, built, "the same request, only its keys reordered");
+        // Without the reorder the two serializations differ, so the stored copy's hash would not.
+        assert_ne!(
+            serde_json::to_vec(&built).unwrap(),
+            serde_json::to_vec(&stored).unwrap()
+        );
+    }
+
+    /// A queued message whose stored copy no longer matches its hash (one queued before
+    /// requests were built in stored key order) is marked not sent, so it never holds the
+    /// messages queued after it.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+    async fn postgres_an_unsendable_queued_message_does_not_hold_the_queue() -> anyhow::Result<()> {
+        use crate::system_mcp::events::tests::{member, state_for};
+
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        studio_db::test_util::isolated("unsendable_queued_message", |pool| async move {
+            let state = state_for(pool.clone()).await?;
+            let owner = member(&state, "Queued message owner").await?;
+            sqlx::query("INSERT INTO backend_operations(org_id,resource_id,actor_id,operation_id,action,request_hash,request,state) VALUES($1,$2,$3,'stale','agent_message',$4,$5,'pending')")
+                .bind(owner.org_id)
+                .bind(owner.project_id)
+                .bind(owner.actor_id)
+                .bind("0".repeat(64))
+                .bind(json!({"text":"Max: hi","sourceKind":"external_agent","chat":{"place":"channel","speaker":"Max"},"browserAdmission":true,"queuedAt":"2026-12-18T00:00:00Z"}))
+                .execute(&pool)
+                .await?;
+            assert!(
+                super::admission::dispatch_one(&state).await?,
+                "the queue moves on at once"
+            );
+            let (now, result): (String, serde_json::Value) = sqlx::query_as(
+                "SELECT state,result FROM backend_operations WHERE operation_id='stale'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(now, "rejected");
+            assert_eq!(result["reason"], "not_sent");
+            assert!(
+                !super::admission::dispatch_one(&state).await?,
+                "nothing is left waiting"
+            );
+            Ok(())
+        })
+        .await
     }
 }

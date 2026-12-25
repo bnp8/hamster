@@ -230,6 +230,9 @@ try {
   await waitFor(() => streams.length === 6);
   assert.equal(reads.snapshot, beforeRenewal.snapshot + 1, 'An interrupted active turn reconciles its snapshot once.');
   const recovered = streams.at(-1);
+  // The question is answered first: while one waits, Stop takes the place of Send.
+  inputs = [];
+  recovered.write(JSON.stringify({ type: 'input.resolved', meta: { id: 'input-resolved' }, data: {} }) + '\n');
   recovered.write(JSON.stringify({ type: 'message.completed', meta: { id: 'recovered-reply' }, data: { turnId: 'recover', message: 'Recovered reply' } }) + '\n');
   recovered.write(JSON.stringify({ type: 'turn.completed', meta: { id: 'recovered-turn' }, data: { turnId: 'recover' } }) + '\n');
   await page.getByText('Recovered reply', { exact: true }).waitFor();
@@ -282,7 +285,7 @@ try {
     await consumed(fixture, event('message.appended', 'own-turn', { messageDelta: 'The reply has begun.' }));
     await page.getByText('The reply has begun.', { exact: true }).waitFor();
     await assertOwnMark(false, 'Streaming assistant text hides the working indicator.');
-    assert.equal(await page.getByRole('button', { name: 'Waiting for Chief', exact: true }).isDisabled(), true, 'First assistant text does not finish the confirmed turn.');
+    assert.equal(await page.getByRole('button', { name: 'Stop work', exact: true }).isEnabled({ timeout: 5000 }), true, 'First assistant text does not finish the confirmed turn: it can still be stopped.');
     await consumed(fixture, event('action.started', 'own-turn'));
     await assertOwnMark(true, 'A subsequent tool call resumes the working indicator.');
     const genericLabels = await page.locator(ownActivity).getByText('Working on it…', { exact: true }).evaluateAll(elements => elements.map(element => {
@@ -296,7 +299,7 @@ try {
     await assertOwnMark(false, `${terminal} ends only Chief's own activity.`);
     const failedTurn = page.getByRole('log', { name: 'Conversation', exact: true }).locator('p.failed-turn[role="alert"]');
     if (terminal.endsWith('.failed')) {
-      assert.equal(await failedTurn.filter({ hasText: 'Chief stopped before it finished. Send a message to continue.' }).count(), 1, `${terminal} shows one failed-turn row in the conversation`);
+      assert.equal(await failedTurn.filter({ hasText: 'Hamster stopped before it finished. Send a message to continue.' }).count(), 1, `${terminal} shows one failed-turn row in the conversation`);
       assert.equal(await composerAlerts(), 0, `${terminal} puts nothing in the composer's error slot`);
     } else assert.equal(await failedTurn.count(), 0, `${terminal} shows no failed-turn row`);
     assert.equal(fixture.streams.at(-1).writableEnded, false, 'Terminal work is consumed before HTTP EOF.');
@@ -362,7 +365,8 @@ try {
     assert.ok(fixture.contacts[source] > 0, `The actual conversation observation hits ${source} ${status}.`);
     await assertOwnMark(false, 'Access refusal clears confirmed activity.');
     assert.equal(await page.getByRole('log', { name: 'Conversation', exact: true }).getAttribute('aria-busy'), 'false', 'Access refusal clears responding as well as its mark.');
-    await page.getByRole('button', { name: 'Send message', exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Start new conversation', exact: true }).waitFor();
+    assert.equal(await page.locator('form.chat-composer').count(), 0, 'A refused conversation takes no message and offers no Stop.');
   }
 
   const outage = await freshOwnScenario();
@@ -656,7 +660,7 @@ try {
     await page.goto(`${server.resolvedUrls.local[0]}#system`);
     await input.waitFor();
     await conversationAlert(failure).waitFor();
-    assert.equal(await page.getByText('What should Chief work on?', { exact: true }).count(), 0, 'The empty state does not hide the failure');
+    assert.equal(await page.getByText('Start a thread', { exact: true }).count(), 0, 'The empty state does not hide the failure');
     await sendEnabled('A failed list read leaves Send available');
     await page.unrouteAll();
   }

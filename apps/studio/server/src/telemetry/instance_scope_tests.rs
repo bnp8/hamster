@@ -17,7 +17,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const SMOKE_TOKEN: &str = "instance-telemetry-smoke-token-of-32-chars";
-const WORKSPACE: &str = "workspace-tenant";
+pub(super) const WORKSPACE: &str = "workspace-tenant";
 const INSTANCE_TOKEN: &str = "instance-operator-token";
 const REPOSITORY: &str = "repository-key";
 const REPOSITORY_TENANT: &str = "repository-tenant";
@@ -94,7 +94,11 @@ async fn answer(State(fixture): State<Fixture>, request: Request) -> (StatusCode
     (StatusCode::OK, Json(json!({"items":records})))
 }
 
-fn state(pool: sqlx::PgPool, url: String, authz: crate::authz::Authorization) -> AppState {
+pub(super) fn state(
+    pool: sqlx::PgPool,
+    url: String,
+    authz: crate::authz::Authorization,
+) -> AppState {
     AppState {
         pool,
         config: Arc::new(crate::config::Config {
@@ -119,7 +123,7 @@ fn state(pool: sqlx::PgPool, url: String, authz: crate::authz::Authorization) ->
 
 /// `STUDIO_BACKEND_CREDENTIALS_JSON` with the instance entry for `organization` (none when
 /// `None`) and one repository connection of `repository_org`.
-fn configure(organization: Option<Uuid>, repository_org: Uuid) {
+pub(super) fn configure(organization: Option<Uuid>, repository_org: Uuid) {
     let repository = json!({"organizationId":repository_org,"tenantId":REPOSITORY_TENANT,
         "repo":"/repositories/app.git","signalsToken":"repository-operator"});
     let mut entries = json!({ REPOSITORY: repository });
@@ -132,14 +136,14 @@ fn configure(organization: Option<Uuid>, repository_org: Uuid) {
 }
 
 /// A signed-in browser session against the whole router.
-struct Browser {
+pub(super) struct Browser {
     app: Router,
     cookie: String,
     csrf: String,
 }
 
 impl Browser {
-    async fn sign_in(app: Router) -> anyhow::Result<Self> {
+    pub(super) async fn sign_in(app: Router) -> anyhow::Result<Self> {
         let request = Request::builder()
             .method("POST")
             .uri("/auth/smoke")
@@ -173,7 +177,7 @@ impl Browser {
         Ok(browser)
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         method: &str,
         path: &str,
@@ -198,7 +202,7 @@ impl Browser {
         ))
     }
 
-    async fn get(&self, path: &str) -> anyhow::Result<(StatusCode, Value)> {
+    pub(super) async fn get(&self, path: &str) -> anyhow::Result<(StatusCode, Value)> {
         self.send("GET", path, None).await
     }
 
@@ -619,4 +623,178 @@ async fn postgres_a_member_whose_telemetry_thread_predates_untyped_threads_adds_
         },
     )
     .await
+}
+
+/// Settings takes the longest environment Signals does: the key, given once, reaches the admin.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_128_character_environment_keeps_its_new_key() -> anyhow::Result<()> {
+    let url = std::env::var("TEST_DATABASE_URL")?;
+    let _identity = crate::identity_fixture::Fixture::start().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let routes = Router::new()
+        .fallback(answer)
+        .with_state(Fixture::default());
+    tokio::spawn(axum::serve(listener, routes).into_future());
+    // SAFETY: database tests run one per process (scripts/database_tests.py).
+    unsafe {
+        std::env::set_var("STUDIO_SIGNALS_URL", &origin);
+        std::env::set_var("STUDIO_HARNESS_URL", &origin);
+        std::env::set_var(
+            "STUDIO_HARNESS_SERVICE_SECRET",
+            "instance-telemetry-secret-of-32-bytes",
+        );
+    }
+    studio_db::test_util::isolated("telemetry_long_environment", move |pool| async move {
+        let authz = crate::authz::Authorization::new(pool.clone()).await?;
+        let browser = Browser::sign_in(crate::router(state(pool.clone(), url, authz))).await?;
+        let (_, session) = browser.get("/auth/session").await?;
+        let org: Uuid = session["organizations"][0]["id"]
+            .as_str()
+            .expect("an organization")
+            .parse()?;
+        configure(Some(org), org);
+        let (_, project) = browser
+            .send(
+                "POST",
+                &format!("/api/v1/admin/organizations/{org}/projects"),
+                Some(json!({"name":"First"})),
+            )
+            .await?;
+        let project = project["id"].as_str().expect("a project");
+        let environment = "e".repeat(128);
+        let (status, created) = browser
+            .send(
+                "POST",
+                &format!("/api/v1/organizations/{org}/projects/{project}/telemetry"),
+                Some(json!({"operationId":Uuid::new_v4(),"environment":environment,"name":"web"})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["token"], "application-token");
+        let kept: String = sqlx::query_scalar(
+            "SELECT environment FROM telemetry_applications WHERE credential_id=$1::uuid",
+        )
+        .bind(created["id"].as_str())
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(kept, environment);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_otlp_http_checks_exact_body_limit_and_retry_after() -> anyhow::Result<()> {
+    use axum::{
+        extract::DefaultBodyLimit,
+        http::{HeaderMap, header},
+        routing::post,
+    };
+    const MAX_BODY: usize = 4 * 1024 * 1024;
+    use opentelemetry_proto::tonic::{
+        collector::logs::v1::ExportLogsServiceRequest,
+        common::v1::{AnyValue, any_value::Value as OtlpValue},
+        logs::v1::{LogRecord, ResourceLogs, ScopeLogs},
+    };
+    use prost::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let upstream = tokio::spawn(async move {
+        let fixture = Router::new()
+            .route(
+                "/otlp/v1/logs",
+                post(|headers: HeaderMap, body: axum::body::Bytes| async move {
+                    assert_eq!(body.len(), MAX_BODY);
+                    let batch = ExportLogsServiceRequest::decode(body).unwrap();
+                    assert_eq!(batch.resource_logs.len(), 1);
+                    match headers[header::AUTHORIZATION].to_str().unwrap() {
+                        "Bearer fixture-429" => {
+                            (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "3")])
+                        }
+                        "Bearer fixture-503" => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [(header::RETRY_AFTER, "5")],
+                        ),
+                        other => panic!("unexpected fixture authorization {other}"),
+                    }
+                }),
+            )
+            .layer(DefaultBodyLimit::max(MAX_BODY + 1));
+        axum::serve(listener, fixture).await.unwrap();
+    });
+    let previous = std::env::var_os("STUDIO_SIGNALS_URL");
+    unsafe { std::env::set_var("STUDIO_SIGNALS_URL", &url) };
+    let result = studio_db::test_util::isolated("otlp_http_export", |pool| async move {
+        let authz = crate::authz::Authorization::new(pool.clone()).await?;
+        let app = crate::router(state(pool, url, authz));
+        for (size, status, token, retry_after) in [
+            (
+                MAX_BODY,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Bearer fixture-503",
+                Some("5"),
+            ),
+            (
+                MAX_BODY,
+                StatusCode::TOO_MANY_REQUESTS,
+                "Bearer fixture-429",
+                Some("3"),
+            ),
+            (
+                MAX_BODY + 1,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Bearer fixture-503",
+                None,
+            ),
+        ] {
+            let make_batch = |text| ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs {
+                    scope_logs: vec![ScopeLogs {
+                        log_records: vec![LogRecord {
+                            body: Some(AnyValue {
+                                value: Some(OtlpValue::StringValue(text)),
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            };
+            let overhead = make_batch("x".repeat(size)).encoded_len() - size;
+            let batch = make_batch("x".repeat(size - overhead)).encode_to_vec();
+            assert_eq!(batch.len(), size);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/otlp/v1/logs")
+                        .header(header::AUTHORIZATION, token)
+                        .header(header::CONTENT_TYPE, "application/x-protobuf")
+                        .body(Body::from(batch))?,
+                )
+                .await?;
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .map(|value| value.to_str().unwrap()),
+                retry_after
+            );
+        }
+        Ok(())
+    })
+    .await;
+    unsafe {
+        match previous {
+            Some(previous) => std::env::set_var("STUDIO_SIGNALS_URL", previous),
+            None => std::env::remove_var("STUDIO_SIGNALS_URL"),
+        }
+    }
+    upstream.abort();
+    result
 }
