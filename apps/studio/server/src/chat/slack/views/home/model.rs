@@ -153,6 +153,9 @@ pub(super) struct Snapshot {
     pub(super) team: Vec<Teammate>,
     /// Whether every source of "needs you" answered.
     pub(super) complete: bool,
+    /// Whether Home stopped reading before it saw every thread Building or My threads can list.
+    pub(super) more_building: bool,
+    pub(super) more_mine: bool,
 }
 
 impl Snapshot {
@@ -181,6 +184,8 @@ impl Snapshot {
             mine: keep(&self.mine),
             team: self.team.clone(),
             complete: self.complete,
+            more_building: self.more_building,
+            more_mine: self.more_mine,
         }
     }
 }

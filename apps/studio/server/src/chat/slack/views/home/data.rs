@@ -21,6 +21,9 @@ use uuid::Uuid;
 
 /// How far back Building, Shipped and the team strip look.
 pub(super) const DAYS: i64 = 14;
+/// The most threads Home reads: the project's, and the member's own. The newest come first.
+const PROJECT_THREADS: usize = 80;
+const MY_THREADS: usize = 60;
 
 fn word(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -52,6 +55,8 @@ pub(super) struct Read {
 struct HydratedThreads {
     project: Vec<Value>,
     personal: Vec<Value>,
+    more_project: bool,
+    more_personal: bool,
 }
 
 /// Splits unified thread summaries back into project threads (14d cutoff) and personal threads
@@ -78,7 +83,12 @@ fn split_threads(
             Some(thread)
         })
         .collect();
-    HydratedThreads { project, personal }
+    HydratedThreads {
+        project,
+        personal,
+        more_project: false,
+        more_personal: false,
+    }
 }
 
 /// Readable threads of the project touched in the last [`DAYS`] and the member's own threads
@@ -90,7 +100,8 @@ async fn hydrate_threads(state: &AppState, grant: &Grant) -> AppResult<HydratedT
         .execute(&mut *tx)
         .await?;
     sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
-    let personal_rows: Vec<(Uuid, bool)> = sqlx::query_as(
+    // One id past each limit tells a list that was cut from one that ends there.
+    let mut personal_rows: Vec<(Uuid, bool)> = sqlx::query_as(
         "WITH mine AS MATERIALIZED (
             SELECT r.id,r.updated_at, EXISTS(SELECT 1 FROM audit_events e
                 WHERE e.org_id=$1 AND e.actor_id=$2 AND e.resource_id=r.id AND e.action='local_session'
@@ -99,28 +110,34 @@ async fn hydrate_threads(state: &AppState, grant: &Grant) -> AppResult<HydratedT
             WHERE r.org_id=$1 AND r.project_id=$3
         ) SELECT id,joined FROM mine WHERE id IN (
             SELECT id FROM authz_permitted_resources($1,$2,ARRAY(SELECT id FROM mine),'read') allowed(id)
-        ) ORDER BY updated_at DESC,id LIMIT 60",
+        ) ORDER BY updated_at DESC,id LIMIT $5",
     )
     .bind(grant.org_id)
     .bind(grant.actor_id)
     .bind(grant.project_id)
     .bind(crate::workspace::overlap::ACTIVE_DAYS)
+    .bind(MY_THREADS as i64 + 1)
     .fetch_all(&mut *tx)
     .await?;
-    let project_ids: Vec<Uuid> = sqlx::query_scalar(
+    let mut project_ids: Vec<Uuid> = sqlx::query_scalar(
         "WITH recent AS MATERIALIZED (
             SELECT r.id,r.updated_at FROM resources r JOIN workspace_threads t ON t.id=r.id
             WHERE r.org_id=$1 AND r.project_id=$3 AND r.updated_at>now()-make_interval(days=>$4)
         ) SELECT id FROM recent WHERE id IN (
             SELECT id FROM authz_permitted_resources($1,$2,ARRAY(SELECT id FROM recent),'read') allowed(id)
-        ) ORDER BY updated_at DESC,id LIMIT 80",
+        ) ORDER BY updated_at DESC,id LIMIT $5",
     )
     .bind(grant.org_id)
     .bind(grant.actor_id)
     .bind(grant.project_id)
     .bind(DAYS as i32)
+    .bind(PROJECT_THREADS as i64 + 1)
     .fetch_all(&mut *tx)
     .await?;
+    let more_project = project_ids.len() > PROJECT_THREADS;
+    let more_personal = personal_rows.len() > MY_THREADS;
+    project_ids.truncate(PROJECT_THREADS);
+    personal_rows.truncate(MY_THREADS);
     let mut seen = HashSet::with_capacity(project_ids.len() + personal_rows.len());
     let mut union_ids = Vec::with_capacity(project_ids.len() + personal_rows.len());
     for id in project_ids
@@ -136,7 +153,11 @@ async fn hydrate_threads(state: &AppState, grant: &Grant) -> AppResult<HydratedT
         crate::workspace::summaries_in_tx(state, &mut tx, grant.actor_id, &union_ids).await?;
     tx.commit().await?;
     crate::team_work::status::add_to_summaries(state, grant.actor_id, &mut summaries).await;
-    Ok(split_threads(summaries, &project_ids, &personal_rows))
+    Ok(HydratedThreads {
+        more_project,
+        more_personal,
+        ..split_threads(summaries, &project_ids, &personal_rows)
+    })
 }
 
 /// Changes merged in the last [`DAYS`] on threads the member can read.
@@ -705,6 +726,8 @@ pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
             building: attach_evidence(building),
             shipped: attach_evidence(shipped),
             mine: attach_evidence(mine),
+            more_building: hydrated.more_project,
+            more_mine: hydrated.more_personal,
             team,
             complete: decisions["mine"]["complete"] == true,
         },

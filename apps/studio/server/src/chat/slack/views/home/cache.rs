@@ -278,6 +278,8 @@ pub(super) fn fingerprint(
 ) -> [u8; 32] {
     let mut h = Sha256::new();
     hash_bool(&mut h, read.snapshot.complete);
+    hash_bool(&mut h, read.snapshot.more_building);
+    hash_bool(&mut h, read.snapshot.more_mine);
     hash_rows(&mut h, &read.snapshot.needs);
     hash_rows(&mut h, &read.snapshot.building);
     hash_rows(&mut h, &read.snapshot.shipped);
@@ -500,6 +502,7 @@ mod tests {
                     shipped: 1,
                 }],
                 complete: true,
+                ..Snapshot::default()
             },
             merges: vec![Merge {
                 thread: Uuid::new_v4(),
@@ -674,6 +677,25 @@ mod tests {
                 base.show_update_notice
             )
         );
+
+        // Reaching a read limit changes only the "+", and that changes the fingerprint.
+        for flag in [
+            |s: &mut Snapshot| s.more_building = true,
+            |s: &mut Snapshot| s.more_mine = true,
+        ] {
+            let mut r_more = base.read.clone();
+            flag(&mut r_more.snapshot);
+            assert_ne!(
+                fp_base,
+                fingerprint(
+                    &r_more,
+                    &base.projects,
+                    base.default_project,
+                    &base.profile,
+                    base.show_update_notice
+                )
+            );
+        }
 
         // Changing stage changes fingerprint.
         let mut r_stage = base.read.clone();

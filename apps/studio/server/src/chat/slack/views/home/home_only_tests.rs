@@ -557,6 +557,38 @@ async fn postgres_mark_all_seen_marks_only_what_home_lists() -> anyhow::Result<(
     .await
 }
 
+/// Home knows when it stopped reading: 60 of the member's own threads, 80 of the project's.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_home_knows_when_it_did_not_read_every_thread() -> anyhow::Result<()> {
+    environment();
+    studio_db::test_util::isolated("home_thread_limits", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let mut made = 0;
+        for (threads, building, mine) in [
+            (60, false, false),
+            (61, false, true),
+            (80, false, true),
+            (81, true, true),
+        ] {
+            for i in made..threads {
+                thread(&state, &ana, &format!("Thread {i}")).await?;
+            }
+            made = threads;
+            let snapshot = data::read(&state, &ana).await?.snapshot;
+            assert_eq!(
+                (snapshot.more_building, snapshot.more_mine),
+                (building, mine),
+                "{threads} threads"
+            );
+            assert_eq!(snapshot.mine.len(), threads.min(60), "{threads} threads");
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Home reads from the live change list whether the member can request changes, so an Our Git
 /// change keeps both actions in its menu.
 #[tokio::test]

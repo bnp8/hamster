@@ -1061,13 +1061,13 @@ fn subtitle(
             Some(at) => format!("*{n}* waiting  ·  oldest *{}*", model::age(at, now)),
             None => format!("*{n}* waiting"),
         },
-        Tab::Building => format!("*{n}* in flight across the project"),
+        Tab::Building => format!("*{}* in flight across the project", tab.count(snapshot)),
         Tab::Shipped => format!(
             "*{n}* {} merged in the last {} days",
             if n == 1 { "thread" } else { "threads" },
             data::DAYS
         ),
-        Tab::Mine => format!("*{n}* you own or joined"),
+        Tab::Mine => format!("*{}* you own or joined", tab.count(snapshot)),
     };
     if default {
         format!("{line}  ·  your DM project")
@@ -1309,6 +1309,7 @@ mod tests {
                 })
                 .collect(),
             complete: true,
+            ..model::Snapshot::default()
         }
     }
 
@@ -1575,6 +1576,43 @@ mod tests {
         assert_eq!(
             subtitle(Tab::Mine, &snapshot, false, now),
             "*60* you own or joined"
+        );
+    }
+
+    #[test]
+    fn a_count_home_cut_short_says_there_are_more() {
+        let now = chrono::Utc::now();
+        let mut snapshot = crowded();
+        let said = |snapshot: &model::Snapshot| {
+            let tabs = blocks::tabs(snapshot, Tab::Needs);
+            [
+                tabs[1]["text"]["text"].as_str().unwrap().to_owned(),
+                tabs[3]["text"]["text"].as_str().unwrap().to_owned(),
+                subtitle(Tab::Building, snapshot, false, now),
+                subtitle(Tab::Mine, snapshot, false, now),
+            ]
+        };
+        assert_eq!(
+            said(&snapshot),
+            [
+                "Building · 60",
+                "My threads · 60",
+                "*60* in flight across the project",
+                "*60* you own or joined"
+            ]
+        );
+        snapshot.more_building = true;
+        snapshot.more_mine = true;
+        // Snoozing a row does not make the count complete.
+        let snapshot = snapshot.without_snoozed(&HashSet::from(["building:0".to_owned()]));
+        assert_eq!(
+            said(&snapshot),
+            [
+                "Building · 59+",
+                "My threads · 60+",
+                "*59+* in flight across the project",
+                "*60+* you own or joined"
+            ]
         );
     }
 

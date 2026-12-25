@@ -2,7 +2,7 @@
 //! evidence image. A person linked to Slack shows their Slack photo; anyone else gets drawn
 //! initials.
 use super::super::{Install, api};
-use super::blocks::{Art, Avatar, Preview, TEAM};
+use super::blocks::{Art, Avatar, Preview, TEAM, Tab};
 use super::charts;
 use super::data::Merge;
 use super::images;
@@ -236,7 +236,7 @@ pub(super) async fn pulse(
             .as_deref()
             .map(|o| format!(" (oldest {o})"))
             .unwrap_or_default(),
-        snapshot.building.len(),
+        Tab::Building.count(snapshot),
         merged_today,
         week_total
     );
@@ -246,7 +246,7 @@ pub(super) async fn pulse(
         date,
         needs: snapshot.waiting().count(),
         oldest,
-        building: snapshot.building.len(),
+        building: Tab::Building.count(snapshot),
         freshest,
         merged_today,
         week,
