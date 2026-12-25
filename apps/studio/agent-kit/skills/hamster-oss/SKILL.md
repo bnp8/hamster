@@ -108,7 +108,8 @@ On an instance without threads to join (see the fallback in step 1), the work fi
 records `claim:` and `claim-path:` instead of `thread:`, and close-out adds
 "Claim released or refreshed".
 
-Tick items as they finish. The session hooks write these lines themselves: `joined: yes`
+Tick items as they finish. The session hooks write these lines
+themselves (in Cursor, write them yourself, only after the call succeeds): `joined: yes`
 when a join succeeds, `last-shared: <time>` each time the session puts something on the
 thread, `proposed: <time>` when it publishes a decision proposal there or revises a
 document (`create knowledge/<documentId>/revisions`), and `media-before`, `media-after` and
