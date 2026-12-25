@@ -468,6 +468,29 @@ async function investigateOff(width, view) {
   } finally { await page.close(); }
 }
 
+// Create alert shows only on a record this member's alerts count.
+async function createAlert(width, view, { scope, platform, listed = true, refused = false, shown }) {
+  const span = { ...entries.traces, scope, attributes: { "http.response.status_code": "503" } };
+  const page = await fixture(width, { manager: listed, spans: [span],
+    list: (route, path) => body(route, { items: [path === "traces" ? span : { ...entries.errors, scope, environment: "qa" }] }) });
+  await page.route("**/api/v1/alerts", route => refused ? body(route, { error: "Alerts are unavailable." }, 503) : body(route, {
+    projects: listed ? [{ id: project, orgId: "org-1", name: "Studio", platform }] : [], agents: [], destinations: [], items: [],
+  }));
+  try {
+    const signal = view === "traces" ? traceId : "error-1";
+    const settings = page.waitForResponse("**/api/v1/alerts", { timeout: 2000 }).catch(() => {});
+    await page.goto(`${origin}#${new URLSearchParams({ signals: "", view, signal })}`);
+    await settings;
+    const detail = page.locator('[data-panel-id="detail"]');
+    await detail.getByText(view === "traces" ? "Span ID" : "Error code", { exact: true }).waitFor();
+    const create = detail.getByRole("button", { name: "Create alert", exact: true });
+    if (shown) await create.waitFor();
+    else await page.waitForTimeout(200);
+    await capture(page, `create-alert-${view}-${scope}-${platform ? "platform" : "ordinary"}-${listed ? "manager" : "member"}`);
+    assert.equal(await create.count(), shown ? 1 : 0);
+  } finally { await page.close(); }
+}
+
 async function errorMute(width, manager = true) {
   const entry = { issue_id: "db", reason: "Known issue", muted_by_name: "Viewer", muted_until: new Date(now + 7 * 24 * hour).toISOString() };
   let items = manager ? [] : [entry];
@@ -535,6 +558,14 @@ try {
       ...(width === 1280 ? [["search with error open", () => searchWithErrorOpen(width)]] : []),
       ["trace errors", () => traceErrors(width)],
       ...["traces", "metrics"].map(view => [`investigate off ${view}`, () => investigateOff(width, view)]),
+      ...["traces", "errors"].flatMap(view => [
+        { scope: "product", platform: false, shown: true },
+        { scope: "system", platform: false, shown: false },
+        { scope: "system", platform: true, shown: true },
+        { scope: "product", platform: true, shown: false },
+        { scope: "product", platform: false, listed: false, shown: false },
+        { scope: "product", platform: false, refused: true, shown: false },
+      ].map(options => [`create alert ${view} ${options.scope} ${options.platform ? "platform" : "ordinary"} ${options.listed ?? true}${options.refused ? " refused" : ""}`, () => createAlert(width, view, options)])),
       ["member open incident", () => incidentClose(width, false, "open")],
       ["manager open incident", () => incidentClose(width, true, "open")],
       ["manager recovered incident", () => incidentClose(width, true, "recovered")],
