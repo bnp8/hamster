@@ -3979,6 +3979,29 @@ fn every_contract_says_who_decides_alike() {
     }
 }
 
+/// Each call of a test alert sends one, so a failed one is not called harmless to repeat.
+#[test]
+fn a_failed_settings_change_is_read_before_it_is_repeated() {
+    let test = call(
+        Verb::Update,
+        "settings/instance/alerts/test-destination",
+        Some("{}"),
+    );
+    let recovery = refusal_recovery(
+        &test,
+        AppError::Unavailable("The endpoint did not answer.".into()),
+    );
+    assert!(
+        recovery.contains("Read the page again before calling again")
+            && !recovery.contains("no further effect"),
+        "{recovery}"
+    );
+    // A page that could not be read changed nothing, so it is just read again.
+    let page = call(Verb::Read, "settings/instance/alerts", None);
+    let recovery = refusal_recovery(&page, AppError::Unavailable("Restarting.".into()));
+    assert!(recovery.starts_with("Nothing changed"), "{recovery}");
+}
+
 /// A text-only host reads where a thread stands and its next step, with each link it has.
 #[test]
 fn a_thread_reads_as_its_next_step_in_words() {
