@@ -4061,6 +4061,23 @@ struct PreparedWaiting {
     previews: Vec<String>,
     unlisted_senders: usize,
     staged: ReviewCandidates,
+    /// On Home only: whether the app has a Home tab.
+    home_only: Option<bool>,
+}
+
+/// On Home only no prompt is recorded or settled, so [`prepare_waiting`] can't count them.
+/// `Some` for a linked member no direct message reaches: whether their app has a Home tab.
+async fn home_only(pool: &sqlx::PgPool, install: Uuid, user: &str) -> AppResult<Option<bool>> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT COALESCE(i.app_version,0)>=$3 FROM chat_links l JOIN chat_installs i ON i.id=l.install_id \
+         WHERE l.install_id=$1 AND l.external_user_id=$2 AND l.revoked_at IS NULL AND i.revoked_at IS NULL \
+           AND NOT ({REACHES} AND {SLACK_OPTED_IN})"
+    ))
+    .bind(install)
+    .bind(user)
+    .bind(super::slack::MANIFEST_VERSION_HOME)
+    .fetch_optional(pool)
+    .await?)
 }
 
 pub(super) async fn pending_teammate_messages(state: &AppState, grant: &Grant) -> AppResult<Value> {
@@ -4083,12 +4100,18 @@ async fn prepare_waiting(
     let read = pending_teammate_messages(state, grant).await?;
     let messages = read["messages"].as_array().cloned().unwrap_or_default();
     let more = !read["nextOffset"].is_null();
+    let home_only = home_only(&state.pool, install, user).await?;
     let rows: Vec<(String, Uuid, Value)> = sqlx::query_as(&format!(
         "SELECT p.kind,p.target_id,p.detail FROM chat_prompts p WHERE p.install_id=$1 AND p.external_user_id=$2 \
          AND p.state='open' AND p.kind IN ('thread_question','discovery_input','proposal','review','approval','comment_mention') \
          AND (p.kind<>'review' OR ($4 AND {REVIEW_RECIPIENT})) ORDER BY created_at DESC"
     ))
     .bind(install).bind(user).bind(grant.actor_id).bind(reviews).fetch_all(&state.pool).await?;
+    let rows = if home_only.is_some() {
+        Vec::new()
+    } else {
+        rows
+    };
     // Incidents the hourly limit held back come first: this is all the member hears of them.
     let unsent = super::incident_notice::unsent(&state.pool, install, user).await?;
     let rows: Vec<_> = unsent
@@ -4159,6 +4182,7 @@ async fn prepare_waiting(
         previews,
         unlisted_senders,
         staged,
+        home_only,
     })
 }
 
@@ -4170,9 +4194,11 @@ impl PreparedWaiting {
             more,
             mut previews,
             unlisted_senders,
+            home_only,
             ..
         } = self;
         let origin = state.config.origin().trim_end_matches('/');
+        let see = home_only.map(|home| if home { " on my Home tab or" } else { "" });
         let open = summary_open(origin, &messages);
         let sender_slots = previews.len();
         let rows: Vec<_> = rows
@@ -4197,12 +4223,11 @@ impl PreparedWaiting {
         if total == 0 {
             return (
                 Waiting {
-                    text: if visible.incomplete {
-                        REVIEWS_UNAVAILABLE
-                    } else {
-                        CAUGHT_UP
-                    }
-                    .into(),
+                    text: match see {
+                        Some(home) => in_supabuild(&format!("See what needs you{home}"), origin),
+                        None if visible.incomplete => REVIEWS_UNAVAILABLE.into(),
+                        None => CAUGHT_UP.into(),
+                    },
                     total: 0,
                     messages,
                 },
@@ -4280,9 +4305,12 @@ impl PreparedWaiting {
         } else {
             format!("[{PRODUCT_NAME}]({origin})")
         };
-        lines.push(format!(
-            "_Stop these: `/hamster dm off`, or turn off Slack direct messages in {supabuild}._"
-        ));
+        lines.push(match see {
+            Some(home) => in_supabuild(&format!("See what else needs you{home}"), origin),
+            None => format!(
+                "_Stop these: `/hamster dm off`, or turn off Slack direct messages in {supabuild}._"
+            ),
+        });
         (
             Waiting {
                 text: lines.join("\n"),

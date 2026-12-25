@@ -3409,6 +3409,73 @@ async fn postgres_dm_off_names_slack_home_only_where_the_app_has_it() -> anyhow:
     .await
 }
 
+/// On Home only no prompt is recorded or settled, so `/hamster pending` counts teammate messages
+/// and names Home for the rest. It never says "All caught up", and drops what was recorded before.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_pending_on_home_only_names_home_for_what_it_cannot_count() -> anyhow::Result<()> {
+    // SAFETY: database smokes run one at a time. Teammate messages need the service secret.
+    unsafe { std::env::set_var("STUDIO_HARNESS_SERVICE_SECRET", "m".repeat(48)) };
+    studio_db::test_util::isolated("chat_home_only_pending", |pool| async move {
+        use super::super::{Provider, command::run, slack::MANIFEST_VERSION_HOME};
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let bob = roleplay_eval::teammate(&state, &ana, "Bob").await?;
+        let install = app(&pool, &ana).await?;
+        link(&pool, install, "U1", &bob).await?;
+        let version = |version: i64| {
+            sqlx::query("UPDATE chat_installs SET app_version=$1")
+                .bind(version)
+                .execute(&pool)
+        };
+        version(MANIFEST_VERSION_HOME).await?;
+        let pending = || run(&state, Provider::Slack, install, ana.org_id, "D1", "U1", "pending");
+        assert_eq!(pending().await?, CAUGHT_UP, "Balanced, nothing waits");
+
+        let mut waits = item(7);
+        waits.detail = json!({"text": "Which file?"});
+        insert(&pool, install, "U1", &waits).await?;
+        assert!(pending().await?.contains("1 question waits for you"));
+
+        set_dm(&pool, install, "U1", false).await?;
+        let hamster = format!("<{}|{PRODUCT_NAME}>", state.config.origin().trim_end_matches('/'));
+        let shown = pending().await?;
+        println!("pending on Home only: {shown}");
+        let home = format!("See what needs you on my Home tab or in {hamster}.");
+        assert_eq!(shown, home);
+        // Either switch alone is Home only too; All updates counts again.
+        let switch = |on: bool| {
+            sqlx::query("UPDATE chat_links SET dm_prompts=$1").bind(on).execute(&pool)
+        };
+        switch(true).await?;
+        assert_eq!(pending().await?, home, "Home only saved, messages on");
+        set_slack_profile(&pool, install, "U1", "all").await?;
+        let shown = pending().await?;
+        assert!(shown.contains("1 question waits for you") && shown.contains("dm off"), "{shown}");
+        switch(false).await?;
+        assert_eq!(pending().await?, home, "All updates saved, messages off");
+
+        crate::team_messages::execute(
+            &state,
+            &ana,
+            "messages.send",
+            &json!({"operationId": "hello-bob", "body": "Can you look today?", "memberId": bob.actor_id}),
+        )
+        .await?;
+        let shown = pending().await?;
+        println!("pending on Home only with a message: {shown}");
+        assert!(shown.contains("1 message waits for you"), "{shown}");
+        let rest = format!("See what else needs you on my Home tab or in {hamster}.");
+        assert!(shown.contains(&rest) && !shown.contains("dm off"), "{shown}");
+
+        version(MANIFEST_VERSION_HOME - 1).await?;
+        let shown = pending().await?;
+        assert!(shown.contains(&format!("See what else needs you in {hamster}.")), "{shown}");
+        Ok(())
+    })
+    .await
+}
+
 /// `/hamster dm off` and `dm on` submitted as a private DM with the app. The form is the one
 /// Slack posts for that conversation (`channel_name=directmessage`), including when `channel_id`
 /// is empty. That form used to be refused before the profile write. Mute there does not change it.
