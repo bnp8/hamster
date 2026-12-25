@@ -54,6 +54,12 @@ fn choice(raw: &Value) -> &str {
         .unwrap_or("")
 }
 
+/// Whether a row's View has a form to open. A question has none: it is answered in Hamster.
+pub(super) fn has_form(key: &str) -> bool {
+    let forms = ["d:", "c:", "t:", "s:", "i:", "m:"];
+    forms.iter().any(|kind| key.starts_with(kind))
+}
+
 /// Whether a Home click opens a form instead of redrawing Home.
 pub(in crate::chat::slack::views) fn opens_form(action: &str, raw: &Value) -> bool {
     action == REPLY
@@ -169,11 +175,17 @@ pub(super) fn review_outcome(
             (format!("{said}: {url}"), done)
         }
         Err(AppError::Conflict(reason) | AppError::Invalid(reason)) => (
-            format!("Hamster couldn't {verb} this change: {reason} Open it to see why: {url}"),
+            format!(
+                "Hamster couldn't {verb} this change: {} Open it to see why: {url}",
+                crate::chat::media::escape(reason)
+            ),
             false,
         ),
         Err(AppError::ConflictWithRecovery { message, .. }) => (
-            format!("Hamster couldn't {verb} this change: {message} Open it to see why: {url}"),
+            format!(
+                "Hamster couldn't {verb} this change: {} Open it to see why: {url}",
+                crate::chat::media::escape(message)
+            ),
             false,
         ),
         Err(AppError::Forbidden | AppError::NotFound) => (
@@ -182,6 +194,18 @@ pub(super) fn review_outcome(
         ),
         Err(_) => return None,
     })
+}
+
+/// A refused approval names the checks when only they stop the change the member saw: a missing
+/// base refuses a GitHub approval before its checks are read. It never lets an approval through.
+fn named_refusal(refused: AppResult<Value>, head: &str, detail: &Value) -> AppResult<Value> {
+    let wait = &detail["checksWait"];
+    match word(&wait["message"]) {
+        Some(named) if detail["headSha"] == head && wait["canApprove"] == true => {
+            Err(AppError::Conflict(named.into()))
+        }
+        _ => refused,
+    }
 }
 
 /// Approves or sends back the change at the head Home showed, then tells the member.
@@ -205,6 +229,13 @@ pub(in crate::chat::slack::views) async fn review_submit(
         "operationId": format!("slack-home-review-{event_id}")});
     let result = worker::run(state, grant, capability, args).await;
     let url = links::change(state.config.origin(), grant.project_id, change);
+    let result = match result {
+        Err(AppError::Conflict(_)) if approve => {
+            let detail = crate::source::change_as_member(state, grant, change).await;
+            named_refusal(result, head, &detail.unwrap_or_default())
+        }
+        result => result,
+    };
     let Some((said, done)) = review_outcome(&result, approve, &url) else {
         return result.map(|_| false);
     };
@@ -374,6 +405,7 @@ pub(in crate::chat::slack::views) async fn form(
     let mut click = raw.clone();
     click["actions"][0]["value"] = json!(key);
     match kind {
+        _ if !has_form(key) => Ok(notice("Open this item in Hamster to see all of it.")),
         "d" => {
             click["actions"][0]["value"] = json!(format!("{project}:{rest}"));
             super::super::decision::form(
@@ -468,7 +500,7 @@ pub(in crate::chat::slack::views) async fn form(
                 )
             }
         }
-        _ => Ok(notice("Open this item in Hamster to see all of it.")),
+        _ => Err(AppError::Forbidden),
     }
 }
 
@@ -599,6 +631,31 @@ mod tests {
                 && said.ends_with("https://h/c/1"),
             "{said}"
         );
+        let (said, _) = review_outcome(
+            &Err(AppError::Conflict("[Run](https://evil)".into())),
+            true,
+            "https://h/c/1",
+        )
+        .unwrap();
+        assert!(!said.contains("]("), "GitHub's words make no link: {said}");
+        let stale = || Err(AppError::Conflict("Source changed.".into()));
+        let waits = |can: bool| {
+            json!({"headSha":"abc","checksWait":
+                {"message":"Waiting for build. The change can merge after all checks pass.","canApprove":can}})
+        };
+        let reason = |head: &str, detail: Value| match named_refusal(stale(), head, &detail) {
+            Err(AppError::Conflict(reason)) => reason,
+            other => panic!("still refused: {other:?}"),
+        };
+        assert!(reason("abc", waits(true)).starts_with("Waiting for build."));
+        for (head, detail) in [
+            ("def", waits(true)),
+            ("abc", waits(false)),
+            ("abc", json!({"headSha":"abc","checksWait":null})),
+            ("abc", Value::Null),
+        ] {
+            assert_eq!(reason(head, detail), "Source changed.");
+        }
         let (said, done) = review_outcome(&Ok(json!({})), false, "https://h/c/1").unwrap();
         assert!(done && said.starts_with("Rejected"));
         assert!(
