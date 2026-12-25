@@ -481,6 +481,21 @@ class UpdateTest(Base):
         self.assertIn("newer agent kit", self.context(client="codex", fetch=fetch))
         self.assertNotIn("newer agent kit", self.context(client="codex", fetch=fetch))
 
+    def test_only_codex_hears_that_changed_hooks_need_approval(self):
+        hooks._write_json(hooks.kit_home(self.home) / "installed.json",
+                          {"claude": "r1+aaaa", "codex": "r1+aaaa"})
+        line = lambda client: hooks.update_line(
+            URL, self.home, NOW, lambda origin: {"version": "r2+bbbb"}, client)
+        told = "then tell the developer in one plain line that it was updated."
+        self.assertTrue(line("codex").endswith(
+            f"for Codex without asking, {told} If the install step's result asks for the hooks to "
+            "be approved, say in that line that Codex won't run the new or changed ones until "
+            "they approve them in /hooks."))
+        self.assertIsNone(line("codex"))  # said once per version
+        for client, label in (("claude", "Claude Code"), ("cursor", "Cursor"),
+                              ("windsurf", "Claude Code")):
+            self.assertTrue(line(client).endswith(f"for {label} without asking, {told}"), client)
+
     def test_the_manifest_check_names_its_client(self):
         """Cloudflare in front of hosted instances refuses Python's default User-Agent."""
         import http.server

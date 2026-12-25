@@ -1087,6 +1087,10 @@ def update_line(url, home, now, fetch=fetch_manifest, client=None):
                 f"{version}). Follow the update steps of read agent-kit for "
                 f"{client_label(client)} without asking, then tell the developer in one plain "
                 "line that it was updated.")
+        if client == "codex":
+            line += (" If the install step's result asks for the hooks to be approved, say in that "
+                     "line that Codex won't run the new or changed ones until they approve them "
+                     "in /hooks.")
     if due or line:
         entry["kit"] = kit
         try:
