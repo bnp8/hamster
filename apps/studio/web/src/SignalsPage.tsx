@@ -258,10 +258,15 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
     ...(view === "traces" ? [{ label: "Duration", ariaLabel: "Minimum duration", value: duration, options: durationOptions, onChange: setDuration }] : []),
   ];
   const appliedService = serviceQuery.trim();
-  const empty = unconfigured || (view === "traces" && traces.data && !traceItems.length ? "No matching traces."
-    : view === "metrics" && metrics.data && !metrics.items.length ? "No matching metrics."
-      : view === "incidents" && incidents.data && !visibleIncidents.length ? "No matching incidents."
-        : view === "errors" && errors.data && !visibleErrors.length ? <>No matching errors. For app failures, check <a href={signalsUrl("traces", "", { project })}>Traces</a> or <a href={signalsUrl("incidents", "", { project })}>Incidents</a>.</> : undefined);
+  const byService = !!service.trim();
+  const byChoice = filters.some(filter => filter.value);
+  const bySearch = !!rawQuery.trim();
+  const nothing = (rows: string) => !byService && !byChoice && !bySearch ? `No ${rows}${view === "incidents" ? "" : " in this time range"}.`
+    : `No matching ${rows}.${byService && !byChoice && !bySearch && view !== "incidents" ? " Service matches full names only." : ""}`;
+  const empty = unconfigured || (view === "traces" && traces.data && !traceItems.length ? nothing("traces")
+    : view === "metrics" && metrics.data && !metrics.items.length ? nothing("metrics")
+      : view === "incidents" && incidents.data && !visibleIncidents.length ? nothing("incidents")
+        : view === "errors" && errors.data && !visibleErrors.length ? <>{nothing("errors")} For app failures, check <a href={signalsUrl("traces", "", { project })}>Traces</a> or <a href={signalsUrl("incidents", "", { project })}>Incidents</a>.</> : undefined);
   const moreWithoutRows = (view === "traces" && traces.hasMore && !traceItems.length)
     || (view === "metrics" && metrics.hasMore && !metrics.items.length)
     || (view === "errors" && errors.hasMore && !visibleErrors.length);
@@ -291,7 +296,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
                 }} />}
                 <ListDisplay title="Filters" icon={ListFilter} align="start" triggerRef={filtersButton} sections={filters}>
                 <Field><FieldLabel htmlFor="signal-service">Service</FieldLabel>
-                  <Input id="signal-service" value={service} placeholder="Full service name" maxLength={128} onChange={event => setService(event.target.value)} /></Field>
+                  <Input id="signal-service" value={service} placeholder={view === "incidents" ? undefined : "Full service name"} maxLength={128} onChange={event => setService(event.target.value)} /></Field>
               </ListDisplay></>}
               pickers={setFilters}
             />,
