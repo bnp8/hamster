@@ -441,7 +441,7 @@ async fn finish_delivery(
             "cancelled",
             Some("The destination is gone. Update its webhook."),
         ),
-        Some(Delivery::TooLarge) => ("cancelled", Some("The destination refused this alert.")),
+        Some(Delivery::TooLarge) => ("cancelled", Some("This alert was too large to deliver.")),
         Some(Delivery::Failed(failure)) => ("pending", Some(failure.describe())),
     };
     let mut tx = state.pool.begin().await?;

@@ -37,7 +37,7 @@ function condition(rule: AlertRule) {
   return `${source} above ${rule.threshold} in ${minutes(rule.windowSeconds)}${duration}`;
 }
 function delivery(rule: AlertRule) {
-  if (rule.deliveryPending) return `Delivery pending${rule.lastDeliveryError ? ` · ${rule.lastDeliveryError}` : ''}`;
+  if (rule.deliveryPending) return `Delivery pending${rule.lastDeliveryError ? ` · last problem: ${rule.lastDeliveryError}` : ''}`;
   if (rule.lastDeliveryError) return rule.lastDeliveryError;
   if (rule.lastDeliveryAt) return <>Last delivered <SignalTime value={rule.lastDeliveryAt} /></>;
   return 'No notifications yet';

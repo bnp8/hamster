@@ -103,7 +103,7 @@ try {
   await page.getByText('Delivery pending', { exact: true }).waitFor();
   data = { ...data, items: [{ ...data.items[0], lastDeliveryError: 'The webhook answered with a client error status.' }] };
   await page.reload();
-  await page.getByText('Delivery pending · The webhook answered with a client error status.', { exact: true }).waitFor();
+  await page.getByText('Delivery pending · last problem: The webhook answered with a client error status.', { exact: true }).waitFor();
   await capture('alert-delivery-failing');
   const waiting = data.items[0];
   for (const [state, says] of [
