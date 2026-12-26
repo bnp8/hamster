@@ -353,7 +353,7 @@ fn item(row: &Row, tab: Tab, now: chrono::DateTime<chrono::Utc>) -> Item {
 fn latest(preview: &Preview, rows: &[Row]) -> Option<Value> {
     let row = rows.iter().find(|r| r.key == preview.row)?;
     let more = if row.evidence > 1 {
-        format!("  ·  {} more in Review", row.evidence - 1)
+        format!("  ·  {} more in Hamster", row.evidence - 1)
     } else {
         String::new()
     };
@@ -704,7 +704,7 @@ mod tests {
             images[0]["type"], "context",
             "a thumbnail, not a full image"
         );
-        assert!(json!(images[0]).to_string().contains("2 more in Review"));
+        assert!(json!(images[0]).to_string().contains("2 more in Hamster"));
         assert!(!blocks.iter().any(|b| b["type"] == "image"));
         // An image of a row that is not shown is not drawn.
         let other = list(&shown[..1], false, &art, now, Tab::Building, true, ROOM);
