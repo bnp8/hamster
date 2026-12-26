@@ -360,7 +360,7 @@ try {
   await filter.click();
   await page.getByRole('option', { name: 'production', exact: true }).click();
   await page.keyboard.press('Escape');
-  assert.equal(await filter.innerText(), 'production');
+  assert.equal(await filter.innerText(), 'Environment: production');
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   const { promise: reloadHold, resolve: releaseReload } = Promise.withResolvers();
   let created;
