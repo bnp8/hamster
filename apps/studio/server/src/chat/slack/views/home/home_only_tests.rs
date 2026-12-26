@@ -573,7 +573,6 @@ async fn postgres_a_decision_someone_cannot_make_opens_to_read() -> anyhow::Resu
                 "a&b".repeat(150), editor.actor_id)
         }))
         .await?;
-        let published = named["revision"].clone();
         let named: Uuid = serde_json::from_value(named["documentId"].clone())?;
         for (user, who, document, label) in
             [("U1", &decider, doc, "Decide"), ("U2", &editor, named, "View")]
@@ -618,7 +617,7 @@ async fn postgres_a_decision_someone_cannot_make_opens_to_read() -> anyhow::Resu
         assert!(matches!(refused, Err(AppError::Forbidden)), "{refused:?}");
         // A proposal that changed since Home listed it says so to both of them.
         events::knowledge(&state, &editor, "knowledge.revise", json!({
-            "id":doc, "revision":published, "operationId":"revise-read",
+            "id":doc, "revision":revision, "operationId":"revise-read",
             "content":"---\ntype: Decision\ntitle: Another dashboard\nsupabuild:\n  status: proposed\n---\nA new choice.\n"
         }))
         .await?;
