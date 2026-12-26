@@ -257,12 +257,12 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
     }] : []),
     ...(view === "traces" ? [{ label: "Duration", ariaLabel: "Minimum duration", value: duration, options: durationOptions, onChange: setDuration }] : []),
   ];
-  const appliedService = serviceQuery.trim();
-  const byService = !!service.trim();
+  // Incidents are filtered here as the service is typed; the other lists ask once typing stops.
+  const appliedService = (view === "incidents" ? service : serviceQuery).trim();
   const byChoice = filters.some(filter => filter.value);
   const bySearch = !!rawQuery.trim();
-  const nothing = (rows: string) => !byService && !byChoice && !bySearch ? `No ${rows}${view === "incidents" ? "" : " in this time range"}.`
-    : `No matching ${rows}.${byService && !byChoice && !bySearch && view !== "incidents" ? " Service matches full names only." : ""}`;
+  const nothing = (rows: string) => !appliedService && !byChoice && !bySearch ? `No ${rows}${view === "incidents" ? "" : " in this time range"}.`
+    : `No matching ${rows}.${appliedService && !byChoice && !bySearch && view !== "incidents" ? " Service matches full names only." : ""}`;
   const empty = unconfigured || (view === "traces" && traces.data && !traceItems.length ? nothing("traces")
     : view === "metrics" && metrics.data && !metrics.items.length ? nothing("metrics")
       : view === "incidents" && incidents.data && !visibleIncidents.length ? nothing("incidents")

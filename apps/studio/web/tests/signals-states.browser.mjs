@@ -229,6 +229,11 @@ async function emptyWords(width) {
     await filters.click();
     assert.equal(await service.getAttribute("placeholder"), null, "Incidents match part of a service name");
     await says("No matching incidents.");
+    const applied = page.locator(".list-panel-toolbar").getByRole("combobox", { name: "Service", exact: true });
+    await service.fill("zebra");
+    assert.equal(await applied.innerText(), "Service: zebra", "Incidents filter as the service is typed, and the set filter keeps up");
+    await service.fill("");
+    assert.equal(await applied.count(), 0, "Emptying the service takes its set filter away at once");
   } finally { await page.close(); }
 }
 
