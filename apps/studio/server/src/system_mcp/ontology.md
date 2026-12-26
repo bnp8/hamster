@@ -33,7 +33,8 @@ put the report text in the body (see `feedback`).
   ID you make up for that one change, 1 to 128 letters, digits, `.`, `:`, `_` or `-`. After an
   uncertain result, call again with the **same** path, key and body: the change applies at
   most once. A new key is a new change; the same key with a different body is a `conflict`.
-  A change whose path shows no key is safe to repeat, except a test alert: each call sends another.
+  For a change without a key, follow its `recovery`; don't assume it is safe to repeat.
+  Repeating a test alert can send another.
 - Results are JSON. A refusal is `{error:{code, status, message, retryable, recovery}}`:
   follow `recovery`. A wrong path or verb also returns `allow` (the verbs that path takes)
   and `ontology` (the part of this file that applies).
@@ -1318,7 +1319,7 @@ that turn and wait for the person's answer before introducing code setup or loca
 | `not_found` | No such path, or nothing at that ID that you can see | Use an ID from a result; only this project's items are visible. |
 | `method_not_allowed` | That verb doesn't exist on that path, or the call moved to another verb | Use a verb from `allow`, as `recovery` says. |
 | `invalid_input` | A missing body or key, a malformed ID, or an unknown query name | Fix what `message` names. |
-| `conflict` | The key was used for a different change, or the thing changed | Read it again, then retry with fresh input or a new key. |
+| `conflict` | The key was used for a different change, or the thing changed | Follow `recovery`. |
 | `gone` | The conversation has ended | Start a new ask with a new key. |
 | `not_configured` | An operator has to install or configure something on this installation | Do not retry. Tell the person once, and continue the setup that remains. |
 | `workspace_start_failed` | Chief's workspace could not start; this synchronous request was not queued | Do not retry the call. Tell the person what it says: an operator must restore it, or they can ask again. |

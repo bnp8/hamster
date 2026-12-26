@@ -4090,25 +4090,44 @@ fn an_uncertain_test_alert_is_not_sent_again() {
             );
         }
     }
-    // One that was refused outright sent nothing, so it keeps the settings' own next step.
-    let changed = AppError::Conflict("The destination changed during the test.".into());
-    let recovery = refusal_recovery(&call(Verb::Update, test, Some("{}")), changed);
-    assert!(recovery.starts_with("Nothing changed"), "{recovery}");
+    // A first try may have arrived before the destination changed.
+    let changed = || AppError::Conflict("The destination changed during the test.".into());
+    let result = outcome(&call(Verb::Update, test, Some("{}")), Err(changed()));
+    let error = &result["structuredContent"]["error"];
+    assert_eq!(error["retryable"], false, "{error}");
+    let recovery = error["recovery"].as_str().unwrap();
+    assert!(
+        recovery.contains("may already have reached it")
+            && recovery.contains("only if they ask")
+            && !recovery.contains("Nothing changed"),
+        "{recovery}"
+    );
+    let rename = "settings/organization/projects/rename";
+    assert_eq!(
+        refusal_recovery(&call(Verb::Update, rename, Some("{}")), changed()),
+        "Nothing changed. Read the setting again for its current value or row revision before retrying."
+    );
     // A page that could not be read changed nothing, so it is just read again.
     let page = call(Verb::Read, "settings/instance/alerts", None);
     let recovery = refusal_recovery(&page, AppError::Unavailable("Restarting.".into()));
     assert!(recovery.starts_with("Nothing changed"), "{recovery}");
     // The guide gives no general retry that would send another.
     let guide = INDEX.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(guide.contains("except a test alert: each call sends another"));
+    assert!(guide.contains(
+        "For a change without a key, follow its `recovery`; don't assume it is safe to repeat. Repeating a test alert can send another."
+    ));
     let errors = section("Errors");
-    let row = errors
-        .lines()
-        .find(|line| line.starts_with("| `unavailable`"));
-    assert!(
-        row.is_some_and(|row| row.contains("Follow `recovery`") && !row.contains("Retry")),
-        "{row:?}"
-    );
+    for code in ["unavailable", "conflict"] {
+        let row = errors
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{code}`")));
+        assert!(
+            row.is_some_and(|row| {
+                row.contains("Follow `recovery`") && !row.to_lowercase().contains("retry")
+            }),
+            "{row:?}"
+        );
+    }
 }
 
 /// A text-only host reads where a thread stands and its next step, with each link it has.

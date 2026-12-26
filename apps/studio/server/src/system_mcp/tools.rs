@@ -1638,7 +1638,7 @@ fn refusal(call: &Call, status: u16, message: &str) -> Value {
         ("unavailable" | "internal", Retry::Key) => format!(
             "The change may or may not have applied. Call {label} again with the same key and body: it applies at most once."
         ),
-        ("unavailable" | "internal", _) if call.sends_test_alert() => "The test alert may have been sent, and Settings doesn't show whether it was. Don't call again on your own: each call sends another. Tell the person what the message says, and send another only if they ask.".into(),
+        ("unavailable" | "internal", _) if call.sends_test_alert() => "The test alert may have been sent, and Settings doesn't show whether it was. Don't call again on your own: a repeat can send another. Tell the person what the message says, and send another only if they ask.".into(),
         ("unavailable" | "internal", Retry::Replay) if route.entity() == "settings" => "The change may or may not have applied. Read the page again before calling again.".into(),
         ("unavailable" | "internal", Retry::Replay) => {
             format!("Call {label} again with the same input; repeating it has no further effect.")
@@ -1682,6 +1682,7 @@ fn refusal(call: &Call, status: u16, message: &str) -> Value {
         ("conflict", _) if route.entity() == "feedback" => "Retry with the original report and trace ID, or use a new key for a new report.".into(),
         ("conflict", _) if route.entity() == "source" => concat!("Nothing changed. Do what the message says in ", studio_core::product_name!(), ", then read source again.").into(),
         ("conflict", _) if route.entity() == "memory" => "The fact changed since you read it. Find its current version with search memory?q=<words> or read memory, then retry with that version, or a new key if this one named a different change.".into(),
+        ("conflict", _) if call.sends_test_alert() => "The destination changed while the test was being sent, and the test may already have reached it. Tell the person what the message says, and send another only if they ask.".into(),
         ("conflict", _) if route.entity() == "settings" => "Nothing changed. Read the setting again for its current value or row revision before retrying.".into(),
         ("conflict", _) if ["variables", "secrets"].contains(&route.entity()) => "Nothing changed. Read variables for the current id, kind and revision, then call again with that revision. A secret is removed with secrets/<secretId>/removal. A create with a new name needs a new key.".into(),
         ("conflict", _) => "Read the current state (read threads/<threadId>, read discovery/<invocationId> or read knowledge/<documentId>) and retry with up-to-date input, or a new key if this one named a different change.".into(),
