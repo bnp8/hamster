@@ -164,18 +164,6 @@ impl Tab {
         }
     }
 
-    /// How many wait or are listed: "18+" when Home did not read every thread.
-    pub(super) fn count(self, snapshot: &Snapshot) -> String {
-        // Messages folded after 14 days do not count as waiting, as on the pulse.
-        let (count, more) = match self {
-            Self::Needs => (snapshot.waiting().count(), false),
-            Self::Building => (snapshot.building.len(), snapshot.more_building),
-            Self::Shipped => (snapshot.shipped.len(), false),
-            Self::Mine => (snapshot.mine.len(), snapshot.more_mine),
-        };
-        format!("{count}{}", if more && count > 0 { "+" } else { "" })
-    }
-
     pub(super) fn empty(self, complete: bool) -> &'static str {
         match self {
             Self::Needs if complete => "You're caught up. Nothing waits for you in this project.",
@@ -233,7 +221,11 @@ pub(super) fn tabs(snapshot: &Snapshot, current: Tab) -> Vec<Value> {
     Tab::ALL
         .into_iter()
         .map(|tab| {
-            let count = tab.count(snapshot);
+            // Messages folded after 14 days do not count as waiting, as on the pulse.
+            let count = match tab {
+                Tab::Needs => snapshot.waiting().count(),
+                _ => tab.rows(snapshot).len(),
+            };
             let mut button = json!({"type":"button","action_id":format!("{TAB}:{}", tab.key()),
                 "text":plain(&format!("{} · {count}", tab.label())),"value":tab.key()});
             if tab == current {

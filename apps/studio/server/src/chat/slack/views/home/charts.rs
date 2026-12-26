@@ -33,8 +33,7 @@ pub(super) struct Pulse {
     pub(super) date: String,
     pub(super) needs: usize,
     pub(super) oldest: Option<String>,
-    /// As the Building tab counts it, such as "18+".
-    pub(super) building: String,
+    pub(super) building: usize,
     pub(super) freshest: Option<String>,
     pub(super) merged_today: usize,
     /// Merged per day, oldest first, ending today, with each day's one-letter label.
@@ -60,19 +59,19 @@ pub(super) fn pulse(p: &Pulse) -> Vec<u8> {
 
     let stats = [
         (
-            p.needs.to_string(),
+            p.needs,
             "need you",
             p.oldest.as_ref().map(|o| format!("oldest {o}")),
             AMBER,
         ),
         (
-            p.building.clone(),
+            p.building,
             "building now",
             p.freshest.as_ref().map(|f| format!("latest {f}")),
             BLUE,
         ),
         (
-            p.merged_today.to_string(),
+            p.merged_today,
             "merged today",
             Some(format!(
                 "{} this week",
@@ -84,9 +83,15 @@ pub(super) fn pulse(p: &Pulse) -> Vec<u8> {
     let column = 104.0;
     for (i, (count, label, detail, color)) in stats.into_iter().enumerate() {
         let x = PAD + i as f32 * column;
-        let tone = if count == "0" { MUTED } else { color };
+        let tone = if count == 0 { MUTED } else { color };
         c.circle(x + 4.0, 59.0, 4.0, tone);
-        c.text((x + 14.0, 70.0), &count, 30.0, Weight::Bold, tone);
+        c.text(
+            (x + 14.0, 70.0),
+            &count.to_string(),
+            30.0,
+            Weight::Bold,
+            tone,
+        );
         c.text((x, 92.0), label, 13.0, Weight::Bold, MUTED);
         if let Some(detail) = detail {
             let detail = c.fit(&detail, 12.0, Weight::Regular, column - 8.0);
@@ -293,7 +298,7 @@ mod tests {
             date: "Tue 16 Dec".into(),
             needs: 4,
             oldest,
-            building: "3".into(),
+            building: 3,
             freshest,
             merged_today: 4,
             week: ["W", "T", "F", "S", "S", "M", "T"]
@@ -316,7 +321,7 @@ mod tests {
         // Nothing to report still draws.
         let quiet = Pulse {
             needs: 0,
-            building: "0".into(),
+            building: 0,
             merged_today: 0,
             week: Vec::new(),
             ..sample(None, None)
