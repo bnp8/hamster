@@ -1410,6 +1410,13 @@ impl Call {
     pub fn is_thread(&self) -> bool {
         self.route.operation == "team.get" && self.route.project.is_none()
     }
+
+    /// Whether this sends a test alert. Each call sends one, so an uncertain one is not
+    /// repeated as other unkeyed changes are.
+    fn sends_test_alert(&self) -> bool {
+        self.route.operation == crate::settings::UPDATE
+            && self.arguments["setting"] == "alerts/test-destination"
+    }
 }
 
 pub enum Resolved {
@@ -1579,7 +1586,8 @@ pub(super) fn code(status: u16) -> &'static str {
 
 /// A refusal a client can act on: a stable code, whether retrying can help, and the next step
 /// for this route. `message` is Studio's own wording for the person.
-fn refusal(route: &Route, status: u16, message: &str) -> Value {
+fn refusal(call: &Call, status: u16, message: &str) -> Value {
+    let route = call.route;
     let code = code(status);
     let label = route.label();
     let recovery: String = match (code, route.retry()) {
@@ -1630,8 +1638,8 @@ fn refusal(route: &Route, status: u16, message: &str) -> Value {
         ("unavailable" | "internal", Retry::Key) => format!(
             "The change may or may not have applied. Call {label} again with the same key and body: it applies at most once."
         ),
-        // Each call of a test alert sends one.
-        ("unavailable" | "internal", Retry::Replay) if route.entity() == "settings" => "The change may or may not have applied. Read the page again before calling again. Repeating a test alert sends another one.".into(),
+        ("unavailable" | "internal", _) if call.sends_test_alert() => "The test alert may have been sent, and Settings doesn't show whether it was. Don't call again on your own: each call sends another. Tell the person what the message says, and send another only if they ask.".into(),
+        ("unavailable" | "internal", Retry::Replay) if route.entity() == "settings" => "The change may or may not have applied. Read the page again before calling again.".into(),
         ("unavailable" | "internal", Retry::Replay) => {
             format!("Call {label} again with the same input; repeating it has no further effect.")
         }
@@ -1681,7 +1689,11 @@ fn refusal(route: &Route, status: u16, message: &str) -> Value {
         ("gone", _) => "That conversation has ended. Start a new ask: create discovery?key=<new key> with the request in body.".into(),
         _ => "Correct the input as the message describes and call again.".into(),
     };
-    error(code, status, message, &recovery)
+    let mut refusal = error(code, status, message, &recovery);
+    if call.sends_test_alert() {
+        refusal["error"]["retryable"] = json!(false);
+    }
+    refusal
 }
 
 /// A Settings change refused under the person's own access or the connection's reach.
@@ -2562,7 +2574,7 @@ pub async fn outcome_recorded(
             }
             let refusal = match own {
                 Some(recovery) => self::error(code(status), status, &message, &recovery),
-                None => refusal(call.route, status, &message),
+                None => refusal(call, status, &message),
             };
             result(refusal, true)
         }
@@ -2612,7 +2624,7 @@ pub fn settle(call: &Call, outcome: Result<Value, AppError>) -> Result<Value, Va
             let (status, message) = failure(error);
             Err(match own {
                 Some(recovery) => self::error(code(status), status, &message, &recovery),
-                None => refusal(call.route, status, &message),
+                None => refusal(call, status, &message),
             })
         }
     }

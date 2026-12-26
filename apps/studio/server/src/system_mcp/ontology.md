@@ -33,8 +33,7 @@ put the report text in the body (see `feedback`).
   ID you make up for that one change, 1 to 128 letters, digits, `.`, `:`, `_` or `-`. After an
   uncertain result, call again with the **same** path, key and body: the change applies at
   most once. A new key is a new change; the same key with a different body is a `conflict`.
-  A change whose path shows no key is safe to repeat as it is: the same call again has no
-  further effect.
+  A change whose path shows no key is safe to repeat, except a test alert: each call sends another.
 - Results are JSON. A refusal is `{error:{code, status, message, retryable, recovery}}`:
   follow `recovery`. A wrong path or verb also returns `allow` (the verbs that path takes)
   and `ontology` (the part of this file that applies).
@@ -1326,7 +1325,7 @@ that turn and wait for the person's answer before introducing code setup or loca
 | `rate_limited` | Too many `create feedback/hamster` reports of one kind in the last hour | For your own tool trouble, carry on without sending more for now; for the person's words, tell them it was not recorded and they can send it again later. |
 | `forbidden` | Not yours to do | Follow `recovery`, not a new sign-in. This connection reaches only the projects `read projects` lists. |
 | `unauthorized` | The sign-in expired | Sign in again. `read /` gives `connection.expiresAt`. |
-| `unavailable` / `internal` | {productName} couldn't complete the call | Retry with the same path, key and body. |
+| `unavailable` / `internal` | {productName} couldn't complete the call | Follow `recovery`. |
 
 
 An accepted decision can replace specific passages in an earlier accepted record. Include each target in `supabuild.replaces_passages` as `{document, before, after}`. Give its stable document ID, quote the unique old passage verbatim and include the replacement verbatim in the new decision body. When enabled, knowledge dreaming applies the authorized change after acceptance and preserves the other clauses.

@@ -4042,27 +4042,63 @@ fn every_contract_says_who_decides_alike() {
     }
 }
 
-/// Each call of a test alert sends one, so a failed one is not called harmless to repeat.
+/// Each call of a test alert sends one, and Settings doesn't show whether the first went out.
+/// So an uncertain one is left to the person, while other settings changes are read first.
 #[test]
-fn a_failed_settings_change_is_read_before_it_is_repeated() {
-    let test = call(
-        Verb::Update,
-        "settings/instance/alerts/test-destination",
-        Some("{}"),
-    );
-    let recovery = refusal_recovery(
-        &test,
-        AppError::Unavailable("The endpoint did not answer.".into()),
-    );
-    assert!(
-        recovery.contains("Read the page again before calling again")
-            && !recovery.contains("no further effect"),
-        "{recovery}"
-    );
+fn an_uncertain_test_alert_is_not_sent_again() {
+    let test = "settings/instance/alerts/test-destination";
+    let errors = || {
+        [
+            AppError::Unavailable("The endpoint did not answer.".into()),
+            AppError::Internal(anyhow::anyhow!("lost")),
+        ]
+    };
+    for error in errors() {
+        let result = outcome(&call(Verb::Update, test, Some("{}")), Err(error));
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["retryable"], false, "{error}");
+        let recovery = error["recovery"].as_str().unwrap();
+        assert!(
+            recovery.contains("Don't call again on your own")
+                && recovery.contains("Settings doesn't show whether it was"),
+            "{recovery}"
+        );
+    }
+    for path in [
+        "settings/organization/projects/rename",
+        "settings/instance/alerts/edit",
+        "settings/instance/alerts/delete",
+    ] {
+        for error in errors() {
+            let result = outcome(&call(Verb::Update, path, Some("{}")), Err(error));
+            let error = &result["structuredContent"]["error"];
+            assert_eq!(error["retryable"], true, "{path}: {error}");
+            assert_eq!(
+                error["recovery"],
+                "The change may or may not have applied. Read the page again before calling again.",
+                "{path}"
+            );
+        }
+    }
+    // One that was refused outright sent nothing, so it keeps the settings' own next step.
+    let changed = AppError::Conflict("The destination changed during the test.".into());
+    let recovery = refusal_recovery(&call(Verb::Update, test, Some("{}")), changed);
+    assert!(recovery.starts_with("Nothing changed"), "{recovery}");
     // A page that could not be read changed nothing, so it is just read again.
     let page = call(Verb::Read, "settings/instance/alerts", None);
     let recovery = refusal_recovery(&page, AppError::Unavailable("Restarting.".into()));
     assert!(recovery.starts_with("Nothing changed"), "{recovery}");
+    // The guide gives no general retry that would send another.
+    let guide = INDEX.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(guide.contains("except a test alert: each call sends another"));
+    let errors = section("Errors");
+    let row = errors
+        .lines()
+        .find(|line| line.starts_with("| `unavailable`"));
+    assert!(
+        row.is_some_and(|row| row.contains("Follow `recovery`") && !row.contains("Retry")),
+        "{row:?}"
+    );
 }
 
 /// A text-only host reads where a thread stands and its next step, with each link it has.
