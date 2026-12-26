@@ -608,20 +608,6 @@ async fn postgres_home_knows_when_it_did_not_read_every_thread() -> anyhow::Resu
             );
             assert_eq!(snapshot.mine.len(), threads.min(60), "{threads} threads");
         }
-        // 80 finished threads moved after the one still building, so the read stops before it.
-        let building: Uuid = sqlx::query_scalar("SELECT id FROM workspace_threads WHERE title='Thread 0'")
-            .fetch_one(&pool)
-            .await?;
-        comment(&state, &ana, building, "Still at it").await?;
-        sqlx::query("INSERT INTO thread_closures(thread_id,state,reason) SELECT id,'closed','finished' FROM workspace_threads WHERE id<>$1")
-            .bind(building).execute(&pool).await?;
-        for (moved, count) in [("now()-interval '1 day'", None), ("now()+interval '1 minute'", Some("1+"))] {
-            sqlx::query(&format!("UPDATE resources SET updated_at={moved} WHERE id=$1"))
-                .bind(building).execute(&pool).await?;
-            let snapshot = data::read(&state, &ana).await?.snapshot;
-            assert!(snapshot.more_building);
-            assert_eq!(Tab::Building.count(&snapshot).as_deref(), count, "{moved}");
-        }
         Ok(())
     })
     .await

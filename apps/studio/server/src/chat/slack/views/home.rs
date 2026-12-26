@@ -798,10 +798,8 @@ fn compose_within(page: &Page<'_>, bytes: usize) -> Value {
             super::super::MANIFEST_VERSION,
         ));
     }
-    // Needs you leads with its own line: how many wait, and Mark all seen. A tab that can't say
-    // how many has none.
-    let count = tab.count(snapshot);
-    if tab != Tab::Needs && count.is_some() {
+    // Needs you leads with its own line: how many wait, and Mark all seen.
+    if tab != Tab::Needs {
         blocks.push(json!({"type":"context","elements":[{"type":"mrkdwn",
             "text":subtitle(tab, snapshot, Some(project.id) == page.default_project, page.now)}]}));
     }
@@ -830,7 +828,7 @@ fn compose_within(page: &Page<'_>, bytes: usize) -> Value {
             page.art,
             page.now,
             tab,
-            count.is_some(),
+            snapshot.complete,
             room,
         ));
     }
@@ -1058,19 +1056,18 @@ fn subtitle(
 ) -> String {
     let rows = tab.rows(snapshot);
     let n = rows.len();
-    let count = tab.count(snapshot).unwrap_or_default();
     let line = match tab {
         Tab::Needs => match rows.iter().filter_map(|r| r.at).min() {
             Some(at) => format!("*{n}* waiting  ·  oldest *{}*", model::age(at, now)),
             None => format!("*{n}* waiting"),
         },
-        Tab::Building => format!("*{count}* in flight across the project"),
+        Tab::Building => format!("*{}* in flight across the project", tab.count(snapshot)),
         Tab::Shipped => format!(
             "*{n}* {} merged in the last {} days",
             if n == 1 { "thread" } else { "threads" },
             data::DAYS
         ),
-        Tab::Mine => format!("*{count}* you own or joined"),
+        Tab::Mine => format!("*{}* you own or joined", tab.count(snapshot)),
     };
     if default {
         format!("{line}  ·  your DM project")
@@ -1617,59 +1614,6 @@ mod tests {
                 "*60+* you own or joined"
             ]
         );
-    }
-
-    /// A cut read with nothing to list, every row snoozed here, claims no zero for the project. A
-    /// read that saw every thread still says 0.
-    #[test]
-    fn a_cut_read_with_nothing_to_list_says_no_number() {
-        let mut snapshot = crowded();
-        let rows = snapshot.building.iter().chain(&snapshot.mine);
-        let snoozed: HashSet<String> = rows.map(|r| r.key.clone()).collect();
-        let projects = [candidate("System"), candidate("Platform")];
-        let art = blocks::Art::default();
-        for (cut, building, mine) in [
-            (
-                false,
-                [
-                    "Building · 0",
-                    "*0* in flight",
-                    "Nothing is building in this project right now.",
-                ],
-                [
-                    "My threads · 0",
-                    "*0* you own or joined",
-                    "You have no threads in this project yet.",
-                ],
-            ),
-            (
-                true,
-                [
-                    "Building",
-                    "",
-                    "Nothing is building in this project's most recent threads.",
-                ],
-                [
-                    "My threads",
-                    "",
-                    "Nothing to show from your most recent threads in this project.",
-                ],
-            ),
-        ] {
-            snapshot.more_building = cut;
-            snapshot.more_mine = cut;
-            let left = snapshot.without_snoozed(&snoozed);
-            for (tab, at, [label, line, empty]) in
-                [(Tab::Building, 1, building), (Tab::Mine, 3, mine)]
-            {
-                assert_eq!(blocks::tabs(&left, tab)[at]["text"]["text"], label);
-                let view = compose(&page(&left, &projects, &art, tab, false)).to_string();
-                assert!(view.contains(empty), "{view}");
-                let scope = view.contains("in flight across") || view.contains("you own or joined");
-                assert_eq!(scope, !cut, "{view}");
-                assert!(view.contains(line), "{view}");
-            }
-        }
     }
 
     #[test]
