@@ -128,6 +128,7 @@ try {
   await page.keyboard.press('Enter');
   for (const width of [390, 1543]) {
     await page.setViewportSize({ width, height: 900 });
+    await page.waitForFunction(() => { const box = document.querySelector('[data-slot="popover-content"]').getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth; });
     assert.deepEqual(await panel.evaluate((popup, names) => {
       const box = popup.getBoundingClientRect(), chips = [...popup.querySelectorAll('[aria-label="Environment"] button')].slice(1);
       return { names: chips.map(chip => chip.textContent).join() === names.join(), inWindow: box.left >= 0 && box.right <= innerWidth, sideways: popup.scrollWidth > popup.clientWidth,
