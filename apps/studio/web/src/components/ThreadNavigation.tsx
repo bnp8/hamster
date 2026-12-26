@@ -99,7 +99,7 @@ export function ThreadMessageAction({
                   onKeyDown: (event) => handleListboxKey(event, {
                     count: sending ? 0 : matches.length,
                     active: activeIndex,
-                    onActive: setActive,
+                    onActive: (index) => { setActive(index); document.getElementById(`${listId}-${index}`)?.scrollIntoView({ block: "nearest" }); },
                     onChoose: (index) => void send(matches[index]),
                     onDismiss: () => setOpen(false),
                   }),
