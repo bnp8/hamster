@@ -63,6 +63,15 @@ try {
       fits: group.scrollWidth <= group.clientWidth && group.closest('[data-slot="popover-content"]').scrollWidth <= group.closest('[data-slot="popover-content"]').clientWidth })),
     { names: ['Any', '10 ms+', '100 ms+', '1 s+', '10 s+'], rows: 1, fits: true }, `At ${width}px the durations share one row in the panel`);
   };
+  const rowsPerGroup = () => page.locator('[data-slot="popover-content"]').evaluate(panel => ({ sideways: panel.scrollWidth > panel.clientWidth,
+    rows: [...panel.querySelectorAll('.list-display-chips')].map(group => new Set([...group.children].map(chip => chip.offsetTop)).size) }));
+  await page.setViewportSize({ width: 320, height: 700 });
+  for (const [hash, name, groups] of [[`#signals&project=${project}&view=incidents`, 'Filters', 2], ['#threads', 'Display', 2]]) {
+    await page.goto(`${server.resolvedUrls.local[0]}tests/thread-list.html?toolbar=${++navigation}${hash}`);
+    await page.getByRole('button', { name, exact: true }).click();
+    await page.locator('[data-slot="popover-content"]').waitFor();
+    assert.deepEqual(await rowsPerGroup(), { sideways: false, rows: Array(groups).fill(1) }, `${hash} at 320px: each set of choices keeps one row in the panel`);
+  }
   for (const width of [320, 360, 390, 430]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto(`${server.resolvedUrls.local[0]}tests/thread-list.html?toolbar=${++navigation}#signals&project=${project}&view=traces`);
@@ -77,8 +86,11 @@ try {
     await page.getByRole('group', { name: 'Status', exact: true }).getByRole('button', { name: 'Error', exact: true }).click();
     await page.getByRole('textbox', { name: 'Service', exact: true }).fill('queue');
     await page.getByRole('combobox', { name: 'Service', exact: true }).waitFor();
-    assert.deepEqual(await shown(), ['Last hour', 'Error', 'queue'], 'On a phone a set filter shows its value');
-    assert.equal(await page.locator('.list-panel-toolbar').evaluate(bar => bar.offsetHeight), 72, 'On a phone two set filters share one row with the time range and Filters');
+    assert.deepEqual(await shown(), ['Last hour', 'Status: Error', 'Service: queue'], 'On a phone a set filter says which filter it is');
+    assert.deepEqual(await page.locator('.list-panel-toolbar').evaluate(bar => {
+      const box = bar.getBoundingClientRect(), filters = bar.querySelector('[aria-label="Filters"]').getBoundingClientRect();
+      return { height: bar.offsetHeight, filters: [filters.left - box.left, filters.top - box.top].map(Math.round) };
+    }), { height: 112, filters: [104, 40] }, 'On a phone Filters keeps its place beside the time range, and two set filters add at most one row');
   }
   await page.setViewportSize({ width: 1543, height: 900 });
   await page.goto(`${server.resolvedUrls.local[0]}tests/thread-list.html?toolbar=${++navigation}#signals&project=${project}&view=traces&signal=${'1'.repeat(32)}`);
@@ -114,11 +126,11 @@ try {
   await named;
   await applied('Service').waitFor();
   await page.keyboard.press('Escape');
-  assert.deepEqual(await row(), { height: 32, fits: true, controls: ['Search traces', 'Time range', 'Status', 'Service', 'Filters'] }, 'Set filters show on the row');
+  assert.deepEqual(await row(), { height: 32, fits: true, controls: ['Search traces', 'Time range', 'Filters', 'Status', 'Service'] }, 'Set filters show on the row, after Filters');
   assert.deepEqual(await shown(), ['Last hour', 'Status: Error', 'Service: queue'], 'A set filter says which filter it is');
-  for (const name of ['Status', 'Service']) {
+  for (const [name, none] of [['Status', 'All'], ['Service', 'Any']]) {
     await applied(name).click();
-    await page.getByRole('option', { name: 'Any', exact: true }).click();
+    await page.getByRole('option', { name: none, exact: true }).click();
     await applied(name).waitFor({ state: 'detached' });
     await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Filters');
   }
@@ -134,19 +146,19 @@ try {
   await page.keyboard.press('Enter');
   await panel.waitFor();
   await page.waitForFunction(() => document.activeElement?.closest('[data-slot="popover-content"]') && document.activeElement.textContent === 'All');
-  for (let step = 0; step < 7; step++) await page.keyboard.press('ArrowRight');
-  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'OK', 'Arrow keys reach every choice in the panel');
+  for (let step = 0; step < 4; step++) await page.keyboard.press('ArrowRight');
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'OK', 'Arrow keys reach every chip in the panel');
   const chosen = request('status', 'ok');
   await page.keyboard.press('Enter');
   await chosen;
   await closed();
-  await page.keyboard.press('Shift+Tab');
-  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Status', 'The set filter comes before Filters');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Status', 'The set filter comes after Filters');
   await page.keyboard.press('Enter');
   const option = name => page.waitForFunction(text => document.activeElement?.role === 'option' && document.activeElement.textContent === text, name);
   await option('OK');
   await page.keyboard.press('Home');
-  await option('Any');
+  await option('All');
   await page.keyboard.press('Enter');
   await applied('Status').waitFor({ state: 'detached' });
   await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Filters');
@@ -154,12 +166,18 @@ try {
   for (const width of [390, 1543]) {
     await page.setViewportSize({ width, height: 900 });
     await page.waitForFunction(() => { const box = document.querySelector('[data-slot="popover-content"]').getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth; });
-    assert.deepEqual(await panel.evaluate((popup, names) => {
-      const box = popup.getBoundingClientRect(), chips = [...popup.querySelectorAll('[aria-label="Environment"] button')].slice(1);
+    await panel.getByRole('combobox', { name: 'Environment', exact: true }).click();
+    const list = page.locator('.pill-picker-popup:visible');
+    await list.waitFor();
+    assert.deepEqual(await list.evaluate((popup, names) => {
+      const box = popup.getBoundingClientRect(), chips = [...popup.querySelectorAll('[role="option"] .overlay-item-label')].slice(1);
       return { names: chips.map(chip => chip.textContent).join() === names.join(), inWindow: box.left >= 0 && box.right <= innerWidth, sideways: popup.scrollWidth > popup.clientWidth,
         endings: chips.map(chip => { const end = document.createRange(); end.setStart(chip.lastChild, chip.textContent.length - 5); end.setEnd(chip.lastChild, chip.textContent.length);
           const text = end.getBoundingClientRect(), edge = chip.getBoundingClientRect(); return text.left >= edge.left && text.right <= edge.right && text.bottom <= edge.bottom && edge.right <= box.right; }) };
-    }, environments), { names: true, inWindow: true, sideways: false, endings: [true, true] }, `At ${width}px long environment names wrap in the panel, so the endings that tell them apart show`);
+    }, environments), { names: true, inWindow: true, sideways: false, endings: [true, true] }, `At ${width}px long environment names wrap in their list, so the endings that tell them apart show`);
+    await page.keyboard.press('Escape');
+    await list.waitFor({ state: 'detached' });
+    assert.ok(await panel.isVisible(), 'Escape closes the environment list and leaves the panel open');
   }
   await page.setViewportSize({ width: 1543, height: 320 });
   await service.fill('s'.repeat(128));
