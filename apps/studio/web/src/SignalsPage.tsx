@@ -292,7 +292,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
               ]}
               actions={<ListDisplay title="Filters" icon={ListFilter} triggerRef={filtersButton} sections={filters}>
                 <Field><FieldLabel htmlFor="signal-service">Service</FieldLabel>
-                  <Input id="signal-service" value={service} maxLength={128} onChange={event => setService(event.target.value)} /></Field>
+                  <Input id="signal-service" value={service} placeholder="Full service name" maxLength={128} onChange={event => setService(event.target.value)} /></Field>
               </ListDisplay>}
             />,
         }}>
