@@ -38,8 +38,8 @@ const ranges = [
   { value: "24", label: "Last 24 hours" }, { value: "168", label: "Last 7 days" }, { value: "720", label: "Last 30 days" },
 ];
 const durationOptions = [
-  { value: "", label: "Any" }, { value: "10", label: "10 ms or more" }, { value: "100", label: "100 ms or more" },
-  { value: "1000", label: "1 s or more" }, { value: "10000", label: "10 s or more" },
+  { value: "", label: "Any" }, { value: "10", label: "10 ms+" }, { value: "100", label: "100 ms+" },
+  { value: "1000", label: "1 s+" }, { value: "10000", label: "10 s+" },
 ];
 const statusOptions = {
   traces: [{ value: "", label: "Any" }, { value: "error", label: "Error" }, { value: "ok", label: "OK" }, { value: "unset", label: "No status" }],
@@ -263,7 +263,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
       label: "Status", ariaLabel: "Status", value: statuses[view], options: statusOptions[view],
       onChange: (value: string) => setStatuses(previous => ({ ...previous, [view]: value })),
     }] : []),
-    ...(view === "traces" ? [{ label: "Duration", ariaLabel: "Minimum duration", value: duration, options: durationOptions, onChange: setDuration }] : []),
+    ...(view === "traces" ? [{ label: "Duration", ariaLabel: "Minimum duration", value: duration, options: durationOptions, onChange: setDuration, oneRow: true }] : []),
   ];
   const appliedService = serviceQuery.trim();
   // A set filter joins the row as its own picker; clearing it there removes the picker, so focus moves to Filters.

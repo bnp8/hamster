@@ -56,6 +56,13 @@ try {
     assert.ok(layout.filterRows <= 3, `${item.title} at 390px: filters share rows instead of stacking one per row (${layout.filterRows} rows)`);
   }
   const shown = () => page.locator('.list-panel-filters').getByRole('combobox').evaluateAll(pills => pills.map(pill => pill.innerText.trim()));
+  const oneRowOfDurations = async width => {
+    const durations = page.getByRole('group', { name: 'Minimum duration', exact: true });
+    await durations.waitFor();
+    assert.deepEqual(await durations.evaluate(group => ({ names: [...group.children].map(chip => chip.textContent), rows: new Set([...group.children].map(chip => chip.offsetTop)).size,
+      fits: group.scrollWidth <= group.clientWidth && group.closest('[data-slot="popover-content"]').scrollWidth <= group.closest('[data-slot="popover-content"]').clientWidth })),
+    { names: ['Any', '10 ms+', '100 ms+', '1 s+', '10 s+'], rows: 1, fits: true }, `At ${width}px the durations share one row in the panel`);
+  };
   for (const width of [320, 360, 390, 430]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto(`${server.resolvedUrls.local[0]}tests/thread-list.html?toolbar=${++navigation}#signals&project=${project}&view=traces`);
@@ -64,8 +71,9 @@ try {
       const box = bar.getBoundingClientRect(), at = el => { const r = el.getBoundingClientRect(); return [r.left - box.left, r.top - box.top].map(Math.round); };
       return { search: Math.round(bar.querySelector('.search-input').getBoundingClientRect().width - box.width), range: at(bar.querySelector('[aria-label="Time range"]')), filters: at(bar.querySelector('[aria-label="Filters"]')) };
     }), { search: 0, range: [0, 40], filters: [104, 40] }, `Signals at ${width}px: search spans the first row, then the time range and Filters share one row from the same left edge`);
-    if (width !== 390) continue;
     await page.getByRole('button', { name: 'Filters', exact: true }).click();
+    await oneRowOfDurations(width);
+    if (width !== 390) continue;
     await page.getByRole('group', { name: 'Status', exact: true }).getByRole('button', { name: 'Error', exact: true }).click();
     await page.getByRole('textbox', { name: 'Service', exact: true }).fill('queue');
     await page.getByRole('combobox', { name: 'Service', exact: true }).waitFor();
@@ -83,6 +91,14 @@ try {
   const applied = name => toolbar.getByRole('combobox', { name, exact: true });
   const request = (name, value) => page.waitForRequest(sent => new URL(sent.url()).pathname.endsWith('/telemetry/traces') && new URL(sent.url()).searchParams.get(name) === value);
   await filters.click();
+  await oneRowOfDurations(1543);
+  const slow = request('min_duration_ms', '1000');
+  await page.getByRole('button', { name: '1 s+', exact: true }).click();
+  await slow;
+  await applied('Minimum duration').waitFor();
+  assert.deepEqual(await shown(), ['Last hour', 'Duration: 1 s+'], 'A set duration reads the same on the row');
+  await page.getByRole('group', { name: 'Minimum duration', exact: true }).getByRole('button', { name: 'Any', exact: true }).click();
+  await applied('Minimum duration').waitFor({ state: 'detached' });
   const failing = request('status', 'error');
   await page.getByRole('group', { name: 'Status', exact: true }).getByRole('button', { name: 'Error', exact: true }).click();
   await failing;

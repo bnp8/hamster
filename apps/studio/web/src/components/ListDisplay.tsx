@@ -13,13 +13,13 @@ export const cardViews: Option[] = [{ value: "list", label: "List", icon: List }
 /* v1 display-settings chips: outline when idle, secondary when chosen. This stays apart
    from PageTabs, whose muted ghost tabs are a different v1 control; both use Button. On touch screens
    the chips grow and spread so their 44px targets never overlap. A long choice wraps, so its ending stays in view. */
-function ChipGroup({ label, ariaLabel, value, onChange, options, size }: {
+function ChipGroup({ label, ariaLabel, value, onChange, options, size, oneRow }: {
   label?: string; ariaLabel: string; value: string; onChange: (value: string) => void;
-  options: Option[]; size: "view" | "option";
+  options: Option[]; size: "view" | "option"; oneRow?: boolean;
 }) {
   return <div>
     {label && <div className="mb-2 text-sm font-medium text-foreground">{label}</div>}
-    <div className={cn("list-display-chips flex gap-1 pointer-coarse:gap-3", size === "view" ? "flex-nowrap" : "w-0 min-w-full flex-wrap")} role="group" aria-label={ariaLabel}>
+    <div className={cn("list-display-chips flex gap-1 pointer-coarse:gap-3", size === "view" ? "flex-nowrap" : oneRow ? "flex-nowrap pointer-coarse:gap-1" : "w-0 min-w-full flex-wrap")} role="group" aria-label={ariaLabel}>
       {options.map(({ value: option, label, icon: Icon }) =>
         <Button key={option} type="button" size={size === "view" ? "sm" : "xs"} variant={option === value ? "secondary" : "outline"} className={cn("gap-1.5", touchTarget, size === "view" ? "h-(--height-control-sm) px-3 pointer-coarse:h-(--height-control)"
             : "h-auto min-h-(--height-control-xs) max-w-full rounded-2xl py-0.5 text-left wrap-anywhere whitespace-normal pointer-coarse:min-h-(--height-control)")}
@@ -40,8 +40,9 @@ function moveFocus(event: KeyboardEvent<HTMLDivElement>) {
   chips[(index + step + chips.length) % chips.length]?.focus();
 }
 
-/** One more labelled row of choices, such as a sort order or an on/off switch. */
-export type ListDisplaySection = { label: string; ariaLabel: string; value: string; onChange: (value: string) => void; options: Option[] };
+/** One more labelled row of choices, such as a sort order or an on/off switch.
+ * `oneRow` widens the panel to keep a few short choices together; each must be at least 40px wide to keep its touch target clear. */
+export type ListDisplaySection = { label: string; ariaLabel: string; value: string; onChange: (value: string) => void; options: Option[]; oneRow?: boolean };
 
 /** Labelled choices behind one toolbar button: a list's display settings, or its filters under their own `title` and `icon`.
  * `children` follow the choices, for a setting that is typed. */
