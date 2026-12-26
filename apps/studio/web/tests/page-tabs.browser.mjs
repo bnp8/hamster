@@ -79,10 +79,10 @@ try {
         toolbar.getByRole('combobox', { name: 'Status', exact: true }).boundingBox(), button.boundingBox(), toolbar.boundingBox(),
       ]);
       assert.ok(status && filters && row, 'Signals: Status and Filters have visible bounds');
-      assert.ok(Math.abs(status.y + status.height / 2 - filters.y - filters.height / 2) < 1 && filters.x >= status.x + status.width,
-        'Signals at 390px: Filters follows a set status on the same row');
-      assert.ok(filters.x + filters.width < row.x + row.width - 1,
-        'Signals at 390px: Filters stays with the pickers instead of at the right edge');
+      assert.ok(Math.abs(status.y + status.height / 2 - filters.y - filters.height / 2) < 1 && status.x >= filters.x + filters.width,
+        'Signals at 390px: a set status follows Filters on the same row');
+      assert.ok(Math.abs(filters.x - row.x) < 1,
+        'Signals at 390px: Filters starts the row on Incidents, which has no time range');
     }
     const geometry = await list.evaluate(list => {
       const header = list.closest('header');
