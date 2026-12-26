@@ -3317,13 +3317,23 @@ fn studio_refusals_become_tool_errors_in_path_terms() {
     let errors = section("Errors");
     for (code, says) in [
         ("forbidden", "not a new sign-in"),
-        ("unauthorized", "| Sign in again."),
+        ("unauthorized", "| The sign-in no longer works |"),
     ] {
         let row = errors
             .lines()
             .find(|line| line.starts_with(&format!("| `{code}` |")));
         assert!(row.is_some_and(|row| row.contains(says)), "{code}: {row:?}");
+        // It may have been removed, and a refused connection can't read when it was to end.
+        assert!(
+            row.is_some_and(|row| !row.contains("expired") && !row.contains("expiresAt")),
+            "{code}: {row:?}"
+        );
     }
+    let ended = recovery(&list, AppError::Unauthorized);
+    assert!(
+        ended.contains("no longer works") && ended.contains("only if they still expect access"),
+        "{ended}"
+    );
     // A call refused on the thread owner's side is the thread's state: a conflict that names
     // the lapse, or unavailable to retry, never the caller's sign-in and its reconnect step.
     let retry = call(

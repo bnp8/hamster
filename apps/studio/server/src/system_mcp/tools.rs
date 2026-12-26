@@ -1666,7 +1666,7 @@ fn refusal(call: &Call, status: u16, message: &str) -> Value {
         ("forbidden", _) if route.entity() == "threads" && route.verb == Verb::Message => THREAD_MESSAGE_RECOVERY.into(),
         ("forbidden", _) if route.entity() == "settings" => SETTINGS_FORBIDDEN_RECOVERY.into(),
         ("forbidden", _) => NOT_ALLOWED_RECOVERY.into(),
-        ("unauthorized", _) => "Reconnect the System connector to sign in again.".into(),
+        ("unauthorized", _) => "The sign-in no longer works. Tell the person. Reconnect the System connector only if they still expect access, never to get around a permission or a removal.".into(),
         ("not_found", _) if route.entity() == "memory" => "Check the factId with search memory?q=<words> or read memory. Memory is private: only your own facts are visible.".into(),
         // Sign-in attempts live in the server process, so a restart (such as a release
         // rollout) drops them along with any code already pasted.

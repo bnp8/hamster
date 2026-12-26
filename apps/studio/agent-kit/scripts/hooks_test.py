@@ -564,6 +564,8 @@ class WorkFileTest(Base):
         text = self.context()
         self.assertIn("teammate messages", text)
         self.assertIn("instance root says when this sign-in ends", text)
+        self.assertIn("unauthorized, the sign-in no longer works", text)
+        self.assertIn("only if they still expect access", text)
         self.assertIn("overlap check", text)
         self.assertIn(".hamster-oss/work.md", text)
 
