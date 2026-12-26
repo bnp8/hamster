@@ -4,7 +4,7 @@
 use super::super::{AppState, Install, Member, cut, grant, id, plain, word};
 use super::blocks::{escape, strip};
 use super::images;
-use super::model::{age, thread_step};
+use super::model::{age, freshness, thread_step};
 use crate::{
     chat::worker,
     error::{AppError, AppResult},
@@ -317,7 +317,7 @@ async fn thread_review(
         facts.push(format!("owner {}", escape(owner)));
     }
     if let Some(at) = word(&summary["updatedAt"]).and_then(|t| t.parse::<DateTime<Utc>>().ok()) {
-        facts.push(format!("updated {} ago", age(at, Utc::now())));
+        facts.push(freshness(at, Utc::now()));
     }
     blocks.push(json!({"type":"context","elements":[mrkdwn(&facts.join("  ·  "))]}));
     let brief = word(&summary["brief"])
