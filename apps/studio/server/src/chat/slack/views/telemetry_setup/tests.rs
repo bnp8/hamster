@@ -615,7 +615,10 @@ fn the_dialog_refuses_a_missing_name_and_an_unknown_environment() {
         );
     }
     for accepted in ["a.b_c:d-e", "7up", " checkout "] {
-        assert!(fields(&values(accepted, "production")).is_ok(), "{accepted}");
+        assert!(
+            fields(&values(accepted, "production")).is_ok(),
+            "{accepted}"
+        );
     }
     assert_eq!(
         fields(&values("app", "prod-eu")).unwrap_err().0,
