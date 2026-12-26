@@ -387,7 +387,7 @@ async fn thread_review(
     Ok(modal("Review", blocks, &url))
 }
 
-pub(in crate::chat::slack::views) async fn decision_review(
+async fn decision_review(
     state: &AppState,
     grant: &crate::agent_access::Grant,
     document: Uuid,

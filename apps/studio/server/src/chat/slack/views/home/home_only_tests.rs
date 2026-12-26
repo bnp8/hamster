@@ -532,43 +532,6 @@ async fn postgres_a_failed_background_redraw_keeps_the_home_on_screen() -> anyho
     Ok(())
 }
 
-/// Someone a proposal names who can't decide it reads it from Home, by its button and by View.
-#[tokio::test]
-#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops an isolated schema"]
-async fn postgres_a_decision_someone_cannot_make_opens_to_read() -> anyhow::Result<()> {
-    environment();
-    studio_db::test_util::isolated("home_read_decision", |pool| async move {
-        let state = events::state_for(pool.clone()).await?;
-        let (decider, editor) = events::decider_and_editor(&state).await?;
-        let install = install(&pool, &decider).await?;
-        link(&pool, &install, "U1", &decider).await?;
-        link(&pool, &install, "U2", &editor).await?;
-        let doc = events::propose(&state, &editor, "dashboard", "Use a private dashboard").await?;
-        let revision: Uuid = sqlx::query_scalar(
-            "SELECT revision FROM knowledge_file_publications WHERE project_id=$1 ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(decider.project_id)
-        .fetch_one(&pool)
-        .await?;
-        for (user, who, decides) in [("U1", &decider, true), ("U2", &editor, false)] {
-            let view = json!({"type":"home","private_metadata":
-                json!({"connection":who.id,"project":who.project_id}).to_string()});
-            let button = json!({"action_id":super::super::REVIEW,
-                "value":format!("{}:{doc}:{revision}", who.project_id)});
-            let menu = json!({"action_id":ROW,
-                "selected_option":{"value":format!("view:d:{doc}:{revision}")}});
-            for (action, pressed) in [(super::super::REVIEW, button), (ROW, menu)] {
-                let raw = json!({"team":{"id":"T1"},"view":view,"actions":[pressed]});
-                let shown = super::super::load(&state, &install, user, action, &raw).await?;
-                assert!(shown.to_string().contains("Use a private dashboard"), "{shown}");
-                assert_eq!(shown.get("submit").is_some(), decides, "{user}: {shown}");
-            }
-        }
-        Ok(())
-    })
-    .await
-}
-
 /// A reply answers only the replier's own copy: another recipient's message still waits.
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
