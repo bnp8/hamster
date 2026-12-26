@@ -267,7 +267,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
   ];
   const appliedService = serviceQuery.trim();
   // A set filter joins the row as its own picker; clearing it there removes the picker, so focus moves to Filters.
-  const setFilters = [...filters, { ariaLabel: "Service", value: appliedService, onChange: setService,
+  const setFilters = [...filters, { label: "Service", ariaLabel: "Service", value: appliedService, onChange: setService,
     options: [{ value: "", label: "Any" }, { value: appliedService, label: appliedService }] }]
     .filter(filter => filter.value).map(filter => ({ ...filter, onChange: (value: string) => {
       filter.onChange(value);

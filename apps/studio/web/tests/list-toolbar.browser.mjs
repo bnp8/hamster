@@ -55,6 +55,7 @@ try {
     assert.ok(layout.searchSpansRow, `${item.title} at 390px: search takes the whole first row`);
     assert.ok(layout.filterRows <= 3, `${item.title} at 390px: filters share rows instead of stacking one per row (${layout.filterRows} rows)`);
   }
+  const shown = () => page.locator('.list-panel-filters').getByRole('combobox').evaluateAll(pills => pills.map(pill => pill.innerText.trim()));
   for (const width of [320, 360, 390, 430]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto(`${server.resolvedUrls.local[0]}tests/thread-list.html?toolbar=${++navigation}#signals&project=${project}&view=traces`);
@@ -63,6 +64,13 @@ try {
       const box = bar.getBoundingClientRect(), at = el => { const r = el.getBoundingClientRect(); return [r.left - box.left, r.top - box.top].map(Math.round); };
       return { search: Math.round(bar.querySelector('.search-input').getBoundingClientRect().width - box.width), range: at(bar.querySelector('[aria-label="Time range"]')), filters: at(bar.querySelector('[aria-label="Filters"]')) };
     }), { search: 0, range: [0, 40], filters: [104, 40] }, `Signals at ${width}px: search spans the first row, then the time range and Filters share one row from the same left edge`);
+    if (width !== 390) continue;
+    await page.getByRole('button', { name: 'Filters', exact: true }).click();
+    await page.getByRole('group', { name: 'Status', exact: true }).getByRole('button', { name: 'Error', exact: true }).click();
+    await page.getByRole('textbox', { name: 'Service', exact: true }).fill('queue');
+    await page.getByRole('combobox', { name: 'Service', exact: true }).waitFor();
+    assert.deepEqual(await shown(), ['Last hour', 'Error', 'queue'], 'On a phone a set filter shows its value');
+    assert.equal(await page.locator('.list-panel-toolbar').evaluate(bar => bar.offsetHeight), 72, 'On a phone two set filters share one row with the time range and Filters');
   }
   await page.setViewportSize({ width: 1543, height: 900 });
   await page.goto(`${server.resolvedUrls.local[0]}tests/thread-list.html?toolbar=${++navigation}#signals&project=${project}&view=traces&signal=${'1'.repeat(32)}`);
@@ -91,6 +99,7 @@ try {
   await applied('Service').waitFor();
   await page.keyboard.press('Escape');
   assert.deepEqual(await row(), { height: 32, fits: true, controls: ['Search traces', 'Time range', 'Status', 'Service', 'Filters'] }, 'Set filters show on the row');
+  assert.deepEqual(await shown(), ['Last hour', 'Status: Error', 'Service: queue'], 'A set filter says which filter it is');
   for (const name of ['Status', 'Service']) {
     await applied(name).click();
     await page.getByRole('option', { name: 'Any', exact: true }).click();
@@ -141,6 +150,7 @@ try {
   await applied('Service').waitFor();
   assert.equal(await page.locator('[data-slot="popover-content"]').evaluate(panel => panel.scrollHeight > panel.clientHeight && panel.getBoundingClientRect().bottom <= innerHeight), true, 'The Filters panel scrolls inside a short window');
   assert.equal((await row()).fits, true, 'A long service name stays inside the row');
+  assert.equal(await applied('Service').locator('.pill-picker-value').evaluate(value => value.innerText.startsWith('Service: ') && value.scrollWidth > value.clientWidth && getComputedStyle(value).textOverflow === 'ellipsis'), true, 'A long service name keeps its label and ends in an ellipsis');
   assert.deepEqual(errors, []);
   console.log('List toolbar: Releases and Signals controls keep their full width without overlapping at 390px and 600px, with search on its own row and filters sharing rows on a phone. Signals keeps one row beside an open trace, and set filters show and clear on it.');
 } finally {
