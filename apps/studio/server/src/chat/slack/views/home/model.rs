@@ -17,8 +17,6 @@ pub(super) enum Primary {
     Link(&'static str),
     /// Opens the in-Slack decision form for a proposed decision.
     Decide,
-    /// Opens a proposed decision to read, for a member who can't decide it.
-    Read,
     /// Opens the in-Slack reply form for a message or a mention.
     Reply,
     /// Acknowledges a teammate message that names no thread.

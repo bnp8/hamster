@@ -751,11 +751,10 @@ fn asked(
             });
             row.role = "proposed";
             row.at = time(&item["recordedBy"]["at"]).or_else(|| time(&item["at"]));
-            row.primary = Some(Primary::Decide);
             if item["canDecide"] != true {
                 row.facts.push("you can't decide this one".to_owned());
-                row.primary = Some(Primary::Read);
             }
+            row.primary = Some(Primary::Decide);
             // The decision's thread waits on the same answer: one row, not two.
             covered.extend(uuid(&item["threadId"]).or_else(|| uuid(&item["thread"]["threadId"])));
             documents.insert(doc);

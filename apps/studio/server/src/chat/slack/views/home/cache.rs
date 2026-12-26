@@ -367,7 +367,6 @@ fn hash_rows(h: &mut Sha256, rows: &[Row]) {
             Some(Primary::Decide) => h.update([3]),
             Some(Primary::Reply) => h.update([4]),
             Some(Primary::GotIt) => h.update([5]),
-            Some(Primary::Read) => h.update([6]),
             None => h.update([0]),
         }
         // Needs you shows these too, so a change to any of them redraws Home.

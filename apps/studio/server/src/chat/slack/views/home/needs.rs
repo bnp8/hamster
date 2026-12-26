@@ -24,12 +24,11 @@ fn link(url: &str, text: &str) -> String {
     format!("<{url}|{}>", escape(text).replace('|', "¦"))
 }
 
-/// The one label a group's buttons carry. A teammate message with no thread is an FYI, an
-/// access request opens the access page, and a decision the member can't make opens to read.
+/// The one label a group's buttons carry. A teammate message with no thread is an FYI, and an
+/// access request opens the access page.
 fn label(row: &Row) -> &'static str {
     match &row.primary {
         Some(Primary::GotIt) => "Got it",
-        Some(Primary::Read) => "View",
         Some(Primary::Link(label)) if is_access(row) => label,
         _ => Group::of(row.kind).button(),
     }
@@ -39,7 +38,7 @@ fn button(row: &Row, project: Uuid) -> Value {
     let value = cut(&row.key, 150);
     let text = plain(label(row));
     match (&row.primary, row.document) {
-        (Some(Primary::Decide | Primary::Read), Some((doc, revision))) => {
+        (Some(Primary::Decide), Some((doc, revision))) => {
             json!({"type":"button","action_id":crate::chat::slack::views::REVIEW,"text":text,
                 "value":format!("{project}:{doc}:{revision}")})
         }

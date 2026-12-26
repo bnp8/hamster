@@ -564,49 +564,6 @@ async fn postgres_a_decision_someone_cannot_make_opens_to_read() -> anyhow::Resu
                 assert_eq!(shown.get("submit").is_some(), decides, "{user}: {shown}");
             }
         }
-        // Home's own row for each of them: Decide for the one who can, View for one a proposal
-        // names who can't, and the long text full of `&` it opens fits what Slack takes.
-        let text = "R&D <now> ".repeat(400);
-        let named = events::knowledge(&state, &decider, "knowledge.create", json!({
-            "operationId":"propose-named-reader", "path":"decisions/named-reader.md",
-            "content":format!("---\ntype: Decision\ntitle: Named reader\nsupabuild:\n  status: proposed\n  rationale: {:?}\n  deciders: [{}]\n---\n{text}\n",
-                "a&b".repeat(150), editor.actor_id)
-        }))
-        .await?;
-        let named: Uuid = serde_json::from_value(named["documentId"].clone())?;
-        for (user, who, document, label) in
-            [("U1", &decider, doc, "Decide"), ("U2", &editor, named, "View")]
-        {
-            let needs = data::read(&state, who).await?.snapshot.needs;
-            let decisions: Vec<_> = needs.iter().filter(|r| r.document.is_some()).collect();
-            assert_eq!(decisions.len(), 1, "{user}: {decisions:?}");
-            assert_eq!(decisions[0].document.unwrap().0, document, "{user}");
-            let room = blocks::Room { blocks: 100, bytes: blocks::VIEW_BYTES };
-            let list = needs::list(&needs, false, chrono::Utc::now(), who.project_id, "", false, room);
-            let button = blocks::drawn(&list)
-                .into_iter()
-                .filter_map(|b| b["elements"].as_array())
-                .flatten()
-                .find(|e| e["action_id"] == super::super::REVIEW)
-                .expect("the row's button")
-                .clone();
-            assert_eq!(button["text"]["text"], label, "{user}");
-            let raw = json!({"team":{"id":"T1"},
-                "view":{"type":"home","private_metadata":
-                    json!({"connection":who.id,"project":who.project_id}).to_string()},
-                "actions":[button]});
-            let shown = super::super::load(&state, &install, user, super::super::REVIEW, &raw).await?;
-            assert_eq!(shown.get("submit").is_some(), label == "Decide", "{user}: {shown}");
-            if label == "View" {
-                let texts: Vec<&str> = shown["blocks"].as_array().unwrap().iter()
-                    .filter(|b| b["type"] == "section")
-                    .filter_map(|b| b["text"]["text"].as_str())
-                    .collect();
-                assert_eq!(texts.len(), 2, "why, then the text: {shown}");
-                assert!(texts[0].chars().count() <= 602 && texts[1].chars().count() <= 2800, "{texts:?}");
-                assert!(texts[1].starts_with("R&amp;D &lt;now&gt;"), "{texts:?}");
-            }
-        }
         // A card in a direct message still refuses someone who can't decide.
         let prompt = Uuid::new_v4();
         sqlx::query("INSERT INTO chat_prompts(id,install_id,external_user_id,kind,target_id,request_id,conversation_id,message_ts) VALUES($1,$2,'U2','proposal',$3,$4,'D1','1.0')")
