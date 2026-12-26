@@ -260,7 +260,8 @@ const STAGE_BADGES: [&str; 4] = [
     ":large_green_circle: *Live*",
 ];
 
-/// The one stage badge a row carries: where it is, or that it waits on the member.
+/// The one stage badge a row carries: where it is, or that it waits on the member. A thread that
+/// ended without a merge has none.
 pub(super) fn badge(row: &Row, tab: Tab) -> &'static str {
     // Everything on Needs you waits on the member; a change there still reads as in review.
     if row.stalled || (tab == Tab::Needs && row.kind != Kind::Change) {
@@ -271,7 +272,7 @@ pub(super) fn badge(row: &Row, tab: Tab) -> &'static str {
         (None, Kind::Change) => STAGE_BADGES[2],
         (None, Kind::Shipped) => STAGE_BADGES[3],
         (None, Kind::Build) => STAGE_BADGES[1],
-        (None, Kind::Thread) => STAGE_BADGES[0],
+        (None, Kind::Thread) => "",
         (None, _) => NEEDS_YOU,
     }
 }
@@ -320,7 +321,7 @@ fn meta(row: &Row, tab: Tab, now: chrono::DateTime<chrono::Utc>) -> String {
     }
     if let Some(at) = row.at {
         words.push(match row.kind {
-            Kind::Build => freshness(at, now),
+            Kind::Build | Kind::Thread => freshness(at, now),
             Kind::Shipped => ago(at, now),
             _ => format!("waiting {}", age(at, now)),
         });
@@ -328,6 +329,8 @@ fn meta(row: &Row, tab: Tab, now: chrono::DateTime<chrono::Utc>) -> String {
     words.extend(row.facts.iter().cloned());
     let words = escape(&words.join("  ·  ")).replace("&lt;br&gt;", "");
     format!("{}   {words}", badge(row, tab))
+        .trim_start()
+        .to_owned()
 }
 
 fn item(row: &Row, tab: Tab, now: chrono::DateTime<chrono::Utc>) -> Item {

@@ -481,9 +481,14 @@ fn closed(thread: &Value) -> bool {
     thread["teamWork"]["attention"]["status"]["key"] == "closed"
 }
 
+/// Closed, or its work is over: nobody waits on it.
+fn ended(thread: &Value) -> bool {
+    closed(thread) || thread["state"] == "Done"
+}
+
 /// Work under way: a running or queued delivery, or a thread in its build or review steps.
 fn in_flight(thread: &Value) -> bool {
-    if closed(thread) || thread["state"] == "Done" {
+    if ended(thread) {
         return false;
     }
     let activity = word(&thread["teamWork"]["activity"]["kind"]);
@@ -505,8 +510,9 @@ fn thread_row(origin: &str, thread: &Value, kind: Kind) -> Option<Row> {
     );
     let stage_words = word(&thread["stage"]).unwrap_or("Open");
     let (stage, stalled) = thread_step(thread);
-    row.stage = Some(stage);
-    row.stalled = stalled;
+    // A thread that ended is Live once merged; no other badge is true of it.
+    row.stage = Some(stage).filter(|stage| *stage == 3 || !ended(thread));
+    row.stalled = stalled && !ended(thread);
     row.thread = Some(id);
     row.person = owner(thread);
     row.at = moved(thread);
@@ -922,6 +928,72 @@ mod tests {
             .filter_map(|t| Some((uuid(&t["id"])?, t["joinedLocally"].as_bool()?)))
             .collect();
         assert_eq!(personal_out, vec![(shared, true), (old_personal, false)]);
+    }
+
+    #[test]
+    fn a_thread_that_ended_reads_as_neither_waiting_nor_building() {
+        use super::super::blocks::{Art, Room, Tab, VIEW_BYTES, drawn, list};
+        let now = Utc::now();
+        let said = |stage: &str, state: &str, status: &str| {
+            let thread = json!({"id":Uuid::new_v4(),"title":"T","stage":stage,"state":state,
+                "updatedAt":now - chrono::Duration::days(5),
+                "teamWork":{"attention":{"status":{"key":status}}}});
+            assert!(!in_flight(&thread));
+            let row = thread_row("https://h.test", &thread, Kind::Thread).unwrap();
+            let room = Room {
+                blocks: 100,
+                bytes: VIEW_BYTES,
+            };
+            let blocks = list(&[row], false, &Art::default(), now, Tab::Mine, true, room);
+            let text = drawn(&blocks)[0]["text"]["text"].as_str().unwrap();
+            text.split_once('\n').unwrap().1.to_owned()
+        };
+        for (stage, state, status, want) in [
+            (
+                "Execution complete",
+                "Done",
+                "done",
+                "Thread  ·  updated 5 d ago  ·  Execution complete",
+            ),
+            (
+                "Execution stopped",
+                "Done",
+                "done",
+                "Thread  ·  updated 5 d ago  ·  Execution stopped",
+            ),
+            (
+                "Execution failed",
+                "Needs you",
+                "closed",
+                "Thread  ·  updated 5 d ago  ·  Execution failed",
+            ),
+            (
+                "Merged",
+                "Done",
+                "done",
+                ":large_green_circle: *Live*   Thread  ·  updated 5 d ago",
+            ),
+            (
+                "Merged",
+                "Done",
+                "closed",
+                ":large_green_circle: *Live*   Thread  ·  updated 5 d ago",
+            ),
+            (
+                "Shape the idea",
+                "Needs you",
+                "needs_you",
+                ":white_circle: *Shape*   Thread  ·  updated 5 d ago  ·  Shape the idea",
+            ),
+            (
+                "Shape the idea",
+                "Open",
+                "open",
+                ":white_circle: *Shape*   Thread  ·  updated 5 d ago  ·  Shape the idea",
+            ),
+        ] {
+            assert_eq!(said(stage, state, status), want);
+        }
     }
 
     #[test]
