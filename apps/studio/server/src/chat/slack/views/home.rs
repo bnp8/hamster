@@ -1647,7 +1647,7 @@ mod tests {
                 [
                     "Building",
                     "",
-                    "Nothing is building in this project's most recent threads.",
+                    "Nothing to show from this project's most recent threads.",
                 ],
                 [
                     "My threads",
@@ -1670,6 +1670,15 @@ mod tests {
                 assert!(view.contains(line), "{view}");
             }
         }
+        // The one active thread that was read is snoozed: it is still building, only its row is hidden.
+        snapshot.building.truncate(1);
+        let left = snapshot.without_snoozed(&snoozed);
+        let view = compose(&page(&left, &projects, &art, Tab::Building, false)).to_string();
+        assert!(
+            view.contains("Nothing to show from this project's most recent threads."),
+            "{view}"
+        );
+        assert!(!view.contains("Nothing is building"), "{view}");
     }
 
     #[test]
