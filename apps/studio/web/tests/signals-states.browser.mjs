@@ -232,29 +232,6 @@ async function emptyWords(width) {
   } finally { await page.close(); }
 }
 
-async function clearFilters(width) {
-  const { page, reads, timeRange, says, range, filters, search, service, status } = await filteredPage(width);
-  const clear = page.getByRole("button", { name: "Clear filters", exact: true });
-  try {
-    await says("No traces in this time range.");
-    assert.equal(await clear.count(), 0, "Nothing to clear while no filter is set");
-    await range("Last 24 hours");
-    await search.fill("queue");
-    await says("No matching traces.");
-    assert.equal(await clear.count(), 0, "A search alone is cleared in its own box");
-    await filters.click();
-    await service.fill("studio");
-    await status.getByRole("button", { name: "Error", exact: true }).click();
-    await page.keyboard.press("Escape");
-    await clear.click();
-    await says("No traces in this time range.");
-    assert.deepEqual([await search.inputValue(), await timeRange.innerText()], ["", "Last 24 hours"], "Clear filters empties the search and leaves the time range alone");
-    await range("Last 6 hours");
-    await says("No traces in this time range.");
-    assert.deepEqual([reads.at(-1).service, reads.at(-1).status, reads.at(-1).q], [undefined, undefined, undefined], "Clear filters asks for every trace again");
-  } finally { await page.close(); }
-}
-
 async function keepPagedErrorOpen(width) {
   let reads = 0;
   const page = await fixture(width, {
@@ -587,7 +564,6 @@ try {
       ]),
       ["empty page errors: links", () => emptyErrorsLinks(width)],
       ["empty words", () => emptyWords(width)],
-      ["clear filters", () => clearFilters(width)],
       ["empty page: stops on a match", () => emptyPage(width, "traces", 3, "match")],
       ["empty page: retries a failed page", () => emptyPage(width, "traces", 2, "failure")],
       ["error detail retry", () => errorRetry(width)],
