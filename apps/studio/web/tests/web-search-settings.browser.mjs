@@ -91,7 +91,7 @@ try {
     }
     await page.setViewportSize({ width: 1280, height: 900 });
   }
-  await page.getByRole('alert').filter({ hasText: 'The saved provider is now SearXNG. Save again to replace it with yours.' }).waitFor();
+  await page.getByRole('alert').filter({ hasText: 'SearXNG at https://search.example.test was saved after you opened this page. Save again to replace it with yours.' }).waitFor();
   assert.equal(saved.provider, 'searxng', 'a stale save changes nothing');
   await provider.filter({ hasText: 'Off' }).waitFor();
   await page.getByRole('button', { name: 'Save', exact: true }).click();
@@ -127,6 +127,16 @@ try {
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await page.getByRole('alert').waitFor({ state: 'detached' });
   assert.equal(saved.serverUrl, 'https://search.example.test/');
+  // Another admin changes only the address: the refusal names it, and the person's own address stays in the form.
+  await page.getByRole('textbox', { name: 'Server address' }).fill('https://mine.example.test/');
+  saved = { ...saved, serverUrl: 'https://theirs.example.test/' };
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'SearXNG at https://theirs.example.test/ was saved after you opened this page.' }).waitFor();
+  assert.equal(await page.getByRole('textbox', { name: 'Server address' }).inputValue(), 'https://mine.example.test/');
+  assert.equal(saved.serverUrl, 'https://theirs.example.test/', 'a stale address changes nothing');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByRole('alert').waitFor({ state: 'detached' });
+  assert.equal(saved.serverUrl, 'https://mine.example.test/');
   // Replacing the key of a provider that already has one is not a newer save either.
   saved = { provider: 'brave', serverUrl: null, hasApiKey: true };
   await page.reload();
