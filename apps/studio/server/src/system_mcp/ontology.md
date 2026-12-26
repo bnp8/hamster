@@ -1319,7 +1319,7 @@ that turn and wait for the person's answer before introducing code setup or loca
 | `not_found` | No such path, or nothing at that ID that you can see | Use an ID from a result; only this project's items are visible. |
 | `method_not_allowed` | That verb doesn't exist on that path, or the call moved to another verb | Use a verb from `allow`, as `recovery` says. |
 | `invalid_input` | A missing body or key, a malformed ID, or an unknown query name | Fix what `message` names. |
-| `conflict` | The key was used for a different change, or the thing changed | Follow `recovery`. |
+| `conflict` | The key was used for a different change, or the current state doesn't allow this request | Follow `recovery`. |
 | `gone` | The conversation has ended | Start a new ask with a new key. |
 | `not_configured` | An operator has to install or configure something on this installation | Do not retry. Tell the person once, and continue the setup that remains. |
 | `workspace_start_failed` | Chief's workspace could not start; this synchronous request was not queued | Do not retry the call. Tell the person what it says: an operator must restore it, or they can ask again. |

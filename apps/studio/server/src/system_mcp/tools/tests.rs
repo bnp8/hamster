@@ -4097,7 +4097,7 @@ fn an_uncertain_test_alert_is_not_sent_again() {
     assert_eq!(error["retryable"], false, "{error}");
     let recovery = error["recovery"].as_str().unwrap();
     assert!(
-        recovery.contains("may already have reached it")
+        recovery.contains("may already have been sent")
             && recovery.contains("only if they ask")
             && !recovery.contains("Nothing changed"),
         "{recovery}"
