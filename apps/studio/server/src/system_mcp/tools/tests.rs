@@ -3240,7 +3240,7 @@ fn says(error: &Value, tokens: &[&str]) {
 fn workspace_start_failure_does_not_ask_the_caller_to_retry() {
     let ask = call(Verb::Create, "discovery?key=failed-start", Some("Hi"));
     let result = refusal(
-        ask.route,
+        &ask,
         424,
         "Chief's workspace could not start. Ask an operator to restore it.",
     );
