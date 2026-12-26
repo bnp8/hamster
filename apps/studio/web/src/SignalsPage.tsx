@@ -267,6 +267,11 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
     : view === "metrics" && metrics.data && !metrics.items.length ? nothing("metrics")
       : view === "incidents" && incidents.data && !visibleIncidents.length ? nothing("incidents")
         : view === "errors" && errors.data && !visibleErrors.length ? <>{nothing("errors")} For app failures, check <a href={signalsUrl("traces", "", { project })}>Traces</a> or <a href={signalsUrl("incidents", "", { project })}>Incidents</a>.</> : undefined);
+  const clearFilters = (byService || byChoice) && !unconfigured ? { label: "Clear filters", onClick: () => {
+    for (const filter of filters) filter.onChange("");
+    setService("");
+    setQueries(previous => ({ ...previous, [view]: "" }));
+  } } : undefined;
   const moreWithoutRows = (view === "traces" && traces.hasMore && !traceItems.length)
     || (view === "metrics" && metrics.hasMore && !metrics.items.length)
     || (view === "errors" && errors.hasMore && !visibleErrors.length);
@@ -303,7 +308,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
         }}>
           {view === "alerts" ? accessible && project ? <Alerts projectId={project} initial={alertDraft}
             onCreated={() => setAlertDraft(undefined)} onOpenAgents={() => { navigateUrl(hashUrl("settings/agents")); }}
-            showDestinations={false} showHeading={false} actionTarget={alertActionTarget} /> : <EmptyList message={unconfigured} /> : <SignalResults {...list} loading={list.loading || checkingMore} empty={moreWithoutRows ? undefined : empty}>
+            showDestinations={false} showHeading={false} actionTarget={alertActionTarget} /> : <EmptyList message={unconfigured} /> : <SignalResults {...list} loading={list.loading || checkingMore} empty={moreWithoutRows ? undefined : empty} emptyAction={clearFilters}>
             {view === "traces" && traceItems.length > 0 && <SignalTraces items={traceItems} selected={route.signal} onOpen={trace =>
               navigate("traces", trace.trace_id, { ...traceWindow(trace.timestamp, signalWindow(hours)), scope: trace.scope, environment: trace.environment, span: traceSpanKey(trace) })} />}
             {view === "metrics" && metrics.items.length > 0 && <SignalMetrics items={metrics.items} selected={route.signal} onOpen={item => navigate("metrics", metricKey(item))} />}

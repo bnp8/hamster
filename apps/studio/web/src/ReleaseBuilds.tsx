@@ -314,7 +314,8 @@ export function ReleaseBuilds({ orgId, projectId, selected = null, repository = 
       {data?.configurationEditable !== false && data?.variablesChanged && <p role="status" className="text-sm">Build settings have changed. Open Build settings to apply them.</p>}
       {data?.available && data.configuration && !form && <p className="text-sm text-muted-foreground">Build settings are managed by this installation.</p>}
       {!!builds.length && <BuildTable builds={builds} fresh={!buildsQuery.isError} onOpen={build => navigateReleases(projectId, { build })} />}
-      {data?.available && (data.configuration || data.source) && builds.length === 0 && <EmptyList message={(data.builds?.length ?? 0) > 0 ? 'No matching builds.' : configuration?.mode === 'disabled' ? 'Builds are off.' : 'No builds yet.'} />}
+      {data?.available && (data.configuration || data.source) && builds.length === 0 && <EmptyList message={(data.builds?.length ?? 0) > 0 ? 'No matching builds.' : configuration?.mode === 'disabled' ? 'Builds are off.' : 'No builds yet.'}
+        action={(data.builds?.length ?? 0) > 0 && statuses.length ? { label: 'Clear filters', onClick: () => { setQuery(''); setStatuses([]); } } : undefined} />}
     </>}
   </section>;
 }

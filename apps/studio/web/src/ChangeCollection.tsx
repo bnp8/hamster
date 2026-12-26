@@ -79,7 +79,8 @@ export function ChangeCollection({ changes, loading, hideLoadingIndicator = fals
     ]} actions={<>{actions}<ListDisplay view={layout === 'grid' ? 'grid' : 'table'} onView={value => setLayout(value === 'grid' ? 'grid' : 'table')}
       viewLabel="Change view" views={[{ value: 'table', label: 'Table', icon: Table2 }, { value: 'grid', label: 'Kanban', icon: Columns3 }]} /></>} />
     {loading ? (hideLoadingIndicator ? null : <LoadingPulse label="Loading changes…" />)
-      : !matches.length ? (!error || changes.length > 0) && <EmptyList message={changes.length ? 'No matching changes.' : 'No source changes to review.'} />
+      : !matches.length ? (!error || changes.length > 0) && <EmptyList message={changes.length ? 'No matching changes.' : 'No source changes to review.'}
+          action={changes.length && (statuses.length || sources.length) ? { label: 'Clear filters', onClick: () => { setQuery(''); setStatuses([]); setSources([]); } } : undefined} />
       : layout === 'grid' ? <ChangeBoard changes={matches} onOpen={open} onPrefetchEnter={armPrefetch} onPrefetchLeave={cancelPrefetch} />
       : <ChangeTable changes={matches} onOpen={open} selectedId={selectedId} onPrefetchEnter={armPrefetch} onPrefetchLeave={cancelPrefetch} />}
   </div>;
