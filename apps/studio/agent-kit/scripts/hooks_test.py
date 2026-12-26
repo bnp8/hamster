@@ -481,6 +481,21 @@ class UpdateTest(Base):
         self.assertIn("newer agent kit", self.context(client="codex", fetch=fetch))
         self.assertNotIn("newer agent kit", self.context(client="codex", fetch=fetch))
 
+    def test_only_codex_hears_that_changed_hooks_need_approval(self):
+        hooks._write_json(hooks.kit_home(self.home) / "installed.json",
+                          {"claude": "r1+aaaa", "codex": "r1+aaaa"})
+        line = lambda client: hooks.update_line(
+            URL, self.home, NOW, lambda origin: {"version": "r2+bbbb"}, client)
+        told = "then tell the developer in one plain line that it was updated."
+        self.assertTrue(line("codex").endswith(
+            f"for Codex without asking, {told} If the install step's result asks for the hooks to "
+            "be approved, say in that line that Codex won't run the new or changed ones until "
+            "they approve them in /hooks."))
+        self.assertIsNone(line("codex"))  # said once per version
+        for client, label in (("claude", "Claude Code"), ("cursor", "Cursor"),
+                              ("windsurf", "Claude Code")):
+            self.assertTrue(line(client).endswith(f"for {label} without asking, {told}"), client)
+
     def test_the_manifest_check_names_its_client(self):
         """Cloudflare in front of hosted instances refuses Python's default User-Agent."""
         import http.server
@@ -1808,7 +1823,8 @@ class KitTest(Base):
         self.assertTrue((self.home / ".agents" / "skills" / "hamster-oss" / "SKILL.md").is_file())
         self.assertIn("/hooks", result["next"])
         again = self.kit_command(kit_dir, "install", "--client", "codex")  # again: no duplicates
-        self.assertIn("stay approved", again["next"])  # same command: Codex keeps the approval
+        self.assertEqual(again["next"], "Ask the person to start a new Codex session; "
+                         "the hook definitions didn't change.")
         config = json.loads((self.home / ".codex" / "hooks.json").read_text())
         self.assertEqual(len(config["hooks"]["SessionStart"]), 2)
         self.assertEqual(len(config["hooks"]["Stop"]), 1)
