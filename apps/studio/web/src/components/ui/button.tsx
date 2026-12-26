@@ -4,7 +4,7 @@ import { cn } from "cn"
 
 // Touch screens reach --target-min (44px on pointer: coarse) through a centered
 // overlay, so icon buttons keep their visual size (as mcp-apps/view.css does for links).
-const touchTarget =
+export const touchTarget =
   "pointer-coarse:relative pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-(--target-min) pointer-coarse:after:-translate-1/2"
 
 const buttonVariants = cva(
