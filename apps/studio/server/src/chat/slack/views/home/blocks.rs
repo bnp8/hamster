@@ -186,7 +186,7 @@ impl Tab {
             Self::Needs if complete => "You're caught up. Nothing waits for you in this project.",
             Self::Needs => "Some items are unavailable. Check Hamster for the latest.",
             Self::Building if complete => "Nothing is building in this project right now.",
-            Self::Building => "Nothing to show from this project's most recent threads.",
+            Self::Building => "Nothing is building in this project's most recent threads.",
             Self::Shipped => "Nothing merged in the last 14 days.",
             Self::Mine if complete => "You have no threads in this project yet.",
             Self::Mine => "Nothing to show from your most recent threads in this project.",
@@ -575,7 +575,7 @@ mod tests {
         for (tab, words) in [
             (
                 Tab::Building,
-                "Nothing to show from this project's most recent threads.",
+                "Nothing is building in this project's most recent threads.",
             ),
             (
                 Tab::Mine,
