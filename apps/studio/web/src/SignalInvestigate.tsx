@@ -14,12 +14,12 @@ export function SignalInvestigate({ base, onInvestigate }: { base: string; onInv
       ? <>Turn on “Analyze new incidents” in {settings}.</>
       : <>A member who manages this project’s access can turn on “Analyze new incidents” in {settings}.</>}</p>;
   }
-  // Signals and cursor stops recover without anyone; these two wait for a person.
+  // Signals and cursor stops don't require restarting the hand-off; these two do.
   if (handoff.data?.on && (handoff.data.stopped === "connection" || handoff.data.stopped === "access")) {
     return <p className="m-0 text-meta text-muted-foreground">Investigate has stopped for this project. {handoff.data.operator
       ? <>See why in {settings}.</> : handoff.data.canManage
-      ? <>Restart “Analyze new incidents” in {settings}.</>
-      : <>A member who manages this project’s access can restart “Analyze new incidents” in {settings}.</>}</p>;
+      ? <>If you can create work and run agents here, press Restart beside “Analyze new incidents” in {settings}.</>
+      : <>A member who can manage access, create work and run agents here can press Restart beside “Analyze new incidents” in {settings}.</>}</p>;
   }
   return <Button className="self-start" size="sm" variant="outline" disabled={handoff.loading} onClick={onInvestigate}>Investigate</Button>;
 }

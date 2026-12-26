@@ -512,8 +512,8 @@ async function investigateOff(width, view) {
     await investigate.click({ trial: true });
     const stopped = { on: true, operator: false, active: false, startWork: false, canStartWork: false, repository: true, turnedOnBy: { id: "other", name: "Other", at: timestamp } };
     for (const [state, says] of [
-      [{ ...stopped, canManage: true, stopped: "connection" }, "Restart “Analyze new incidents” in Telemetry settings."],
-      [{ ...stopped, canManage: false, stopped: "access" }, "A member who manages this project’s access can restart “Analyze new incidents” in Telemetry settings."],
+      [{ ...stopped, canManage: true, stopped: "connection" }, "If you can create work and run agents here, press Restart beside “Analyze new incidents” in Telemetry settings."],
+      [{ ...stopped, canManage: false, stopped: "access" }, "A member who can manage access, create work and run agents here can press Restart beside “Analyze new incidents” in Telemetry settings."],
       [{ on: true, operator: true, canManage: false, active: false, stopped: "connection" }, "See why in Telemetry settings."],
     ]) {
       handoff = state;
