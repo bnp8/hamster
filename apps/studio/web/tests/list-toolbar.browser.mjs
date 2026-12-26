@@ -17,7 +17,7 @@ await page.route('**/api/**', route => reply(route, []));
 await page.route(url => url.pathname === '/api/v1/projects', route => reply(route, [session]));
 await page.route('**/telemetry/**', route => reply(route, { items: [] }));
 const environments = ['blue', 'green'].map(ending => `${'preview-customer-'.repeat(7)}${ending}`);
-await page.route('**/telemetry/sources', route => reply(route, { items: environments.map(environment => ({ scope: 'product', environment })) }));
+await page.route('**/telemetry/sources', route => reply(route, { scopes: ['system', 'inference', 'delivery', 'product'], items: environments.map(environment => ({ scope: 'product', environment })) }));
 await page.route('**/projects/*/source', route => reply(route, { provider: 'our_git' }));
 await page.route('**/projects/*/releases/changes', route => reply(route, { changes: [] }));
 await page.route('**/auth/session', route => reply(route, {
@@ -66,7 +66,7 @@ try {
   const rowsPerGroup = () => page.locator('[data-slot="popover-content"]').evaluate(panel => ({ sideways: panel.scrollWidth > panel.clientWidth,
     rows: [...panel.querySelectorAll('.list-display-chips')].map(group => new Set([...group.children].map(chip => chip.offsetTop)).size) }));
   await page.setViewportSize({ width: 320, height: 700 });
-  for (const [hash, name, groups] of [[`#signals&project=${project}&view=incidents`, 'Filters', 2], ['#threads', 'Display', 2]]) {
+  for (const [hash, name, groups] of [[`#signals&project=${project}&view=traces`, 'Filters', 2], [`#signals&project=${project}&view=incidents`, 'Filters', 1], ['#threads', 'Display', 2]]) {
     await page.goto(`${server.resolvedUrls.local[0]}tests/thread-list.html?toolbar=${++navigation}${hash}`);
     await page.getByRole('button', { name, exact: true }).click();
     await page.locator('[data-slot="popover-content"]').waitFor();
@@ -146,7 +146,15 @@ try {
   await page.keyboard.press('Enter');
   await panel.waitFor();
   await page.waitForFunction(() => document.activeElement?.closest('[data-slot="popover-content"]') && document.activeElement.textContent === 'All');
-  for (let step = 0; step < 4; step++) await page.keyboard.press('ArrowRight');
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Telemetry source');
+  await page.keyboard.press('Enter');
+  await page.getByRole('option', { name: 'All', exact: true }).waitFor();
+  assert.deepEqual(await page.getByRole('option').allInnerTexts(), ['All', 'System', 'Inference', 'Delivery', 'Product'], 'Source lists every source the project has');
+  await page.keyboard.press('Escape');
+  await page.getByRole('option').first().waitFor({ state: 'detached' });
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Telemetry source');
+  for (let step = 0; step < 2; step++) await page.keyboard.press('Tab');
+  for (let step = 0; step < 2; step++) await page.keyboard.press('ArrowRight');
   assert.equal(await page.evaluate(() => document.activeElement.textContent), 'OK', 'Arrow keys reach every chip in the panel');
   const chosen = request('status', 'ok');
   await page.keyboard.press('Enter');

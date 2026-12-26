@@ -249,7 +249,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
     : !accessible ? "This project is unavailable." : !configured ? "Telemetry isn’t configured for this project." : "";
   const list = view === "traces" ? traces : view === "metrics" ? metrics : view === "errors" ? errors : incidents;
   const filters = [
-    { label: "Source", ariaLabel: "Telemetry source", value: scope, options: [{ value: "", label: "All" }, ...sourceOptions.map(value => ({ value, label: signalLabel(value) }))], onChange: setScope },
+    { label: "Source", ariaLabel: "Telemetry source", value: scope, options: [{ value: "", label: "All" }, ...sourceOptions.map(value => ({ value, label: signalLabel(value) }))], onChange: setScope, picker: true },
     { label: "Environment", ariaLabel: "Environment", value: environment, options: [{ value: "", label: "All" }, ...environmentOptions.map(value => ({ value, label: value }))], onChange: setEnvironment, picker: true },
     ...((view === "traces" || view === "incidents") ? [{
       label: "Status", ariaLabel: "Status", value: statuses[view], options: statusOptions[view],
