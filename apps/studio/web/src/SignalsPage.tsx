@@ -135,7 +135,9 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
     enabled: configured && active && !!route.signal && (route.view === "traces" || route.view === "errors"),
   });
   const alertProject = alertSettings.data?.projects?.find(entry => entry.id === project);
-  const alertScope = alertProject && (alertProject.platform ? "system" : "product");
+  // When they can't be read, Create alert stays and the alert form answers.
+  const alertScopes = alertProject ? [alertProject.platform ? "system" : "product"]
+    : alertSettings.isError && !alertSettings.data ? ["product", "system"] : [];
   const rawQuery = view === "alerts" ? "" : queries[view];
   const query = useSignalSearch(rawQuery);
   const serviceQuery = useSignalSearch(service);
@@ -331,7 +333,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
         onFocus={active && focusSuggestions.current ? () => { focusSuggestions.current = false; } : undefined} />
         : configured && traceDetails ? <SignalTraceDetail key={detailKey} base={base} traceId={route.signal} window={windowForDetail} selected={route.span}
           onSelect={span => { navigateUrl(signalsUrl("traces", route.signal, { ...windowForDetail, project, span: traceSpanKey(span) })); }}
-          onClose={close} onInvestigate={input => void investigate(input)} alertScope={alertScope} onCreateAlert={span => {
+          onClose={close} onInvestigate={input => void investigate(input)} alertScopes={alertScopes} onCreateAlert={span => {
             const status = Number(span.attributes?.["http.response.status_code"] ?? span.attributes?.["http.status_code"]);
             setAlertDraft({ name: `HTTP ${status} on ${span.service}`, projectId: project, environment: span.environment,
               service: span.service, kind: "http_status_count", statusCode: status, threshold: 0, windowSeconds: 60,
@@ -339,7 +341,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
             navigate("alerts");
           }} />
           : configured && selectedError ? <SignalErrorDetail item={selectedError} project={project} onClose={close} detailRef={focusAfterContinuation}
-            alertScope={alertScope} onCreateAlert={input => { setAlertDraft(input); navigate("alerts"); }} />
+            alertScopes={alertScopes} onCreateAlert={input => { setAlertDraft(input); navigate("alerts"); }} />
           : configured && resolvingError ? <UnavailableDetail close={close}
             loading={errors.loading || (errors.checkingMore && !continuingError) || filtering}
             message={errors.error} retry={errors.refresh}

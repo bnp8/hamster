@@ -7,6 +7,11 @@ export const signalName = {
   title: 'Start with a letter or number. After that, use letters, numbers, dots, dashes, colons and underscores, with no spaces.',
 };
 
+const namePattern = new RegExp(`^(?:${signalName.pattern})$`);
+/** Whether an alert on this record can fire: `scopes` are those this member's alerts count, and Signals takes its names. */
+export const canAlertOn = (scopes: readonly string[], scope: string, service?: string, environment?: string) => scopes.includes(scope)
+  && [service, environment].every(name => !!name && name.length <= signalName.maxLength && namePattern.test(name));
+
 export type AlertInput = {
   name: string;
   projectId: string;

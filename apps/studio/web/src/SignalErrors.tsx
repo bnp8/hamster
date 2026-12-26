@@ -5,7 +5,7 @@ import { Button } from './components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './components/ui/table';
 import { SignalTime } from './SignalList';
 import { SignalRowTitle } from './SignalResults';
-import type { AlertInput } from './alert-settings';
+import { canAlertOn, type AlertInput } from './alert-settings';
 
 export type SignalError = {
   event_id: string;
@@ -37,16 +37,16 @@ export function SignalErrors({ items, selected, onOpen }: {
   </Table>;
 }
 
-export function SignalErrorDetail({ item, project, onClose, alertScope, onCreateAlert, detailRef }: {
+export function SignalErrorDetail({ item, project, onClose, alertScopes, onCreateAlert, detailRef }: {
   item: SignalError;
   project: string;
   onClose: () => void;
   /** The records this member's alerts count here; none when they cannot add one. */
-  alertScope?: string;
+  alertScopes: readonly string[];
   onCreateAlert: (input: AlertInput) => void;
   detailRef?: (element: HTMLElement | null) => void;
 }) {
-  const canAlert = !!item.message && !!item.component && !!item.environment && item.scope === alertScope;
+  const canAlert = !!item.message && canAlertOn(alertScopes, item.scope, item.component, item.environment);
   const context = [item.component, item.environment].filter(Boolean).join(' · ');
   return <section className="signal-detail" aria-label="Error details" tabIndex={-1} ref={detailRef}>
     <PanelContentHeader title={item.message} actions={<PanelActions ariaLabel="Error actions" items={[
