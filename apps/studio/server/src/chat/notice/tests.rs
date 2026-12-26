@@ -58,15 +58,15 @@ fn work_ending_with_a_pending_change_keeps_one_review_in_either_event_order() {
 
 #[test]
 fn the_fallback_says_what_happened_without_a_link() {
-    let text = fallback("submitted", &event("submitted"));
+    let text = fallback("submitted", &event("submitted"), false);
     assert_eq!(text, "Stream CSV rows: a change is ready for review.");
-    let thread_only = fallback("failed", &json!({"title": "Login"}));
+    let thread_only = fallback("failed", &json!({"title": "Login"}), false);
     assert_eq!(thread_only, "Login: the delivery failed.");
     assert_eq!(
-        fallback("started", &json!({})),
+        fallback("started", &json!({}), false),
         "A delivery: work is in progress."
     );
-    let long = fallback("merged", &json!({"title": "x".repeat(500)}));
+    let long = fallback("merged", &json!({"title": "x".repeat(500)}), false);
     assert!(long.chars().count() <= 300 && !long.contains("http"));
 }
 
@@ -1239,6 +1239,10 @@ async fn postgres_a_question_in_a_muted_channel_does_not_ask_for_a_reply() -> an
                         .1;
                     assert_eq!(asked.contains("eply in this thread to answer."), !mute, "{asked}");
                     assert_eq!(asked.contains("Write an answer"), app_version != 0, "{asked}");
+                    let invited = calls.lock().unwrap().iter()
+                        .flat_map(|(_, body)| url::form_urlencoded::parse(body.as_bytes()).into_owned().collect::<Vec<_>>())
+                        .any(|(name, value)| name == "text" && value.contains("Reply in this thread"));
+                    assert_eq!(invited, !mute, "the status message's plain text");
                     if mute {
                         channels::unmute(&pool, install.id, "C1", thread).await?;
                     }

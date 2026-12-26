@@ -117,8 +117,12 @@ fn heading(data: &Value) -> &str {
 }
 
 /// The plain text a notification and a client without cards show: what happened, no link.
-pub(crate) fn fallback(change: &str, data: &Value) -> String {
-    let (_, _, line) = stage(change, data);
+pub(crate) fn fallback(change: &str, data: &Value, muted: bool) -> String {
+    let line = match stage(change, data).2 {
+        // A reply typed under a mute is dropped, so it isn't asked for.
+        _ if muted && change == "question" => "the delivery has a question for you.",
+        line => line,
+    };
     cut(&format!("{}: {line}", heading(data)), 300)
 }
 
@@ -784,7 +788,7 @@ async fn show(
         content.push_str(" — ");
         content.push_str(&review_ask::waiting_line(provider, user));
     }
-    let text = fallback(change, data);
+    let text = fallback(change, data, origin.muted);
     card.review = origin.review.as_ref().map(|review| {
         if reviewer.is_none() {
             review.render(&mut live, install);
