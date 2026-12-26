@@ -3756,7 +3756,7 @@ pub(super) fn counted(count: usize, more: bool, one: &str, many: &str) -> Option
 
 /// What waits for the member now. `messages` are the pending ones the text was built from,
 /// newest first, so a digest can name them and link to one. The text holds only what the
-/// member can read now; it is never stored. `total` also counts the nudges shown, which don't wait.
+/// member can read now; it is never stored.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Waiting {
     pub text: String,
@@ -4110,13 +4110,7 @@ async fn prepare_waiting(
     let rows = if home_only.is_some() {
         Vec::new()
     } else {
-        // The last day's nudges the hourly limit held back: shown, never counted as waiting.
-        let nudges: Vec<(String, Uuid, Value)> = sqlx::query_as(
-            "SELECT 'nudge',target_id,detail FROM chat_prompts WHERE install_id=$1 AND external_user_id=$2 AND kind='notice' AND state='open' \
-             AND message_ts IS NULL AND detail ? 'quiet' AND detail->'card'->>'kind'='nudge' AND created_at>now()-interval '1 day' ORDER BY created_at DESC",
-        )
-        .bind(install).bind(user).fetch_all(&state.pool).await?;
-        rows.into_iter().chain(nudges).collect()
+        rows
     };
     // Incidents the hourly limit held back come first: this is all the member hears of them.
     let unsent = super::incident_notice::unsent(&state.pool, install, user).await?;
@@ -4212,7 +4206,6 @@ impl PreparedWaiting {
             .filter(|(kind, target, _)| kind != "review" || visible.projects.contains_key(target))
             .map(|(kind, _, detail)| (kind, detail))
             .collect();
-        let (nudges, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(k, _)| k == "nudge");
         let of = |kinds: &[&str]| {
             rows.iter()
                 .filter(|(kind, _)| kinds.contains(&kind.as_str()))
@@ -4226,8 +4219,7 @@ impl PreparedWaiting {
             of(&["approval"]),
             of(&["comment_mention"]),
         );
-        let waits = messages.len() + rows.len();
-        let total = waits + nudges.len();
+        let total = messages.len() + rows.len();
         if total == 0 {
             return (
                 Waiting {
@@ -4265,11 +4257,8 @@ impl PreparedWaiting {
         .into_iter()
         .flatten()
         .collect();
-        let verb = if waits == 1 { "waits" } else { "wait" };
+        let verb = if total == 1 { "waits" } else { "wait" };
         let mut lines = vec![format!("**{} {verb} for you**", counts.join(" · "))];
-        if waits == 0 {
-            lines.clear();
-        }
         for (kind, detail) in rows.iter().take(SUMMARY_LINES - sender_slots) {
             let what = match kind.as_str() {
                 "notice" => "Production incident",
@@ -4292,19 +4281,8 @@ impl PreparedWaiting {
             );
         }
         lines.extend(previews);
-        lines.extend(nudges.iter().take(SUMMARY_LINES).map(|(_, nudge)| {
-            let (who, title) = (
-                nudge["card"]["context"].as_str().unwrap_or_default(),
-                summary_quote(&lead(nudge)),
-            );
-            match nudge["link"].as_str().filter(|link| !link.is_empty()) {
-                Some(link) => format!("• [{who}]({link}): {title}"),
-                None => format!("• {who}: {title}"),
-            }
-        }));
         // What is not listed, counted, and linked to the same place as Open in Hamster.
         let unlisted = unlisted_senders
-            + nudges.len().saturating_sub(SUMMARY_LINES)
             + rows
                 .len()
                 .saturating_sub(SUMMARY_LINES.saturating_sub(sender_slots));
