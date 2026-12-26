@@ -233,15 +233,20 @@ pub(super) fn age(at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chron
     }
 }
 
+/// "4 min ago" (or "just now").
+pub(super) fn ago(at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> String {
+    match age(at, now).as_str() {
+        "just now" => "just now".to_owned(),
+        other => format!("{other} ago"),
+    }
+}
+
 /// "updated 4 min ago" (or "updated just now").
 pub(super) fn freshness(
     at: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> String {
-    match age(at, now).as_str() {
-        "just now" => "updated just now".to_owned(),
-        other => format!("updated {other} ago"),
-    }
+    format!("updated {}", ago(at, now))
 }
 
 /// Coarse relative age for chart PNGs: buckets `< 1 h` so the PNG SHA-256 stays stable across
@@ -300,6 +305,9 @@ mod tests {
         assert_eq!(age(now - chrono::Duration::minutes(4), now), "4 min");
         assert_eq!(age(now - chrono::Duration::hours(5), now), "5 h");
         assert_eq!(age(now - chrono::Duration::days(3), now), "3 d");
+        assert_eq!(ago(now, now), "just now");
+        assert_eq!(ago(now - chrono::Duration::hours(5), now), "5 h ago");
+        assert_eq!(freshness(now, now), "updated just now");
         assert_eq!(
             freshness(now - chrono::Duration::minutes(4), now),
             "updated 4 min ago"

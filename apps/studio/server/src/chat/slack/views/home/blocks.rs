@@ -3,7 +3,7 @@
 use super::super::{cut, plain};
 use super::charts::{Kind, STAGES};
 use super::images;
-use super::model::{Primary, Row, Snapshot, Teammate, age, freshness};
+use super::model::{Primary, Row, Snapshot, Teammate, age, ago, freshness};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -337,7 +337,7 @@ fn meta(row: &Row, tab: Tab, now: chrono::DateTime<chrono::Utc>) -> String {
     if let Some(at) = row.at {
         words.push(match row.kind {
             Kind::Build | Kind::Thread => freshness(at, now),
-            Kind::Shipped => format!("{} ago", age(at, now)),
+            Kind::Shipped => ago(at, now),
             _ => format!("waiting {}", age(at, now)),
         });
     }
@@ -457,17 +457,13 @@ pub(super) fn ask(project: &str, sent: Option<&str>) -> Vec<Value> {
     blocks
 }
 
-/// Who is on what this fortnight: one aligned line per teammate, with the pulse's colours.
+/// Who was on what in the last 14 days: one aligned line per teammate, with the pulse's colours.
 pub(super) fn team_board(team: &[Teammate], art: &Art) -> Vec<Value> {
     if team.is_empty() {
         return Vec::new();
     }
     let shown = &team[..team.len().min(TEAM)];
-    let people = if shown.len() == 1 { "person" } else { "people" };
-    let mut blocks = vec![json!({"type":"context","elements":[mrkdwn(&format!(
-        "*TEAM*  ·  this fortnight  ·  {} {people}",
-        shown.len()
-    ))]})];
+    let mut blocks = vec![json!({"type":"context","elements":[mrkdwn("*TEAM*  ·  last 14 days")]})];
     for mate in shown {
         let first = mate
             .person
@@ -744,6 +740,15 @@ mod tests {
     }
 
     #[test]
+    fn a_change_that_just_shipped_says_just_now() {
+        let now = chrono::Utc::now();
+        let mut row = rows(1).remove(0);
+        row.kind = Kind::Shipped;
+        row.at = Some(now);
+        assert!(meta(&row, Tab::Shipped, now).ends_with("just now"));
+    }
+
+    #[test]
     fn the_team_board_has_one_aligned_line_per_teammate() {
         use super::super::model::Person;
         let team: Vec<Teammate> = ["Max Tuzzolino", "Edwin Chow", "Ava", "Bo", "Cy", "Di"]
@@ -764,7 +769,7 @@ mod tests {
             .insert("Max Tuzzolino".into(), Avatar::File("FA".into()));
         let board = team_board(&team, &art);
         assert_eq!(board.len(), 1 + TEAM);
-        assert!(json!(board[0]).to_string().contains("5 people"));
+        assert_eq!(board[0]["elements"][0]["text"], "*TEAM*  ·  last 14 days");
         let max = json!(board[1]).to_string();
         assert!(max.contains("\"FA\"") && max.contains("*Max*"), "{max}");
         assert!(max.contains(":large_blue_circle: 2 building"));
