@@ -6,6 +6,7 @@ import { EmptyList } from "./components/EmptyList";
 import { PageAddAction } from "./components/PageAddAction";
 import { ListToolbar } from "./components/ListToolbar";
 import { ListDisplay } from "./components/ListDisplay";
+import { PillPicker } from "./components/PillPicker";
 import { SearchInput } from "./components/SearchInput";
 import { Panel, ReorderablePanels, useStackedPanes } from "./components/ReorderablePanels";
 import { useProjectSelection } from "./components/useProjectSelection";
@@ -38,12 +39,12 @@ const ranges = [
   { value: "24", label: "Last 24 hours" }, { value: "168", label: "Last 7 days" }, { value: "720", label: "Last 30 days" },
 ];
 const durationOptions = [
-  { value: "", label: "Any" }, { value: "10", label: "10 ms or more" }, { value: "100", label: "100 ms or more" },
-  { value: "1000", label: "1 s or more" }, { value: "10000", label: "10 s or more" },
+  { value: "", label: "Any" }, { value: "10", label: "10 ms+" }, { value: "100", label: "100 ms+" },
+  { value: "1000", label: "1 s+" }, { value: "10000", label: "10 s+" },
 ];
 const statusOptions = {
-  traces: [{ value: "", label: "Any" }, { value: "error", label: "Error" }, { value: "ok", label: "OK" }, { value: "unset", label: "No status" }],
-  incidents: [{ value: "", label: "Any" }, { value: "open", label: "Open" }, { value: "recovered", label: "Recovered" }, { value: "closed", label: "Closed" }],
+  traces: [{ value: "", label: "All" }, { value: "error", label: "Error" }, { value: "ok", label: "OK" }, { value: "unset", label: "No status" }],
+  incidents: [{ value: "", label: "All" }, { value: "open", label: "Open" }, { value: "recovered", label: "Recovered" }, { value: "closed", label: "Closed" }],
 };
 const tabOf = (view: string): SignalTab => view === "issues" ? "incidents" : view === "inference" ? "traces" : view as SignalTab;
 
@@ -247,29 +248,34 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
   const unconfigured = !project ? "Select a project to view Signals."
     : !accessible ? "This project is unavailable." : !configured ? "Telemetry isn’t configured for this project." : "";
   const list = view === "traces" ? traces : view === "metrics" ? metrics : view === "errors" ? errors : incidents;
-  const empty = unconfigured || (view === "traces" && traces.data && !traceItems.length ? "No matching traces."
-    : view === "metrics" && metrics.data && !metrics.items.length ? "No matching metrics."
-      : view === "incidents" && incidents.data && !visibleIncidents.length ? "No matching incidents."
-        : view === "errors" && errors.data && !visibleErrors.length ? <>No matching errors. For app failures, check <a href={signalsUrl("traces", "", { project })}>Traces</a> or <a href={signalsUrl("incidents", "", { project })}>Incidents</a>.</> : undefined);
-  const moreWithoutRows = (view === "traces" && traces.hasMore && !traceItems.length)
-    || (view === "metrics" && metrics.hasMore && !metrics.items.length)
-    || (view === "errors" && errors.hasMore && !visibleErrors.length);
-  const paged = view === "traces" ? traces : view === "metrics" ? metrics : view === "errors" ? errors : null;
-  const checkingMore = !!paged?.checkingMore;
   const filters = [
-    { label: "Source", ariaLabel: "Telemetry source", value: scope, options: [{ value: "", label: "All" }, ...sourceOptions.map(value => ({ value, label: signalLabel(value) }))], onChange: setScope },
-    { label: "Environment", ariaLabel: "Environment", value: environment, options: [{ value: "", label: "All" }, ...environmentOptions.map(value => ({ value, label: value }))], onChange: setEnvironment },
+    { label: "Source", ariaLabel: "Telemetry source", value: scope, options: [{ value: "", label: "All" }, ...sourceOptions.map(value => ({ value, label: signalLabel(value) }))], onChange: setScope, picker: true },
+    { label: "Environment", ariaLabel: "Environment", value: environment, options: [{ value: "", label: "All" }, ...environmentOptions.map(value => ({ value, label: value }))], onChange: setEnvironment, picker: true },
     ...((view === "traces" || view === "incidents") ? [{
       label: "Status", ariaLabel: "Status", value: statuses[view], options: statusOptions[view],
       onChange: (value: string) => setStatuses(previous => ({ ...previous, [view]: value })),
     }] : []),
     ...(view === "traces" ? [{ label: "Duration", ariaLabel: "Minimum duration", value: duration, options: durationOptions, onChange: setDuration }] : []),
   ];
-  const appliedService = serviceQuery.trim();
+  // Incidents are filtered here as the service is typed; the other lists ask once typing stops.
+  const appliedService = (view === "incidents" ? service : serviceQuery).trim();
+  const byChoice = filters.some(filter => filter.value);
+  const bySearch = !!rawQuery.trim();
+  const nothing = (rows: string) => !appliedService && !byChoice && !bySearch ? `No ${rows}${view === "incidents" ? "" : " in this time range"}.`
+    : `No matching ${rows}.${appliedService && !byChoice && !bySearch && view !== "incidents" ? " Service matches full names only." : ""}`;
+  const empty = unconfigured || (view === "traces" && traces.data && !traceItems.length ? nothing("traces")
+    : view === "metrics" && metrics.data && !metrics.items.length ? nothing("metrics")
+      : view === "incidents" && incidents.data && !visibleIncidents.length ? nothing("incidents")
+        : view === "errors" && errors.data && !visibleErrors.length ? <>{nothing("errors")} For app failures, check <a href={signalsUrl("traces", "", { project })}>Traces</a> or <a href={signalsUrl("incidents", "", { project })}>Incidents</a>.</> : undefined);
+  const moreWithoutRows = (view === "traces" && traces.hasMore && !traceItems.length)
+    || (view === "metrics" && metrics.hasMore && !metrics.items.length)
+    || (view === "errors" && errors.hasMore && !visibleErrors.length);
+  const paged = view === "traces" ? traces : view === "metrics" ? metrics : view === "errors" ? errors : null;
+  const checkingMore = !!paged?.checkingMore;
   // A set filter joins the row as its own picker; clearing it there removes the picker, so focus moves to Filters.
-  const setFilters = [...filters, { ariaLabel: "Service", value: appliedService, onChange: setService,
+  const setFilters = [...filters, { label: "Service", ariaLabel: "Service", value: appliedService, onChange: setService,
     options: [{ value: "", label: "Any" }, { value: appliedService, label: appliedService }] }]
-    .filter(filter => filter.value).map(filter => ({ ...filter, onChange: (value: string) => {
+    .filter(filter => filter.value).map(filter => ({ ...filter, variant: "filter" as const, onChange: (value: string) => {
       filter.onChange(value);
       if (!value) requestAnimationFrame(() => filtersButton.current?.focus({ preventScroll: true }));
     } }));
@@ -277,23 +283,22 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
 
   return <ReorderablePanels hidden={!active} scope={`signals:${orgId}`} className="signals-panels">
     <Panel id="list" label="Signals" surface="page" fill contentWidth="wide" hidden={stacked && (suggestions || !!route.signal)} minWidth={320}>
-      <ListPanel title="Signals" className="signals-list @max-lg/list-toolbar:[&_.list-panel-tools]:ml-0"
+      <ListPanel title="Signals" className="signals-list"
         actions={view === "alerts" ? accessible && project ? <div ref={setAlertActionTarget} /> : <PageAddAction label="Add alert" disabled onClick={() => {}} />
           : canOpenSuggestions && <Button ref={suggestButton} variant="outline" size="sm" aria-expanded={suggestions} onClick={suggestions ? closeSuggestions : openSuggestions}>Suggested Threads</Button>}
         views={{ ariaLabel: "Signals views", value: view, items: tabs, onChange: nextView => navigate(nextView),
           toolbar: configured && view !== "alerts" && <ListToolbar
               search={<SearchInput label={`Search ${view}`}
                 value={rawQuery} onChange={value => setQueries(previous => ({ ...previous, [view]: value }))} inputProps={{ maxLength: 256 }} />}
-              pickers={[
-                ...(view !== "incidents" ? [{ ariaLabel: "Time range", value: range, options: ranges, onChange: (value: string) => {
+              leading={<>
+                {view !== "incidents" && <PillPicker ariaLabel="Time range" value={range} options={ranges} onChange={value => {
                   setRange(value); setDetailTimes(signalWindow(Number(value)));
-                } }] : []),
-                ...setFilters,
-              ]}
-              actions={<ListDisplay title="Filters" icon={ListFilter} triggerRef={filtersButton} sections={filters}>
+                }} />}
+                <ListDisplay title="Filters" icon={ListFilter} align="start" triggerRef={filtersButton} sections={filters}>
                 <Field><FieldLabel htmlFor="signal-service">Service</FieldLabel>
-                  <Input id="signal-service" value={service} maxLength={128} onChange={event => setService(event.target.value)} /></Field>
-              </ListDisplay>}
+                  <Input id="signal-service" value={service} placeholder={view === "incidents" ? undefined : "Full service name"} maxLength={128} onChange={event => setService(event.target.value)} /></Field>
+              </ListDisplay></>}
+              pickers={setFilters}
             />,
         }}>
           {view === "alerts" ? accessible && project ? <Alerts projectId={project} initial={alertDraft}

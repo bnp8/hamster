@@ -270,9 +270,13 @@ try {
     const url = new URL(request.url());
     return url.pathname === `${base}/traces` && url.searchParams.get("scope") === "inference";
   });
-  await page.getByRole("group", { name: "Telemetry source" }).getByRole("button", { name: "Inference", exact: true }).click();
+  const filterPanel = page.getByRole("dialog", { name: "Filters" });
+  await filterPanel.getByRole("combobox", { name: "Telemetry source" }).click();
+  await page.getByRole("option", { name: "Inference", exact: true }).click();
   await inferenceTraces;
+  await page.getByRole("option").first().waitFor({ state: "detached" });
   await page.keyboard.press("Escape");
+  await filterPanel.waitFor({ state: "detached" });
   await page.getByRole("combobox", { name: "Telemetry source" }).click();
   await page.getByRole("option", { name: "All", exact: true }).click();
   await page.getByRole("button", { name: "Open POST /jobs" }).waitFor();

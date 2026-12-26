@@ -143,7 +143,7 @@ async function emptyPage(width, view, lastPage, outcome = "empty") {
     const more = page.getByRole("button", { name: "Load more", exact: true });
     const emptyMessage = view === "errors"
       ? "No matching errors. For app failures, check Traces or Incidents."
-      : `No matching ${view}.`;
+      : `No ${view} in this time range.`;
     const empty = page.getByText(emptyMessage, { exact: true });
     if (outcome === "failure") {
       const retry = page.getByRole("button", { name: "Retry", exact: true });
@@ -182,7 +182,7 @@ async function emptyErrorsLinks(width) {
   try {
     await page.goto(`${origin}#signals&view=errors`);
     const empty = page.locator('.signals-results [data-slot="empty-description"]');
-    const sentence = page.getByText("No matching errors. For app failures, check Traces or Incidents.", { exact: true });
+    const sentence = page.getByText("No errors in this time range. For app failures, check Traces or Incidents.", { exact: true });
     for (const name of ["Traces", "Incidents"]) {
       await sentence.waitFor();
       await empty.getByRole("link", { name, exact: true }).click();
@@ -190,6 +190,50 @@ async function emptyErrorsLinks(width) {
       await page.goBack();
       await page.getByRole("tab", { name: "Errors", exact: true, selected: true }).waitFor();
     }
+  } finally { await page.close(); }
+}
+
+async function filteredPage(width) {
+  const reads = [];
+  const page = await fixture(width, { list(route, path, params) { reads.push(Object.fromEntries(params)); return body(route, { items: [] }); } });
+  await page.goto(`${origin}#signals&view=traces`);
+  const timeRange = page.getByRole("combobox", { name: "Time range", exact: true });
+  return { page, reads, timeRange,
+    says: text => page.locator('.signals-results [data-slot="empty-description"]').getByText(text, { exact: true }).waitFor(),
+    range: async name => { await timeRange.click(); await page.getByRole("option", { name, exact: true }).click(); },
+    filters: page.getByRole("button", { name: "Filters", exact: true }),
+    search: page.getByRole("textbox", { name: "Search traces", exact: true }),
+    service: page.getByRole("textbox", { name: "Service", exact: true }),
+    status: page.getByRole("group", { name: "Status", exact: true }) };
+}
+
+async function emptyWords(width) {
+  const { page, reads, says, filters, search, service, status } = await filteredPage(width);
+  try {
+    await says("No traces in this time range.");
+    await search.fill("queue");
+    await says("No matching traces.");
+    await search.fill("");
+    await filters.click();
+    assert.equal(await service.getAttribute("placeholder"), "Full service name");
+    await service.fill("   ");
+    await page.waitForTimeout(400);
+    await says("No traces in this time range.");
+    await service.fill("stud");
+    await says("No matching traces. Service matches full names only.");
+    await status.getByRole("button", { name: "No status", exact: true }).click();
+    await says("No matching traces.");
+    assert.deepEqual([reads.at(-1).service, reads.at(-1).status], ["stud", "unset"]);
+    await page.keyboard.press("Escape");
+    await page.getByRole("tab", { name: "Incidents", exact: true }).click();
+    await filters.click();
+    assert.equal(await service.getAttribute("placeholder"), null, "Incidents match part of a service name");
+    await says("No matching incidents.");
+    const applied = page.locator(".list-panel-toolbar").getByRole("combobox", { name: "Service", exact: true });
+    await service.fill("zebra");
+    assert.equal(await applied.innerText(), "Service: zebra", "Incidents filter as the service is typed, and the set filter keeps up");
+    await service.fill("");
+    assert.equal(await applied.count(), 0, "Emptying the service takes its set filter away at once");
   } finally { await page.close(); }
 }
 
@@ -524,6 +568,7 @@ try {
         [`empty page ${view}: cap`, () => emptyPage(width, view, 5)],
       ]),
       ["empty page errors: links", () => emptyErrorsLinks(width)],
+      ["empty words", () => emptyWords(width)],
       ["empty page: stops on a match", () => emptyPage(width, "traces", 3, "match")],
       ["empty page: retries a failed page", () => emptyPage(width, "traces", 2, "failure")],
       ["error detail retry", () => errorRetry(width)],

@@ -354,13 +354,26 @@ try {
   await reader.telemetry.getByText('Hamster is no longer in #ops. Add it back or choose another channel.', { exact: true }).waitFor();
   assert.equal(await reader.telemetry.getByRole('button', { name: /^Edit alerts/ }).count(), 0, 'Only a project admin edits alerts');
   await reader.page.close();
+  const longName = `${'preview-customer-'.repeat(7)}green`;
+  const narrow = await open(true, [{ ...production, environment: longName }]);
+  await narrow.page.setViewportSize({ width: 390, height: 844 });
+  const longFilter = narrow.telemetry.getByRole('combobox', { name: 'Environment', exact: true });
+  await longFilter.click();
+  await narrow.page.getByRole('option', { name: longName, exact: true }).click();
+  await narrow.page.keyboard.press('Escape');
+  assert.deepEqual(await longFilter.evaluate(pill => {
+    const box = pill.getBoundingClientRect(), header = pill.closest('header').getBoundingClientRect(), title = pill.parentElement.querySelector('h2'), words = pill.querySelector('.filter-pill-summary');
+    return { title: pill.title, inside: box.left >= header.left && box.right <= header.right, shortened: words.scrollWidth > words.clientWidth,
+      titleRows: Math.round(title.offsetHeight / parseFloat(getComputedStyle(title).lineHeight)) };
+  }), { title: `Environment: ${longName}`, inside: true, shortened: true, titleRows: 1 }, 'A long environment name ends in an ellipsis beside the Telemetry title');
+  await narrow.page.close();
   const { page, telemetry, errors } = await open(true, [production]);
   await telemetry.getByText('web', { exact: true }).waitFor();
   const filter = telemetry.getByRole('combobox', { name: 'Environment', exact: true });
   await filter.click();
   await page.getByRole('option', { name: 'production', exact: true }).click();
   await page.keyboard.press('Escape');
-  assert.equal(await filter.innerText(), 'production');
+  assert.equal(await filter.innerText(), 'Environment: production');
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   const { promise: reloadHold, resolve: releaseReload } = Promise.withResolvers();
   let created;
