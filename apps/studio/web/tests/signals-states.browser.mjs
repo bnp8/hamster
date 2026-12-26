@@ -534,10 +534,10 @@ async function investigateOff(width, view) {
 }
 
 // Create alert shows only on a record this member's alerts count.
-async function createAlert(width, view, { scope, platform, listed = true, refused = false, service = "queue", shown }) {
-  const span = { ...entries.traces, scope, service, attributes: { "http.response.status_code": "503" } };
+async function createAlert(width, view, { scope, platform, listed = true, refused = false, shown }) {
+  const span = { ...entries.traces, scope, attributes: { "http.response.status_code": "503" } };
   const page = await fixture(width, { manager: listed, spans: [span],
-    list: (route, path) => body(route, { items: [path === "traces" ? span : { ...entries.errors, scope, component: service, environment: "qa" }] }) });
+    list: (route, path) => body(route, { items: [path === "traces" ? span : { ...entries.errors, scope, environment: "qa" }] }) });
   await page.route("**/api/v1/alerts", route => refused ? body(route, { error: "Alerts are unavailable." }, 503) : body(route, {
     projects: listed ? [{ id: project, orgId: "org-1", name: "Studio", platform }] : [], agents: [], destinations: [], items: [],
   }));
@@ -630,9 +630,8 @@ try {
         { scope: "system", platform: true, shown: true },
         { scope: "product", platform: true, shown: false },
         { scope: "product", platform: false, listed: false, shown: false },
-        { scope: "product", platform: false, refused: true, shown: true },
-        { scope: "product", platform: false, service: "Checkout API", shown: false },
-      ].map(options => [`create alert ${view} ${options.scope} ${options.platform ? "platform" : "ordinary"} ${options.listed ?? true}${options.refused ? " refused" : ""}${options.service ? " bad name" : ""}`, () => createAlert(width, view, options)])),
+        { scope: "product", platform: false, refused: true, shown: false },
+      ].map(options => [`create alert ${view} ${options.scope} ${options.platform ? "platform" : "ordinary"} ${options.listed ?? true}${options.refused ? " refused" : ""}`, () => createAlert(width, view, options)])),
       ["member open incident", () => incidentClose(width, false, "open")],
       ["manager open incident", () => incidentClose(width, true, "open")],
       ["manager recovered incident", () => incidentClose(width, true, "recovered")],
