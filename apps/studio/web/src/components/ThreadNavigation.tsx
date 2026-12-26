@@ -89,7 +89,7 @@ export function ThreadMessageAction({
           <Popover.Positioner side="bottom" align="start" {...overlayPositioning} className="action-menu-positioner">
             <Popover.Popup className="overlay-surface action-menu thread-send-menu" aria-label="Send to thread">
               <SearchInput label="Search threads" value={query}
-                onChange={(value) => { setQuery(value); setActive(0); }}
+                onChange={(value) => { setQuery(value); setActive(0); document.getElementById(listId)?.scrollTo(0, 0); }}
                 inputProps={{
                   role: "combobox",
                   "aria-expanded": true,

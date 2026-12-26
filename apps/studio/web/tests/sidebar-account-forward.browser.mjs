@@ -69,13 +69,19 @@ try {
   }
   await openForward();
   await popover.getByRole('combobox', { name: 'Search threads' }).focus();
-  for (const [key, title] of [['ArrowUp', 'Earlier work 60'], ['ArrowDown', 'Side discussion']]) {
+  const refusal = 'This thread no longer takes forwarded messages.';
+  // Every title has an "e", so typing one keeps the whole list while the choice goes back to the first thread.
+  for (const [key, title] of [['ArrowUp', 'Earlier work 60'], ['ArrowDown', 'Side discussion'], ['ArrowUp', 'Earlier work 60'], ['e', 'Side discussion']]) {
     await page.keyboard.press(key);
     const chosen = popover.getByRole('option', { selected: true });
     assert.match(await chosen.innerText(), new RegExp(title));
     assert.equal(await chosen.evaluate(row => { const box = row.getBoundingClientRect(), list = row.parentElement.getBoundingClientRect(); return box.top >= list.top - 1 && box.bottom <= list.bottom + 1; }), true, `${key} keeps the chosen thread in sight`);
   }
-  const refusal = 'This thread no longer takes forwarded messages.';
+  fixture.command(snapshot(), { status: 400, error: { error: refusal } });
+  await page.keyboard.press('Enter');
+  await failureToast(refusal);
+  assert.match(JSON.stringify(fixture.commands.at(-1)), /forward-discussion/, 'Enter sends to the thread in sight');
+  await dismissToasts();
   fixture.command(snapshot(), { status: 400, error: { error: refusal } });
   await target.click();
   await failureToast(refusal);
