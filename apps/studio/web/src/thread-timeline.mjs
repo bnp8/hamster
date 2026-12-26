@@ -8,6 +8,7 @@ import { timelineIndex } from './timeline-placement.mjs';
 import { repositoryLabel } from './repository-label.mjs';
 import { changeDescription, changeTitle, changeOrigin, subjectTitle } from './change-title.mjs';
 import { memberName } from './member-name.mjs';
+import { clockTime, dateAndTime } from './reader-dates.mjs';
 import { startImageLine } from './start-image.mjs';
 import { recoveryTitle } from './recovery-notice.mjs';
 import { displayTitle } from './display-title.mjs';
@@ -72,10 +73,11 @@ function sessions(thread) {
 /** Each delivery sandbox start, with the image it started from; the latest recovery's new sandbox says it replaced the lost one. */
 function starts(work) {
   const recovery = work?.recovery;
+  const stoppedInstalling = start => work.state === 'stopped' && start.dependencyPreparation?.status === 'installing_normally';
   return (work?.startImages ?? []).filter(start => start && valid(start.at)).map(start => ({
     key: `start:${start.sandboxId ?? start.at}`, kind: 'sandbox', system: true, at: start.at,
     text: recovery && start.generation === recovery.generation ? recoveryTitle(recovery) : 'Delivery sandbox started',
-    detail: startImageLine(start), title: start.image,
+    detail: startImageLine(stoppedInstalling(start) ? { ...start, dependencyPreparation: null } : start), title: start.image,
   }));
 }
 
@@ -215,10 +217,11 @@ function changes(thread) {
       since: valid(raisedAt) && raisedAt !== at ? raisedAt : null,
       text, status: told, change: changeTitle(changeObj, work, thread.title), description: changeDescription(changeObj),
       href: changeHref(thread.projectId, id), raisedBy: raisedBy ?? null, branch: changeObj.branch ?? null, heads, results: [],
+      ...(changeObj.checksWait && { waitsForChecks: true }),
     };
   };
 
-  const stateDetails = (state, id, { approvedBy, approvedAt, rejectedBy, rejectedAt, closedBy, updatedAt, raisedAt, raisedBy, recorded }) => {
+  const stateDetails = (state, id, { approvedBy, approvedAt, rejectedBy, rejectedAt, closedBy, updatedAt, raisedAt, raisedBy, recorded, checksWait }) => {
     const recordedActor = recorded?.state === state ? recorded.actor : null;
     if (state === 'merged') {
       return [approvedBy ?? recordedActor, 'merged', approvedAt ?? updatedAt ?? recorded?.at, shipped(id)];
@@ -235,7 +238,7 @@ function changes(thread) {
     if (state === 'draft') {
       return [raisedBy, null, updatedAt ?? raisedAt ?? recorded?.at, 'Draft'];
     }
-    return [raisedBy, null, updatedAt ?? raisedAt ?? recorded?.at, 'Awaiting review'];
+    return [raisedBy, null, updatedAt ?? raisedAt ?? recorded?.at, checksWait?.label ?? 'Awaiting review'];
   };
 
   const lines = [];
@@ -254,7 +257,7 @@ function changes(thread) {
       approvedBy: change.approvedBy, approvedAt: change.approvedAt,
       rejectedBy: change.rejectedBy, rejectedAt: change.rejectedAt,
       closedBy: change.closedBy, updatedAt: change.updatedAt,
-      raisedAt, raisedBy, recorded,
+      raisedAt, raisedBy, recorded, checksWait: change.checksWait,
     });
     const heads = [...new Set([change.headSha, change.mergeSha, ...(recorded?.heads ?? [])].filter(Boolean))];
     const line = buildLine({ id: change.id, state, actor, verb, at, status, raisedAt, raisedBy, changeObj, heads });
@@ -747,27 +750,5 @@ export function timelinePlacements(messages, events) {
 
 /** A line's time as a reader scans it: the time today, else the day and time. */
 export function eventTime(at, now = new Date()) {
-  const date = new Date(at);
-  if (Number.isNaN(date.getTime())) return '';
-  const time = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-  if (date.toDateString() === now.toDateString()) return time;
-  const day = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) });
-  return `${day}, ${time}`;
-}
-
-/** "Nov 23, 7:09 AM" as its day ("Nov 23", or "" today) and its time ("7:09 AM"). */
-const dayAndTime = text => {
-  const at = text.lastIndexOf(', ');
-  return at === -1 ? ['', text] : [text.slice(0, at), text.slice(at + 2)];
-};
-
-/** From one time to another, saying a shared day and AM or PM once: "7:09 → 7:12 AM", "Nov 23, 9:43 PM → Nov 24, 12:05 AM". */
-export function timeSpan(from, to, now = new Date()) {
-  const [start, end] = [eventTime(from, now), eventTime(to, now)];
-  if (!start || start === end) return end;
-  const [[startDay, startTime], [endDay, endTime]] = [dayAndTime(start), dayAndTime(end)];
-  if (startDay !== endDay) return `${start} → ${end}`;
-  const half = /\s(AM|PM)$/;
-  const shortStart = startTime.match(half)?.[1] === endTime.match(half)?.[1] ? startTime.replace(half, '') : startTime;
-  return `${startDay ? `${startDay}, ` : ''}${shortStart} → ${endTime}`;
+  return new Date(at).toDateString() === now.toDateString() ? clockTime(at) : dateAndTime(at, undefined, now);
 }

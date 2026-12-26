@@ -79,10 +79,10 @@ async fn authorize(
     project: Uuid,
     source: &ProjectSource,
 ) -> AppResult<()> {
-    // Pure read authorization: take `FOR SHARE` on `organizations` so concurrent
+    // Pure read authorization: share the `organizations` row so concurrent
     // research callbacks and `prepare_ms` revalidations do not serialize on the org row.
     let read_state = AppState {
-        authz: Arc::new(state.authz.for_callback_reads()),
+        authz: Arc::new(state.authz.sharing_revision()),
         ..state.clone()
     };
     require_repository_access_in(
@@ -134,7 +134,7 @@ pub(super) async fn list(
         let access_ids: Vec<Uuid> = sources.iter().map(|s| s.access_project_id).collect();
         Some(
             crate::intelligence::projects::permitted_by_all_active_members(
-                &state.pool,
+                &mut *tx,
                 ctx.organization_id,
                 &access_ids,
                 "git_read",
@@ -337,6 +337,9 @@ pub(super) async fn execute(
 }
 
 /// Tool results may be replayed later, under a different audience or repository policy.
+///
+/// `tx` holds the organization's revision row from the first check on, so everything here reads
+/// on it: a second connection could be one that waits for that row.
 pub(in super::super) async fn revalidate(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
@@ -395,7 +398,9 @@ pub(in super::super) async fn revalidate(
             }
         }
         if !unresolved.is_empty() {
-            let allowed = crate::intelligence::projects::AllowedProjects::load(state, ctx).await?;
+            let allowed =
+                crate::intelligence::projects::AllowedProjects::load_in_conn(tx, state, ctx)
+                    .await?;
             let mut candidate_sources: Vec<(AppState, ExecutionContext, Uuid, Vec<ProjectSource>)> =
                 Vec::new();
             for proj in allowed.projects() {
@@ -419,7 +424,7 @@ pub(in super::super) async fn revalidate(
                         if allowed.fallback()
                             && source.access_project_id != project
                             && !crate::intelligence::projects::permitted_by_all_active_members(
-                                &state.pool,
+                                &mut **tx,
                                 ctx.organization_id,
                                 &[source.access_project_id],
                                 "git_read",
@@ -533,9 +538,10 @@ impl<'a> Search<'a> {
             (Mode::Paths, None) => "",
             (Mode::Paths, Some(q)) if q.trim().is_empty() => "",
             (_, None) | (_, Some("")) => {
-                return Err(AppError::Invalid(
-                    "Search query is required for lines and files modes. Pass a non-empty query, or set mode to paths to list files.".into(),
-                ));
+                return Err(AppError::InvalidCode {
+                    code: "search_query_missing",
+                    message: "Nothing was searched: this call has no `query`. The same call fails again. Send `query` with the text to find, for example {\"sourceId\":\"...\",\"query\":\"fn main\"}. To list files without text, set `mode` to `paths`.".into(),
+                });
             }
             (_, Some(q)) if q.len() > MAX_SEARCH_QUERY_BYTES => {
                 return Err(AppError::Invalid(format!(
@@ -1725,6 +1731,21 @@ mod tests {
         ] {
             assert!(Search::parse(&refused).is_err(), "{refused}");
         }
+        // A text search without a query has a code; a listing takes an empty one.
+        for missing in [json!({}), json!({"query":""}), json!({"mode":"lines"})] {
+            assert!(
+                matches!(
+                    Search::parse(&missing),
+                    Err(AppError::InvalidCode {
+                        code: "search_query_missing",
+                        ..
+                    })
+                ),
+                "{missing}"
+            );
+        }
+        assert!(Search::parse(&json!({"query":"","mode":"paths"})).is_ok());
+        assert!(Search::parse(&json!({"query":"","path":"apps"})).is_ok());
         Ok(())
     }
 
@@ -2431,7 +2452,7 @@ mod tests {
         ));
         assert!(matches!(
             Search::parse(&json!({"mode": "files"})),
-            Err(AppError::Invalid(msg)) if msg.contains("mode to paths")
+            Err(AppError::InvalidCode { message, .. }) if message.contains("`mode` to `paths`")
         ));
         assert!(matches!(
             Search::parse(&json!({"query": "line1\nline2"})),

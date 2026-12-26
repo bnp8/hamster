@@ -61,6 +61,7 @@ export type VerdictPanel = {
   tone: "done" | "waiting" | "attention";
   reviewInStudio: boolean;
   evidence: string; retryUrl: string; reviseUrl: string; followUpUrl: string;
+  settingsNote: string; settingsUrl: string;
 };
 export type VerdictCard = VerdictPanel & { contract: boolean; title: string; row: VerdictRow | null };
 export type ThreadCard = {
@@ -231,13 +232,13 @@ export function changeRows(changes: SourceChange[]): ChangeRow[];
 export const THREAD_WORDS: {
   verdict: {
     title: string; contract: string; locked: string; open: string; evidence: string; revise: string; request: string;
-    retry: string; openFollowUp: string;
+    retry: string; openFollowUp: string; openVariables: string;
   };
   delivered: string; media: (images: number, videos: number) => string; files: (count: number, additions: number, deletions: number) => string;
   mergingInto: (base: string) => string; mergedInto: (base: string) => string;
   submit: string; submitting: string; submitted: string; approve: string; approving: string; approved: string;
   openPreview: string; openPullRequest: string; openInStudio: string; reviewInStudio: string; openChangeInStudio: string; reviewChangeInStudio: string;
-  needsWrite: (project: string) => string; needsMerge: (project: string, canReview: boolean) => string; needsAdmin: string; held: string;
+  needsWrite: (project: string) => string; needsMerge: (project: string, canReview: boolean) => string; needsPullRequestMerge: string; held: string;
   showMedia: string; changes: string; earlier: string;
   askHelp: string;
   closed: { blocked: string; failed: string; merged: string; stopped: string }; answerFirst: string; chatCantRun: string; refused: string;
@@ -273,7 +274,6 @@ export function toolCancelled(studioUrl?: string): ToolResultLike;
 export function decisionLabel(document: { status: string; standing: string }): string;
 /** A list row's meta line: its text, what a screen reader says for it, and the person it names (for their avatar). */
 export function rowMeta(row: DecisionRow, canDecide: boolean, locale?: string, now?: Date): { text: string; name: string; person: Person | null };
-export function shortDate(at: string, locale?: string, now?: Date): string;
 /** `verb` is the fact label and the screen reader's lead ("Proposed"); `channel` names a decision made on a card. */
 export type PersonChip = { verb: string; actor: string; date: string; channel: string };
 type ByAction<T> = Record<"accept" | "reject", T>;

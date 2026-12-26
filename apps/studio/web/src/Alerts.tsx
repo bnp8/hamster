@@ -5,6 +5,7 @@ import { Bell } from 'lucide-react';
 import { useAuth } from './auth/AuthBoundary';
 import { settingsQueryKey } from './workspace-query-keys.mjs';
 import { Choice, Field, formClass, reloadWarning } from './admin/AdminControls';
+import { SignalTime } from './SignalList';
 import { Button } from './components/ui/button';
 import { Input } from './components/ui/input';
 import { Checkbox } from './components/ui/checkbox';
@@ -38,7 +39,7 @@ function condition(rule: AlertRule) {
 function delivery(rule: AlertRule) {
   if (rule.deliveryPending) return 'Delivery pending';
   if (rule.lastDeliveryError) return rule.lastDeliveryError;
-  if (rule.lastDeliveryAt) return `Last delivered ${new Date(rule.lastDeliveryAt).toLocaleString()}`;
+  if (rule.lastDeliveryAt) return <>Last delivered <SignalTime value={rule.lastDeliveryAt} /></>;
   return 'No notifications yet';
 }
 
@@ -210,7 +211,7 @@ export function Alerts({ onOpenAgents, projectId, initial, onCreated, showDestin
             <p>{condition(rule)}</p>
             <p>Send to <strong className="font-medium">{agent?.label ?? destination?.name ?? 'Destination unavailable'}</strong></p>
             <p className="text-muted-foreground">{delivery(rule)}</p>
-            {rule.lastEvaluatedAt && <p className="text-muted-foreground">Last checked {new Date(rule.lastEvaluatedAt).toLocaleString()}{rule.lastValue !== null ? ` · Count ${rule.lastValue}` : ''}</p>}
+            {rule.lastEvaluatedAt && <p className="text-muted-foreground">Last checked <SignalTime value={rule.lastEvaluatedAt} />{rule.lastValue !== null ? ` · Count ${rule.lastValue}` : ''}</p>}
           </div>
         </DetailRow>;
       })}</DividedList>}
@@ -257,6 +258,7 @@ function AlertForm({ initial, contextual = false, data, busy, error, onSave, onO
         ? <Field label="Exact message"><Input required maxLength={2048} value={input.message ?? ''} disabled={busy} onChange={event => update({ ...input, message: event.target.value })} /></Field>
         : <Field label="HTTP status"><Input required type="number" min={100} max={599} step={1} value={input.statusCode ?? ''} disabled={busy} onChange={event => update({ ...input, statusCode: event.target.valueAsNumber })} /></Field>}
     </>}
+    {data.projects.find(project => project.id === input.projectId)?.platform && <p className="text-sm text-muted-foreground">Alert rules in this project count platform records only. Failures of added applications open incidents.</p>}
     <Field label="Count above"><Input required type="number" min={0} step={1} value={Number.isFinite(input.threshold) ? input.threshold : ''} disabled={busy} onChange={event => update({ ...input, threshold: event.target.valueAsNumber })} /></Field>
     <Field label="Lookback (minutes)"><Input required type="number" min={1} max={1440} step={1} value={Number.isFinite(input.windowSeconds) ? input.windowSeconds / 60 : ''} disabled={busy} onChange={event => update({ ...input, windowSeconds: event.target.valueAsNumber * 60 })} /></Field>
     <Field label="Sustained for (minutes)"><Input required type="number" min={0} max={1440} step={1} value={Number.isFinite(input.durationSeconds) ? input.durationSeconds / 60 : ''} disabled={busy} onChange={event => update({ ...input, durationSeconds: event.target.valueAsNumber * 60 })} /></Field>

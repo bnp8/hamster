@@ -6,6 +6,7 @@ import { settingsQueryKey } from '@/workspace-query-keys.mjs';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { PanelContentHeader } from '@/components/PanelContentHeader';
 import { PillPicker } from '@/components/PillPicker';
@@ -25,6 +26,8 @@ type Decisions = DecisionAmounts & { projects: (DecisionAmounts & { id: string; 
 /** `team_work/usage.rs` `report`, or `{billed: false}` on an instance Hamster does not bill. */
 type Usage = { billed: false; decisions?: Decisions } | {
   billed: true; month: string; threadCount?: number; total: Amounts;
+  /** Threads whose environment still runs, in all of them and not only the listed ones. An older server leaves it out. */
+  runningCount?: number;
   /** Whether the account site charges delivery sandbox time yet; until then it is estimated but not on the bill. */
   sandboxCharging?: boolean;
   /** False when Studio could not read the account site's current prices and used its built-in ones. */
@@ -41,7 +44,7 @@ const GROUPS = [
 const num = 'text-right whitespace-nowrap tabular-nums';
 const thisMonth = () => new Date().toISOString().slice(0, 7);
 const monthName = (month: string) =>
-  new Date(`${month}-01T00:00:00Z`).toLocaleString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  new Date(`${month}-01T00:00:00Z`).toLocaleString(undefined, { month: 'long', year: 'numeric', calendar: 'gregory', timeZone: 'UTC' });
 
 function usageUrl(orgId: string, month: string) {
   return `/api/v1/admin/organizations/${encodeURIComponent(orgId)}/usage?month=${encodeURIComponent(month)}`;
@@ -148,8 +151,11 @@ export function UsagePage({ orgId }: { orgId: string }) {
   const usage = refused || error ? null : (monthQuery.data ?? null);
   const before = prevMonthQuery.data?.billed ? prevMonthQuery.data.total.billedUsd : null;
 
-  const picker = <Input id="usage-month" type="month" aria-label="Month" value={month} max={thisMonth()}
-    onChange={event => event.target.value && setMonth(event.target.value)} className="w-44" />;
+  const picker = <>
+    <Label htmlFor="usage-month" className="text-sm font-normal">UTC</Label>
+    <Input id="usage-month" type="month" aria-label="Month (UTC)" value={month} max={thisMonth()}
+      onChange={event => event.target.value && setMonth(event.target.value)} className="w-44" />
+  </>;
   return <section className="grid min-w-0 gap-5">
     <PanelContentHeader title="Usage" actions={picker} />
     {error && <div role="alert"><SettingsStatus label={error} action={retryable && <Button size="sm" variant="secondary" onClick={() => void monthQuery.refetch()}>Try again</Button>} /></div>}
@@ -165,7 +171,8 @@ function Billed({ usage, before, group, setGroup }: {
 }) {
   const total = usage.total.billedUsd;
   const forecast = projected(total, usage.month);
-  const running = usage.threads.filter(thread => thread.running).length;
+  // "Now" belongs to this month's bill: a past month's count leaves out what started since.
+  const running = usage.month !== thisMonth() ? 0 : usage.runningCount ?? usage.threads.filter(thread => thread.running).length;
   const capped = (usage.threadCount ?? 0) > usage.threads.length;
   const notCharged = usage.sandboxCharging === false;
   return <>

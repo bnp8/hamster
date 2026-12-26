@@ -6,6 +6,7 @@ mod completions;
 mod config;
 mod contract;
 mod decisions;
+mod earlier_items;
 mod endpoints;
 mod google;
 mod identity;
@@ -17,8 +18,11 @@ mod sessions;
 mod stream;
 mod telemetry;
 mod upstream;
+mod written;
 
 pub use proxy::Broker;
 
+#[cfg(test)]
+mod credit_tests;
 #[cfg(test)]
 mod tests;
