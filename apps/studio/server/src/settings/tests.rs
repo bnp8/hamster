@@ -706,8 +706,13 @@ async fn postgres_an_agent_connects_a_project_and_changes_one_export() -> anyhow
         assert_eq!(change("source/export-mode", json!({"repository": beta})).await?["changed"], true);
         assert_eq!(stored().await?, [(alpha, "mirror_only".to_owned()), (beta, "mirror_only".to_owned())]);
 
-        assert_eq!(change("source/export-remove", json!({"repository": beta})).await?["changed"], true);
+        // The answer says whether the saved token went too: this fixture's can't be revoked.
+        let removed = change("source/export-remove", json!({"repository": beta})).await?;
+        assert_eq!((&removed["changed"], &removed["receipt"]), (&json!(true), &json!({"tokenRevoked": false})), "{removed}");
         assert_eq!(stored().await?, [(alpha, "mirror_only".to_owned())], "the first repository's export stays");
+        sqlx::query("UPDATE source_export_targets SET secret_reference=$1").bind(format!("system-project-{home}-{}", Uuid::new_v4())).execute(&pool).await?;
+        let removed = change("source/export-remove", json!({"repository": alpha})).await?;
+        assert_eq!(removed["receipt"], json!({"tokenRevoked": true}), "{removed}");
         Ok(())
     })
     .await
