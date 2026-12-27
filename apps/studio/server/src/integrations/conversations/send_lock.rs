@@ -57,8 +57,9 @@ impl SendLock {
     /// the write, and no row may stay locked for as long as the agent takes.
     ///
     /// The session holds the lock while no transaction does. All of it is one request, but a
-    /// commit that is refused ends that request with the session still holding the lock, and a
-    /// send can be dropped before it knows. So unless this ends well, the connection is closed
+    /// commit that is refused ends that request with the session still holding the lock. A
+    /// second request to free it could be dropped before it is sent, and the pool would keep
+    /// the connection with the lock on it. So unless this ends well, the connection is closed
     /// with the send, and the lock goes with it. After an error the send must end.
     pub(crate) async fn renew(&mut self) -> AppResult<()> {
         // The key holds only a UUID.

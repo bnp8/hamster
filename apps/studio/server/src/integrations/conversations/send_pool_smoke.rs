@@ -255,7 +255,9 @@ async fn full_pool(pool: PgPool) -> anyhow::Result<()> {
         .into_iter()
         .map(|id| {
             let (state, actor) = (state.clone(), world.actor);
-            tokio::spawn(async move { send_system(&state, actor, id, "message", "Begin").await })
+            // One member's sends of the same name are one operation, whatever the conversation.
+            let operation = format!("message-{id}");
+            tokio::spawn(async move { send_system(&state, actor, id, &operation, "Begin").await })
         })
         .collect();
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -336,25 +338,19 @@ async fn keeps_lock(pool: PgPool) -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "isolated TEST_DATABASE_URL; real PostgreSQL, no model calls"]
-async fn postgres_a_send_dropped_while_it_commits_leaves_no_lock() -> anyhow::Result<()> {
-    studio_db::test_util::isolated("send_dropped", dropped_commit).await
+async fn postgres_a_send_dropped_after_a_refused_commit_leaves_no_lock() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("send_dropped", dropped_after_refusal).await
 }
 
-async fn dropped_commit(pool: PgPool) -> anyhow::Result<()> {
+/// Postgres reports a refused commit first and is ready for the next request only when it has
+/// undone the transaction. A send dropped between the two has read the error already, so the
+/// pool finds nothing wrong with the connection and keeps it, with the session's lock on it.
+async fn dropped_after_refusal(pool: PgPool) -> anyhow::Result<()> {
     let conversation = Uuid::new_v4();
-    // Every commit of a note waits for `gate`, and is then taken or refused.
-    let gate = format!("gate:{conversation}");
-    sqlx::query("CREATE TABLE notes(note text)")
+    sqlx::query("CREATE TABLE notes(note text UNIQUE DEFERRABLE INITIALLY DEFERRED)")
         .execute(&pool)
         .await?;
-    let decide = format!(
-        "CREATE FUNCTION decide() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-         PERFORM pg_advisory_xact_lock(hashtextextended('{gate}',0)); \
-         IF NEW.note='refused' THEN RAISE EXCEPTION 'refused by the test'; END IF; \
-         RETURN NULL; END $$"
-    );
-    sqlx::query(&decide).execute(&pool).await?;
-    sqlx::query("CREATE CONSTRAINT TRIGGER decide AFTER INSERT ON notes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION decide()")
+    sqlx::query("INSERT INTO notes VALUES('first')")
         .execute(&pool)
         .await?;
     let single = PgPoolOptions::new()
@@ -362,31 +358,49 @@ async fn dropped_commit(pool: PgPool) -> anyhow::Result<()> {
         .acquire_timeout(ACQUIRE)
         .connect_with(pool.connect_options().as_ref().clone())
         .await?;
-    for note in ["taken", "refused"] {
-        let mut held = pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(&gate)
-            .execute(&mut *held)
-            .await?;
+    // Dropped at its first wait, then at its second, until it ends before it is dropped.
+    for wait in 1.. {
         let mut lock = SendLock::take(&single, conversation).await?;
-        write(&mut lock, note).await?;
-        tokio::select! {
-            done = lock.renew() => anyhow::bail!("{note}: the commit did not wait: {done:?}"),
-            reached = until_waiting(&pool, &gate) => reached?,
-        }
-        // The send is dropped before the database answers, and the answer comes later.
+        write(&mut lock, "first").await?;
+        // Undoing these takes Postgres long enough for the send to wait for it.
+        sqlx::query("DO $$ BEGIN FOR i IN 1..300 LOOP EXECUTE format('CREATE TABLE undone_%s(n int)',i); END LOOP; END $$")
+            .execute(lock.connection())
+            .await?;
+        let renewed = until_wait(lock.renew(), wait).await;
         drop(lock);
-        held.commit().await?;
-        taken_again(&pool, conversation)
-            .await
-            .map_err(|error| anyhow::anyhow!("{note}: {error}"))?;
-        taken_again(&single, conversation)
-            .await
-            .map_err(|error| anyhow::anyhow!("{note}, same pool: {error}"))?;
+        for (name, pool) in [("another pool", &pool), ("the same pool", &single)] {
+            taken_again(pool, conversation)
+                .await
+                .map_err(|error| anyhow::anyhow!("dropped at wait {wait}, {name}: {error}"))?;
+        }
+        if let Some(renewed) = renewed {
+            assert!(renewed.is_err(), "the commit is refused");
+            assert!(wait > 1, "the send was dropped at least once");
+            break;
+        }
     }
-    assert_eq!(notes(&pool).await?, 1, "only the taken note is kept");
     single.close().await;
     Ok(())
+}
+
+/// Runs `work` until it waits for the `wait`th time and drops it there. Its output when it ends
+/// before.
+async fn until_wait<F: Future>(work: F, wait: usize) -> Option<F::Output> {
+    use std::task::Poll;
+    let mut work = std::pin::pin!(work);
+    let mut waits = 0;
+    std::future::poll_fn(|cx| match work.as_mut().poll(cx) {
+        Poll::Ready(output) => Poll::Ready(Some(output)),
+        Poll::Pending => {
+            waits += 1;
+            if waits < wait {
+                Poll::Pending
+            } else {
+                Poll::Ready(None)
+            }
+        }
+    })
+    .await
 }
 
 /// Another send of the conversation gets its lock soon.
