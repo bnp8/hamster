@@ -539,12 +539,16 @@ pub async fn dispatch_one(state: &AppState) -> AppResult<bool> {
                     result["reason"] = json!("workspace_start_failed");
                 } else {
                     result = json!({"error":NOT_DELIVERED,"reason":"not_delivered"});
-                    // Only a lost authority is fixed by reconnecting; anything else is asked again.
-                    if matches!(
-                        error,
-                        AppError::Forbidden | AppError::Unauthorized | AppError::NotFound
-                    ) {
-                        result["recovery"] = json!(crate::system_mcp::FORBIDDEN_RECOVERY);
+                    // Lost access has its own next step; anything else is asked again. That includes
+                    // not found, the agent's own answer: Studio refuses hidden items as forbidden.
+                    match error {
+                        AppError::Forbidden => {
+                            result["recovery"] = json!(crate::system_mcp::NOT_ALLOWED_RECOVERY);
+                        }
+                        AppError::Unauthorized => {
+                            result["recovery"] = json!(crate::system_mcp::UNAUTHORIZED_RECOVERY);
+                        }
+                        _ => {}
                     }
                 }
             }

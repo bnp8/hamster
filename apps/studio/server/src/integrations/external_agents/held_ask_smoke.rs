@@ -753,6 +753,23 @@ impl Startup {
         Ok(())
     }
 
+    /// The error the queued `asked` reports once the dispatcher is refused.
+    async fn refused(&self, asked: &Value) -> anyhow::Result<Value> {
+        self.up().await?;
+        assert!(!crate::integrations::dispatch_chief_message(&self.state).await?);
+        assert!(self.sent().is_empty(), "a refused ask is not sent");
+        let read = execute(
+            &self.state,
+            &self.grant,
+            "chief.get",
+            &json!({ "invocationId": asked["invocationId"] }),
+        )
+        .await?;
+        assert_eq!(read["status"], "failed", "{read}");
+        assert_eq!(read["error"]["reason"], "not_delivered", "{read}");
+        Ok(read["error"].clone())
+    }
+
     /// Messages carrying the ask that reached the agent.
     fn sent(&self) -> Vec<Value> {
         self.harness
@@ -1059,7 +1076,10 @@ async fn postgres_a_revoked_connection_ask_during_startup_is_not_sent() -> anyho
             .await?;
         s.up().await?;
         assert!(!crate::integrations::dispatch_chief_message(&s.state).await?);
-        assert!(s.sent().is_empty(), "a revoked connection's ask is not sent");
+        assert!(
+            s.sent().is_empty(),
+            "a revoked connection's ask is not sent"
+        );
         // What the ask records, as the member's own read in Studio would show it.
         let read = execute(
             &s.state,
@@ -1076,7 +1096,58 @@ async fn postgres_a_revoked_connection_ask_during_startup_is_not_sent() -> anyho
         );
         assert_eq!(
             read["error"]["recovery"],
-            "This connector's sign-in does not allow this in its project. If your access just changed, reconnect the System connector; otherwise ask a project administrator."
+            crate::system_mcp::UNAUTHORIZED_RECOVERY
+        );
+        s.server.abort();
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real grant and Pg, mocked workspace route; no model calls"]
+async fn postgres_a_queued_ask_refused_as_forbidden_is_not_told_to_reconnect() -> anyhow::Result<()>
+{
+    studio_db::test_util::isolated("startup_ask_forbidden", |pool| async move {
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let _environment = Environment::capture();
+        let s = startup(&pool).await?;
+        let asked = accepted(s.create("startup-forbidden").await);
+        // The connection still works, but no longer covers the ask's project.
+        let elsewhere = second_project(&s.state, &s.grant).await?;
+        sqlx::query("UPDATE agent_connections SET project_id=$2 WHERE id=$1")
+            .bind(s.grant.id)
+            .bind(elsewhere.project_id)
+            .execute(&pool)
+            .await?;
+        let error = s.refused(&asked).await?;
+        assert_eq!(
+            error["recovery"],
+            crate::system_mcp::NOT_ALLOWED_RECOVERY,
+            "{error}"
+        );
+        s.server.abort();
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real grant and Pg, mocked workspace route; no model calls"]
+async fn postgres_a_queued_ask_the_agent_does_not_find_is_asked_again() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("startup_ask_not_found", |pool| async move {
+        let _identity = crate::identity_fixture::Fixture::start().await?;
+        let _environment = Environment::capture();
+        let mut s = startup(&pool).await?;
+        let asked = accepted(s.create("startup-not-found").await);
+        // Every access check passes; the route answers 404.
+        s.route = s.route.replace("/test/", "/gone/");
+        let error = s.refused(&asked).await?;
+        assert!(
+            error["recovery"]
+                .as_str()
+                .is_some_and(|next| next.starts_with("Ask again (create discovery?key=<key>)")),
+            "{error}"
         );
         s.server.abort();
         Ok(())
