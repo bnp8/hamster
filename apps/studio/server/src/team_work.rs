@@ -2307,10 +2307,21 @@ pub(crate) async fn native(
                 "execute",
             )
             .await?;
-        let active: Option<Uuid> = sqlx::query_scalar("SELECT b.id FROM team_delivery_bindings b JOIN team_delivery_environments e ON e.thread_id=b.thread_id AND e.generation=b.generation WHERE b.id=$1 AND b.state='active' AND e.phase='active' FOR SHARE OF b,e")
-            .bind(binding.id).fetch_optional(&mut *tx).await?;
+        // A message being sent holds the environment row until its agent answers, and its
+        // send needs the organization row this transaction holds. So never wait for the
+        // environment here: while it is held there is no job, and the sandbox asks again.
+        let serving = "SELECT b.id FROM team_delivery_bindings b JOIN team_delivery_environments e ON e.thread_id=b.thread_id AND e.generation=b.generation WHERE b.id=$1 AND b.state='active' AND e.phase='active'";
+        let active: Option<Uuid> =
+            sqlx::query_scalar(&format!("{serving} FOR SHARE OF b,e SKIP LOCKED"))
+                .bind(binding.id)
+                .fetch_optional(&mut *tx)
+                .await?;
         if active.is_none() {
-            return Err(AppError::Forbidden);
+            let held: Option<Uuid> = sqlx::query_scalar(serving)
+                .bind(binding.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            return held.map(|_| json!({"job":null})).ok_or(AppError::Forbidden);
         }
         // A previous generation cannot safely replay an interrupted check. Keep its
         // failure visible; if the head moved, only the newer target remains eligible.
@@ -4905,18 +4916,41 @@ fn required_action(row: &sqlx::postgres::PgRow) -> &'static str {
     }
 }
 
+/// The longest one dispatch holds its delivery and its thread's environment while it sends.
+/// Longer than one agent request (`Clients`, 75 seconds) after a full wait for a starting
+/// agent, so a slow agent still gets its message on the first try.
+const SEND_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `work`, or an unavailable agent once `deadline` passes.
+async fn within<T>(
+    deadline: tokio::time::Instant,
+    work: impl Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::Unavailable(
+                "The message was not sent in time. System sends it again.".into(),
+            ))
+        })
+}
+
 /// Replay-safe dispatch uses the owning conversation's persisted delivery IDs.
 /// A worker holds a database lock across admission; a crash releases it for exact replay.
 pub async fn dispatch_one(state: &AppState) -> AppResult<bool> {
     let started = std::time::Instant::now();
-    let result = dispatch_one_observed(state).await;
+    let result = dispatch_one_within(state, SEND_LIMIT).await;
     if !matches!(&result, Ok(false)) {
         crate::platform_telemetry::result("delivery", "dispatch_one", started.elapsed(), &result);
     }
     result
 }
 
-async fn dispatch_one_observed(state: &AppState) -> AppResult<bool> {
+/// One dispatch whose send takes at most `limit`. The row locks stay held through the send:
+/// they keep a stop or a wake from passing between admission and delivery. Past the limit
+/// the send is dropped like one whose answer was lost: the delivery is queued again under
+/// the same ID, which the agent accepts once.
+async fn dispatch_one_within(state: &AppState, limit: std::time::Duration) -> AppResult<bool> {
     let mut tx = state.pool.begin().await?;
     // Recover continuations withdrawn before their transport receipt settled.
     // Keep the original message and operation ID: the normal send path reconciles
@@ -4958,6 +4992,7 @@ async fn dispatch_one_observed(state: &AppState) -> AppResult<bool> {
         crate::chat::comment_receipt::acknowledge(state, accepted).await;
         return Ok(false);
     }
+    let deadline = tokio::time::Instant::now() + limit;
     // A member's Studio message has no client grant: the authority they wrote it under is
     // checked again here, as `required_action` reads it from the row. One revoked since it
     // was queued is withdrawn, never delivered, and the messages after it and the thread
@@ -4965,10 +5000,13 @@ async fn dispatch_one_observed(state: &AppState) -> AppResult<bool> {
     if row.get::<Option<Uuid>, _>("origin_grant_id").is_none()
         && let Some(origin) = row.get::<Option<Uuid>, _>("origin_actor_id")
     {
-        match state
-            .authz
-            .check(origin, row.get("org_id"), thread, required_action(&row))
-            .await
+        match within(
+            deadline,
+            state
+                .authz
+                .check(origin, row.get("org_id"), thread, required_action(&row)),
+        )
+        .await
         {
             Ok(_) => {}
             Err(AppError::Forbidden | AppError::Unauthorized | AppError::NotFound) => {
@@ -5000,7 +5038,7 @@ async fn dispatch_one_observed(state: &AppState) -> AppResult<bool> {
             .to_std()
             .unwrap_or_default(),
     );
-    let result = async {
+    let send = async {
         let grant_id = row.get("grant_id");
         let guard = agent_access::operation_guard(state, grant_id).await?;
         let grant = agent_access::active_grant(state, grant_id, row.get("project_id")).await?;
@@ -5046,8 +5084,8 @@ async fn dispatch_one_observed(state: &AppState) -> AppResult<bool> {
         }
         guard.commit().await?;
         result
-    }
-    .await;
+    };
+    let result = within(deadline, Box::pin(send)).await;
     if result.is_ok() {
         sqlx::query("UPDATE team_deliveries SET state='delivered',attempts=attempts+1,failure_code=NULL WHERE id=$1")
             .bind(delivery)
@@ -6431,6 +6469,8 @@ pub mod oauth_vault;
 mod owner_lapse_tests;
 #[cfg(test)]
 mod record_thread_tests;
+#[cfg(test)]
+mod send_lock_tests;
 pub mod workspace;
 
 /// The project's own names for what this work touches, for the delegation message:

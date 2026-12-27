@@ -72,6 +72,13 @@ pub(crate) struct Harness {
     pub held: Arc<tokio::sync::Notify>,
     /// Lets a held message request continue.
     pub release: Arc<tokio::sync::Notify>,
+    /// Hold the answer to the next stream read back, as it was when the read arrived, until
+    /// `release_read`.
+    pub hold_next_read: Arc<AtomicBool>,
+    /// Signalled when the answer to a read is held.
+    pub read_held: Arc<tokio::sync::Notify>,
+    /// Lets a held answer go.
+    pub release_read: Arc<tokio::sync::Notify>,
 }
 
 impl Harness {
@@ -345,7 +352,21 @@ async fn stream(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if !revision_matches(&harness, &headers) || !opened_by(&harness, &session, &headers) {
+    let given = stream_answer(&harness, session, &query, &headers);
+    if harness.hold_next_read.swap(false, Ordering::SeqCst) {
+        harness.read_held.notify_one();
+        harness.release_read.notified().await;
+    }
+    given
+}
+
+fn stream_answer(
+    harness: &Harness,
+    session: String,
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+) -> Response {
+    if !revision_matches(harness, headers) || !opened_by(harness, &session, headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(status) = *harness.stream_status.lock().unwrap() {
