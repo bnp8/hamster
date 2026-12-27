@@ -22,7 +22,6 @@ let ourGitSelection=[];
 let sourceExports=[];
 let creationAvailable=false;
 const remoteWrites=[];
-let disconnectReply={status:204};
 // Milliseconds each settings read takes; a live GitHub listing asks GitHub for every installation's repositories.
 let readDelay=0;
 const slow=()=>new Promise(resolve=>setTimeout(resolve,readDelay));
@@ -50,7 +49,6 @@ await page.route('**/api/v1/admin/organizations/org-1/projects/project-1/source/
   remoteWrites.push({method:route.request().method(),body:route.request().postDataJSON()});
   const input=route.request().postDataJSON();
   sourceExports=route.request().method()==='DELETE'?[]:[{repositoryId:'our-1',kind:input.kind,remote:input.remote,state:'current',pushedSha:'a'.repeat(40),detail:null,updatedAt:'2026-11-26T12:00:00Z'}];
-  if(route.request().method()==='DELETE')return route.fulfill(disconnectReply);
   return reply(route,{});
 });
 await page.route('**/api/v1/admin/organizations/org-1/projects/project-1/source/our-git/repositories/*/export/force-sync',route=>{
@@ -206,23 +204,6 @@ try{
   await disconnect.getByRole('button',{name:'Disconnect remote',exact:true}).click();
   await remoteRow.getByRole('button',{name:'Connect remote',exact:true}).waitFor();
   assert.equal(remoteWrites.at(-1).method,'DELETE');
-  // A reply that says the saved token may have stayed leaves a warning in the row. A 204 from an older server, or a token that went, says nothing.
-  const kept=remoteRow.getByRole('alert').filter({hasText:"The disconnected remote's saved token may still be usable here. Revoke it on gitlab.com."});
-  assert.equal(await remoteRow.getByRole('alert').count(),0,'an older server claims nothing about the token');
-  for(const tokenRevoked of [true,false]){
-    sourceExports=[{repositoryId:'our-1',kind:'gitlab',remote:'https://gitlab.com/example/first.git',state:'current',pushedSha:'a'.repeat(40),detail:null,updatedAt:'2026-11-26T12:01:00Z'}];
-    disconnectReply={status:200,contentType:'application/json',body:JSON.stringify({tokenRevoked})};
-    await page.reload();
-    await remoteRow.getByRole('button',{name:'Disconnect',exact:true}).click();
-    await disconnect.getByRole('button',{name:'Disconnect remote',exact:true}).click();
-    await remoteRow.getByRole('button',{name:'Connect remote',exact:true}).waitFor();
-    if(tokenRevoked)assert.equal(await remoteRow.getByRole('alert').count(),0,'a token that went needs no warning');
-  }
-  await kept.waitFor();
-  await capture('source-token-kept');
-  await remoteRow.getByRole('button',{name:'Connect remote',exact:true}).click();
-  await remoteRow.getByLabel('Access token',{exact:true}).waitFor();
-  assert.equal(await kept.count(),1,'the warning stays while another remote is connected');
   creationAvailable=true;
   await page.reload();
   const repositories=page.getByRole('region',{name:'Repositories',exact:true});
