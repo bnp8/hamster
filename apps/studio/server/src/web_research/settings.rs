@@ -280,8 +280,6 @@ struct Form {
     provider: String,
     server_url: Option<String>,
     api_key: Option<String>,
-    /// The settings the page showed when the person started changing them.
-    expected: Option<Value>,
 }
 
 enum Change {
@@ -371,17 +369,7 @@ async fn change(state: &AppState, caller: Caller<'_>, change: Change) -> AppResu
             .await?,
     );
     let key = zeroize::Zeroizing::new(match change {
-        Change::Browser(form) => {
-            if form
-                .expected
-                .is_some_and(|expected| expected != projection(&old))
-            {
-                return Err(AppError::Conflict(
-                    "Web search settings changed after you opened this page. Reload it before saving.".into(),
-                ));
-            }
-            form.api_key.unwrap_or_default()
-        }
+        Change::Browser(form) => form.api_key.unwrap_or_default(),
         Change::Agent { expected, .. } => {
             if expected != old.provider {
                 return Err(AppError::Conflict(

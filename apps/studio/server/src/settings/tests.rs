@@ -484,40 +484,6 @@ async fn web_search_owner(pool: sqlx::PgPool) -> anyhow::Result<()> {
         saved,
         json!({"provider":"off", "serverUrl":null, "hasApiKey":false})
     );
-    // A page opened before that save doesn't replace it.
-    let stale = json!({"provider":"searxng", "serverUrl":"http://127.0.0.1:9/", "expected":owner});
-    let (status, refused) = browser_save(&app, &state, &administrator, stale).await?;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    assert_eq!(
-        stored_search(&pool).await?,
-        ("off".to_owned(), None, None),
-        "a stale save changed what is stored"
-    );
-    let current = json!({"provider":"auto", "expected":saved});
-    let (status, saved) = browser_save(&app, &state, &administrator, current).await?;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    // The page builds what it expects from its own entries, which match a saved server address too.
-    let searxng = json!({"provider":"searxng", "serverUrl":"http://127.0.0.1:9", "expected":saved});
-    let (status, saved) = browser_save(&app, &state, &administrator, searxng).await?;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    let (_, page) = browser_get(
-        &app,
-        "/api/v1/settings/instance/current/web-search",
-        &administrator.cookie,
-    )
-    .await?;
-    let shown = |key: &str| {
-        let entries = page["entries"].as_array().into_iter().flatten();
-        entries
-            .filter(|entry| entry["key"] == format!("web-search/{key}"))
-            .map(|entry| entry["value"].clone())
-            .next()
-            .unwrap_or_default()
-    };
-    let expected = json!({"provider":shown("provider"), "serverUrl":shown("server-address"), "hasApiKey":shown("api-key")["present"]});
-    let current = json!({"provider":"off", "expected":expected});
-    let (status, saved) = browser_save(&app, &state, &administrator, current).await?;
-    assert_eq!(status, StatusCode::OK, "{saved}");
     // Everyone else is refused by the owner, and the shared page discloses nothing to them.
     for person in [&member, &teammate, &outsider] {
         let (status, refused) = browser_get(&app, "/api/v1/web-search", &person.cookie).await?;
