@@ -70,7 +70,7 @@ async fn coded(pool: &PgPool, thread: &Binding, minutes: i32) -> anyhow::Result<
 
 /// Code of generation 1 recorded `minutes` ago.
 async fn code_saved(pool: &PgPool, thread: &Binding, minutes: i32) -> anyhow::Result<()> {
-    let digest = format!("{:0>64}", Uuid::new_v4().simple());
+    let digest = format!("{:0>64}", Uuid::new_v4().simple().to_string());
     sqlx::query("INSERT INTO team_code_checkpoints(id,thread_id,digest,size,parts,generation,sandbox_id,repositories,created_at,progressed_at) VALUES($1,$2,$3,1,1,1,$4,'[]',now()-make_interval(mins=>$5),now()-make_interval(mins=>$5))")
         .bind(Uuid::new_v4()).bind(thread.thread).bind(digest).bind(&thread.sandbox_id).bind(minutes)
         .execute(pool).await?;
