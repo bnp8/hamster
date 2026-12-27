@@ -262,11 +262,16 @@ pub fn startup_pool_options() -> sqlx::postgres::PgPoolOptions {
 }
 
 /// Bounds a new connection's statements ([`STATEMENT_LIMIT`]) and idle transactions
-/// ([`IDLE_TRANSACTION_LIMIT`]), and records who opened it.
+/// ([`IDLE_TRANSACTION_LIMIT`]), turns JIT off, and records who opened it.
+///
+/// Postgres compiles a statement whose estimated cost is high, for a second or more and again on
+/// every run. The estimates of Studio's permission checks are far above what they do, so they
+/// ran in milliseconds after seconds of compiling (2026-12-28).
 async fn opened(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     let pid: i32 = sqlx::query_scalar(
         "SELECT pg_backend_pid() FROM set_config('statement_timeout',$1,false) AS a,\
-         set_config('idle_in_transaction_session_timeout',$2,false) AS b",
+         set_config('idle_in_transaction_session_timeout',$2,false) AS b,\
+         set_config('jit','off',false) AS c",
     )
     .bind(STATEMENT_LIMIT.as_millis().to_string())
     .bind(IDLE_TRANSACTION_LIMIT.as_millis().to_string())
@@ -802,13 +807,13 @@ mod tests {
             let pool = super::pool_options(1)
                 .connect_with(schema_pool.connect_options().as_ref().clone())
                 .await?;
-            let limits: (String, String) = sqlx::query_as(
+            let settings: (String, String, String) = sqlx::query_as(
                 "SELECT current_setting('statement_timeout'),\
-                 current_setting('idle_in_transaction_session_timeout')",
+                 current_setting('idle_in_transaction_session_timeout'),current_setting('jit')",
             )
             .fetch_one(&pool)
             .await?;
-            assert_eq!(limits, ("1min".into(), "5min".into()));
+            assert_eq!(settings, ("1min".into(), "5min".into(), "off".into()));
 
             let mut idle = pool.begin().await?;
             // The same limit, shortened for this transaction.
