@@ -185,6 +185,13 @@ where
 /// than any caller waits. Schema updates and startup repairs use a pool without it
 /// ([`startup_pool_options`]).
 pub const STATEMENT_LIMIT: Duration = Duration::from_secs(60);
+/// How long Postgres leaves a transaction of a pooled connection idle before it ends it and
+/// closes the connection. The watcher only names such a transaction; this frees what it locks,
+/// also when what it waits for waits for those locks in turn, which Postgres cannot see. The
+/// longest healthy one is a first message to an agent that is slow both to open its session
+/// and to take the message: up to 95 seconds each (`conversations::send_upstream_once`).
+/// Whoever held it gets an error and its caller tries again, as after a lost connection.
+pub const IDLE_TRANSACTION_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// The least time between two reports of who holds the connections.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// How often the watcher looks whether a connection is free, which asks nothing of Postgres,
@@ -254,13 +261,17 @@ pub fn startup_pool_options() -> sqlx::postgres::PgPoolOptions {
         .acquire_timeout(ACQUIRE_TIMEOUT)
 }
 
-/// Bounds a new connection's statements ([`STATEMENT_LIMIT`]) and records who opened it.
+/// Bounds a new connection's statements ([`STATEMENT_LIMIT`]) and idle transactions
+/// ([`IDLE_TRANSACTION_LIMIT`]), and records who opened it.
 async fn opened(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
-    let pid: i32 =
-        sqlx::query_scalar("SELECT pg_backend_pid() FROM set_config('statement_timeout',$1,false)")
-            .bind(STATEMENT_LIMIT.as_millis().to_string())
-            .fetch_one(conn)
-            .await?;
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM set_config('statement_timeout',$1,false) AS a,\
+         set_config('idle_in_transaction_session_timeout',$2,false) AS b",
+    )
+    .bind(STATEMENT_LIMIT.as_millis().to_string())
+    .bind(IDLE_TRANSACTION_LIMIT.as_millis().to_string())
+    .fetch_one(conn)
+    .await?;
     holders::LEDGER.opened(pid).await;
     Ok(())
 }
@@ -780,6 +791,50 @@ mod tests {
 
         pool.close().await;
         Ok(())
+    }
+
+    /// A transaction left idle is ended with its connection: what it locked is free, whoever
+    /// held it gets an error, and the pool opens another connection.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL; isolated migrated schema only"]
+    async fn postgres_an_idle_transaction_is_ended_and_frees_its_locks() -> anyhow::Result<()> {
+        studio_db::test_util::isolated("db_pool_idle", |schema_pool| async move {
+            let pool = super::pool_options(1)
+                .connect_with(schema_pool.connect_options().as_ref().clone())
+                .await?;
+            let limits: (String, String) = sqlx::query_as(
+                "SELECT current_setting('statement_timeout'),\
+                 current_setting('idle_in_transaction_session_timeout')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(limits, ("1min".into(), "5min".into()));
+
+            let mut idle = pool.begin().await?;
+            // The same limit, shortened for this transaction.
+            sqlx::query("SET LOCAL idle_in_transaction_session_timeout = '1s'")
+                .execute(&mut *idle)
+                .await?;
+            let ended: i32 =
+                sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(7300223)")
+                    .fetch_one(&mut *idle)
+                    .await?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                sqlx::query("SELECT pg_advisory_lock(7300223)").execute(&schema_pool),
+            )
+            .await??;
+            let late = sqlx::query("SELECT 1").execute(&mut *idle).await;
+            assert!(late.is_err(), "its holder is told");
+            drop(idle);
+            let next: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&pool)
+                .await?;
+            assert_ne!(next, ended, "the pool goes on with a new connection");
+            pool.close().await;
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]
