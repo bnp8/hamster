@@ -148,6 +148,11 @@ impl World {
             .map(|e| e["evidenceId"].clone())
             .unwrap_or(Value::Null)
     }
+    /// The state of a message's text, whether it is still kept, and its judged tries.
+    async fn text(&self, operation: &str) -> anyhow::Result<(String, bool, i64)> {
+        Ok(sqlx::query_as("SELECT state,excerpt IS NOT NULL,attempts FROM vocabulary_evidence WHERE project_id=$1 AND reference LIKE '%/'||$2")
+            .bind(self.project).bind(operation).fetch_one(&self.state.pool).await?)
+    }
     async fn term(
         &self,
         preferred: &str,
@@ -784,6 +789,47 @@ async fn postgres_s3_vocabulary_answer_without_its_snapshot_settles_no_text() ->
         let answered = w.propose(nothing(run.id)).await?;
         assert_eq!(answered["outcome"], "no_change", "{answered}");
         assert_eq!(texts().await?, both("settled", false));
+        Ok(())
+    })
+    .await
+}
+
+/// A run keeps its good steps beside bad ones, and a text only bad steps cite is read again.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_run_keeps_the_good_steps_beside_bad_ones() -> anyhow::Result<()> {
+    isolated("vocabulary_good_steps", |w| async move {
+        let _ = Storage::configured()?;
+        let thread = w.conversation(w.alice, true).await?;
+        let said_pitch = w.say(w.alice, thread, "A pitch is the agreed thing we build.").await?;
+        let said_lane = w.say(w.alice, thread, "A lane is where releases wait for one host.").await?;
+
+        let run = w.claim().await?;
+        let snapshot = w.snapshot(run.id).await?;
+        let (pitch, lane) = (World::evidence_id(&snapshot, "pitch"), World::evidence_id(&snapshot, "lane"));
+        // The place is on no list, and the second step names a term nobody has.
+        let unknown = |cited: &Value| json!({"op":"reviseTerm","target":Uuid::new_v4(),"expectedSha":"none",
+            "patch":{"definition":"Where releases wait for one host."},"evidence":[cited]});
+        let applied = w.propose(json!({"runId":run.id,"operations":[
+            {"op":"createTerm","term":{"preferred":"Pitch","definition":"The agreed thing we build.","represents":["table:pitches"]},"evidence":[pitch]},
+            unknown(&lane)]})).await?;
+        assert_eq!(applied["outcome"], "applied", "{applied}");
+        let (_, spec, _) = w.term("Pitch").await?.context("the good step counts")?;
+        assert!(spec.represents.is_empty());
+        assert_eq!(applied["leftOutAnchors"], json!([{"at":"operations[0]","anchor":"table:pitches","code":"anchor_not_candidate"}]));
+        assert_eq!(applied["summary"]["leftOutAnchors"], 1);
+        assert_eq!(applied["dropped"][0]["code"], "unknown_target", "{applied}");
+        assert_eq!(w.text(&said_pitch).await?, ("settled".into(), false, 0));
+        assert_eq!(w.text(&said_lane).await?, ("pending".into(), true, 1), "not read yet");
+
+        // With nothing sound the run is refused, and its text waits again.
+        let run = w.claim().await?;
+        let snapshot = w.snapshot(run.id).await?;
+        assert_eq!(snapshot["lastRefusal"][0]["code"], "unknown_target");
+        let lane = World::evidence_id(&snapshot, "lane");
+        let refused = w.propose(json!({"runId":run.id,"operations":[unknown(&lane)]})).await?;
+        assert_eq!(refused["outcome"], "rejected", "{refused}");
+        assert_eq!(w.text(&said_lane).await?, ("pending".into(), true, 2));
         Ok(())
     })
     .await

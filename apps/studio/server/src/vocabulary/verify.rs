@@ -1626,7 +1626,7 @@ mod tests {
         // Evidence that never names the kept term proves nothing.
         assert_eq!(
             codes(verify(&ctx, &proposal(vec![merge(&other)]))),
-            vec!["not_proven", "stale_target"]
+            vec!["not_proven", "not_in_review"]
         );
         // Once a person undoes the fold, it is not made again.
         let mut ctx = ctx;
@@ -1793,7 +1793,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_collisions_anchors_definitions_and_stale_targets_are_refused() {
+    fn duplicates_collisions_definitions_and_stale_targets_are_refused() {
         let e = evidence(
             "A brief, or pitch, is the agreed thing, split into tasks, stored in briefs.",
             false,
@@ -1811,14 +1811,6 @@ mod tests {
         let clash = create("Task", &["pitch"], "Split into tasks.", &[&e]);
         let found = codes(verify(&ctx, &proposal(vec![clash])));
         assert!(found.contains(&"undeclared_collision"), "{found:?}");
-        let mut anchored = create("Task", &[], "Split into tasks.", &[&e]);
-        if let Operation::CreateTerm { term, .. } = &mut anchored {
-            term.represents = vec!["table:pitches".into()];
-        }
-        assert_eq!(
-            codes(verify(&ctx, &proposal(vec![anchored]))),
-            vec!["anchor_not_candidate"]
-        );
         let invented = create("Task", &[], "Quarterly revenue forecasting widgets.", &[&e]);
         assert_eq!(
             codes(verify(&ctx, &proposal(vec![invented]))),
@@ -1854,6 +1846,198 @@ mod tests {
             &[&e],
         );
         assert!(codes(verify(&ctx, &proposal(vec![injected]))).contains(&"instruction_shaped"));
+    }
+
+    /// `operation` with these places in the code.
+    fn at_places(mut operation: Operation, places: &[&str]) -> Operation {
+        let written = places.iter().map(|p| (*p).to_owned()).collect();
+        match &mut operation {
+            Operation::CreateTerm { term, .. } => term.represents = written,
+            Operation::ReviseTerm { patch, .. } => patch.add_represents = written,
+            _ => unreachable!("only these add places"),
+        }
+        operation
+    }
+
+    fn revise(term: &Current, patch: Patch, evidence: &Evidence) -> Operation {
+        Operation::ReviseTerm {
+            target: term.id,
+            expected_sha: term.sha.clone(),
+            patch,
+            evidence: vec![evidence.id],
+            links: Vec::new(),
+        }
+    }
+
+    fn redefined(definition: &str) -> Patch {
+        Patch {
+            definition: Some(definition.into()),
+            ..Patch::default()
+        }
+    }
+
+    #[test]
+    fn a_place_that_was_not_offered_is_left_out_and_the_term_is_kept() {
+        let e = evidence("A brief is the agreed thing, split into tasks.", false);
+        let brief = current("Brief", &[], Origin::Learned);
+        let ctx = ctx(vec![e.clone()], vec![brief.clone()]);
+        let places = ["table:pitches", "table:tasks", "no place at all"];
+        let done = verify(
+            &ctx,
+            &proposal(vec![
+                at_places(create("Task", &[], "Split into tasks.", &[&e]), &places),
+                at_places(
+                    revise(&brief, redefined("The agreed thing."), &e),
+                    &["table:pitches"],
+                ),
+            ]),
+        )
+        .expect("both terms are sound");
+        assert!(done.dropped.is_empty(), "{:?}", done.dropped);
+        let task = done.outcomes.iter().find(|o| o.created).unwrap();
+        assert_eq!(task.spec.represents, ["table:tasks"]);
+        let revised = done.outcomes.iter().find(|o| o.id == brief.id).unwrap();
+        assert_eq!(revised.spec.definition, "The agreed thing.");
+        assert!(revised.spec.represents.is_empty());
+    }
+
+    #[test]
+    fn a_place_left_out_lets_nothing_else_through() {
+        let e = evidence("A brief is the agreed thing, split into tasks.", false);
+        let brief = current("Brief", &[], Origin::Seed);
+        let ctx = ctx(vec![e.clone()], vec![brief.clone()]);
+        let refused = |operation: Operation| {
+            codes(verify(
+                &ctx,
+                &proposal(vec![at_places(operation, &["table:pitches"])]),
+            ))
+        };
+        let invented = "Quarterly revenue forecasting widgets.";
+        for operation in [
+            create("Task", &[], invented, &[&e]),
+            revise(&brief, redefined(invented), &e),
+        ] {
+            assert!(refused(operation).contains(&"unsupported_definition"));
+        }
+        assert!(
+            refused(create("Task", &["Chore"], "Split into tasks.", &[&e]))
+                .contains(&"name_not_in_evidence")
+        );
+        // Without its place this revision changes nothing, so there is nothing to keep.
+        assert_eq!(
+            refused(revise(&brief, Patch::default(), &e)),
+            vec!["anchor_not_candidate"]
+        );
+    }
+
+    #[test]
+    fn a_bad_step_refuses_only_itself() {
+        let e = evidence("A pitch is the agreed thing, split into tasks.", false);
+        let mut ledger = current("Ledger", &[], Origin::Learned);
+        ledger.spec.represents = vec!["table:gone".into()];
+        let mut ctx = ctx(vec![e.clone()], vec![ledger.clone()]);
+        ctx.dangling_twice = [(ledger.id, BTreeSet::from(["table:gone".to_owned()]))].into();
+        let nobody = current("Nobody", &[], Origin::Learned);
+        let done = verify(
+            &ctx,
+            &proposal(vec![
+                Operation::DropAnchor {
+                    target: ledger.id,
+                    expected_sha: ledger.sha.clone(),
+                    anchor: "table:gone".into(),
+                },
+                at_places(
+                    create("Task", &[], "Split into tasks.", &[&e]),
+                    &["table:pitches"],
+                ),
+                revise(&nobody, redefined("The agreed thing."), &e),
+                create(
+                    "Pitch",
+                    &[],
+                    "Quarterly revenue forecasting widgets.",
+                    &[&e],
+                ),
+            ]),
+        )
+        .expect("one step is sound");
+        assert_eq!(done.outcomes.len(), 1);
+        assert_eq!(done.outcomes[0].spec.preferred, "Task");
+        assert_eq!(
+            done.dropped.iter().map(Refusal::code).collect::<Vec<_>>(),
+            vec!["not_in_review", "unknown_target", "unsupported_definition"]
+        );
+    }
+
+    #[test]
+    fn a_stale_target_is_a_term_that_changed_and_nothing_else() {
+        let e = evidence("A brief is the agreed thing, split into tasks.", false);
+        let brief = current("Brief", &[], Origin::Learned);
+        let other = current("Ledger", &[], Origin::Learned);
+        let mut ctx = ctx(vec![e.clone()], vec![brief.clone(), other.clone()]);
+        ctx.quiet = [brief.id].into();
+        ctx.dangling_twice = [(brief.id, BTreeSet::from(["table:gone".to_owned()]))].into();
+        let refused = |operation: Operation| codes(verify(&ctx, &proposal(vec![operation])));
+        let taking = |term: &Current| {
+            let (target, expected_sha) = (term.id, term.sha.clone());
+            [
+                Operation::DropAnchor {
+                    target,
+                    expected_sha: expected_sha.clone(),
+                    anchor: "table:gone".into(),
+                },
+                Operation::RetireTerm {
+                    target,
+                    expected_sha,
+                    reason: "unused".into(),
+                },
+                Operation::Reviewed { term: target },
+            ]
+        };
+        let changed = Current {
+            sha: "old".into(),
+            ..brief.clone()
+        };
+        assert_eq!(
+            refused(revise(&changed, redefined("The agreed thing."), &e)),
+            vec!["stale_target"]
+        );
+        for operation in taking(&brief) {
+            assert_eq!(refused(operation), vec!["not_in_review"]);
+        }
+        let nobody = current("Nobody", &[], Origin::Learned);
+        let merge = |keep: Uuid, retire: Uuid| Operation::MergeTerms {
+            keep,
+            retire,
+            evidence: vec![e.id],
+        };
+        let clash = Operation::ResolveClash {
+            keep: brief.id,
+            other: nobody.id,
+            phrase: "brief".into(),
+            evidence: vec![e.id],
+        };
+        let relate = |term: &Current, target: &Current| Operation::RelateTerms {
+            term: term.id,
+            expected_sha: term.sha.clone(),
+            rel: RelationKind::KindOf,
+            target: target.id,
+            project: None,
+            evidence: vec![e.id],
+        };
+        let unknown = taking(&nobody).into_iter().chain([
+            revise(&nobody, redefined("The agreed thing."), &e),
+            merge(brief.id, nobody.id),
+            merge(nobody.id, other.id),
+            clash,
+            relate(&nobody, &brief),
+            relate(&brief, &nobody),
+        ]);
+        for operation in unknown {
+            let what = format!("{operation:?}");
+            let found = refused(operation);
+            assert!(found.contains(&"unknown_target"), "{what}: {found:?}");
+            assert!(!found.contains(&"stale_target"), "{what}: {found:?}");
+        }
     }
 
     #[test]
@@ -2242,14 +2426,14 @@ mod tests {
             verified.outcomes[0].spec.relations[0].project,
             Some(other_project)
         );
-        // A same_as_in to a project the run was not shown is stale.
+        // A same_as_in to a project the run was not shown names no term it knows.
         let unknown = Neighbour {
             project: Uuid::new_v4(),
             ..pitch
         };
         assert_eq!(
             codes(verify(&ctx_said, &proposal(vec![same(&unknown, &said)]))),
-            vec!["stale_target"]
+            vec!["unknown_target"]
         );
     }
 
