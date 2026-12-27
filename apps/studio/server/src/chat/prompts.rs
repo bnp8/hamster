@@ -1056,8 +1056,8 @@ pub(crate) fn settles(event: &Value) -> Vec<(&'static str, Uuid, Option<Vec<Stri
                         .collect();
                     closed.push(("thread_question", thread, Some(open)));
                 }
-                // Nobody can answer a stopped delivery's question.
-                if change == "stopped" {
+                // Nobody can answer the question of a stopped or merged delivery.
+                if matches!(change, "stopped" | "merged") {
                     closed.push(("thread_question", thread, None));
                 }
                 if matches!(change, "approved" | "merged" | "rejected") {
@@ -1171,6 +1171,12 @@ const MENTION_ANSWERED: &str = "EXISTS(SELECT 1 FROM thread_activity e JOIN thre
       AND ((a.kind='picked_up' AND a.subject_kind='entry' AND a.subject_id=e.id::text) \
         OR (a.kind='comment' AND a.created_at>e.created_at \
           AND (a.data->>'via' IN ('studio','slack') OR a.data->'replyTo'->>'entryId'=e.id::text))))";
+
+/// A thread question nobody can answer any more: it is answered in Hamster
+/// (`chat_prompts.request_id` is `team_questions.id`), or its thread's delivery stopped.
+const QUESTION_SETTLED: &str = "(EXISTS(SELECT 1 FROM team_questions q WHERE q.id::text=p.request_id AND q.thread_id=p.target_id \
+      AND q.answered_at IS NOT NULL) \
+    OR EXISTS(SELECT 1 FROM team_work w WHERE w.thread_id=p.target_id AND w.state='stopped'))";
 
 /// The linked member a chat connection belongs to: (install, chat user, whether their Slack
 /// profile is all, whether direct messages reach them).
@@ -4127,6 +4133,7 @@ async fn prepare_waiting(
         "SELECT p.kind,p.target_id,p.detail FROM chat_prompts p WHERE p.install_id=$1 AND p.external_user_id=$2 \
          AND p.state='open' AND p.kind IN ('thread_question','discovery_input','proposal','review','approval','comment_mention') \
          AND (p.kind<>'comment_mention' OR NOT {MENTION_ANSWERED}) \
+         AND (p.kind<>'thread_question' OR NOT {QUESTION_SETTLED}) \
          AND (p.kind<>'review' OR ($4 AND {REVIEW_RECIPIENT})) ORDER BY created_at DESC"
     ))
     .bind(install).bind(user).bind(grant.actor_id).bind(reviews).fetch_all(&state.pool).await?;

@@ -3343,6 +3343,126 @@ async fn postgres_a_question_stopped_with_messages_off_stays_gone() -> anyhow::R
     .await
 }
 
+#[test]
+fn a_merged_stop_settles_thread_questions() {
+    let thread = Uuid::new_v4();
+    let closed = settles(&json!({"name": "thread.updated", "data": {
+        "change": "merged", "threadId": thread}}));
+    assert!(
+        closed
+            .iter()
+            .any(|(k, t, o)| *k == "thread_question" && *t == thread && o.is_none())
+    );
+    assert!(
+        closed
+            .iter()
+            .any(|(k, t, o)| *k == "approval" && *t == thread && o.is_none())
+    );
+    let progress = settles(&json!({"name": "thread.updated", "data": {
+        "change": "progress", "threadId": thread}}));
+    assert!(!progress.iter().any(|(k, _, _)| *k == "thread_question"));
+}
+
+/// A thread with a waiting delivery and one open question on it, in a member's pending list.
+async fn question_on_delivery(
+    state: &AppState,
+    pool: &sqlx::PgPool,
+    ana: &Grant,
+    install: Uuid,
+    respondent: Uuid,
+    title: &str,
+) -> anyhow::Result<(Uuid, Uuid)> {
+    let made = crate::workspace::create_thread_as(
+        state,
+        ana.actor_id,
+        crate::workspace::CreateThread {
+            org_id: ana.org_id,
+            project_id: Some(ana.project_id),
+            idea: title.into(),
+            operation_id: format!("start-{title}"),
+            attachment_ids: Vec::new(),
+        },
+    )
+    .await?;
+    let thread: Uuid = made["id"].as_str().unwrap().parse()?;
+    let conversation = Uuid::new_v4();
+    sqlx::query("INSERT INTO resources(id,org_id,project_id,parent_id,kind,creator_id) VALUES($1,$2,$3,$4,'conversation',$5)")
+        .bind(conversation).bind(ana.org_id).bind(ana.project_id).bind(thread).bind(ana.actor_id).execute(pool).await?;
+    sqlx::query("INSERT INTO agent_conversations(id,org_id,thread_id,project_id,creator_id,creation_operation) VALUES($1,$2,$3,$4,$5,$6)")
+        .bind(conversation).bind(ana.org_id).bind(thread).bind(ana.project_id).bind(ana.actor_id).bind(thread.to_string()).execute(pool).await?;
+    sqlx::query("INSERT INTO team_work(thread_id,org_id,project_id,conversation_id,actor_id,grant_id,start_operation,request_sha256,state) VALUES($1,$2,$3,$4,$5,$6,'start','fixture','waiting')")
+        .bind(thread).bind(ana.org_id).bind(ana.project_id).bind(conversation).bind(ana.actor_id).bind(ana.id).execute(pool).await?;
+    let question = Uuid::new_v4();
+    sqlx::query("INSERT INTO team_questions(id,thread_id,operation_id,question,respondent_id) VALUES($1,$2,'ask-1','Which file?',$3)")
+        .bind(question).bind(thread).bind(respondent).execute(pool).await?;
+    let asked = Item {
+        kind: "thread_question",
+        target: thread,
+        request: question.to_string(),
+        detail: json!({"text": "Which file?", "card": {"title": "Which file?"}}),
+    };
+    insert(pool, install, "U1", &asked).await?;
+    Ok((thread, question))
+}
+
+/// A question answered in Hamster leaves `/hamster pending` at read time, also when it was
+/// answered while direct messages were off, and does not return when they are turned on.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_an_answered_thread_question_leaves_pending() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("chat_answered_question", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let bob = roleplay_eval::teammate(&state, &ana, "Bob").await?;
+        let install = app(&pool, &ana).await?;
+        link(&pool, install, "U1", &bob).await?;
+        let (_, answered) =
+            question_on_delivery(&state, &pool, &ana, install, bob.actor_id, "Checkout").await?;
+        question_on_delivery(&state, &pool, &ana, install, bob.actor_id, "Billing").await?;
+        assert_eq!(waiting(&state, install, "U1", &bob).await?.total, 2);
+
+        set_dm(&pool, install, "U1", false).await?;
+        sqlx::query("UPDATE team_questions SET answer='main.rs',answered_by=$2,answered_at=now() WHERE id=$1")
+            .bind(answered)
+            .bind(bob.actor_id)
+            .execute(&pool)
+            .await?;
+        let off = waiting(&state, install, "U1", &bob).await?;
+        assert_eq!(off.total, 1, "{}", off.text);
+        set_dm(&pool, install, "U1", true).await?;
+        let on = waiting(&state, install, "U1", &bob).await?;
+        assert_eq!(on.total, 1, "{}", on.text);
+        Ok(())
+    })
+    .await
+}
+
+/// A merged change stops its delivery: its question leaves `/hamster pending` with messages on.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_merged_deliverys_question_leaves_pending() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("chat_merged_question", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let bob = roleplay_eval::teammate(&state, &ana, "Bob").await?;
+        let install = app(&pool, &ana).await?;
+        link(&pool, install, "U1", &bob).await?;
+        let (merged, _) =
+            question_on_delivery(&state, &pool, &ana, install, bob.actor_id, "Checkout").await?;
+        question_on_delivery(&state, &pool, &ana, install, bob.actor_id, "Billing").await?;
+        assert_eq!(waiting(&state, install, "U1", &bob).await?.total, 2);
+
+        sqlx::query("UPDATE team_work SET state='stopped' WHERE thread_id=$1")
+            .bind(merged)
+            .execute(&pool)
+            .await?;
+        let left = waiting(&state, install, "U1", &bob).await?;
+        assert_eq!(left.total, 1, "{}", left.text);
+        Ok(())
+    })
+    .await
+}
+
 /// A mention leaves `/hamster pending` as it leaves Slack Home: once the member writes on the
 /// thread by hand after it, or their agent picks it up or replies to it. Another person's comment,
 /// an earlier one, or their agent's other comments leave it.
