@@ -3567,17 +3567,14 @@ async fn send(
     }
     // The route's own answer can carry more than the page shows, so the change answers with
     // the page as it reads now, through the same filters as a read.
-    let entry = read(state, caller, page).await.unwrap_or_else(|error| {
-        tracing::warn!(%error, setting = key, "Settings page changed but not read back");
-        Value::Null
-    });
-    let mut changed = json!({"key": key, "changed": true, "answer": entry["value"]});
-    // A change can put the page itself out of the connection's reach, such as restoring a
-    // project it doesn't cover.
-    if entry["state"] == "needs_person" {
-        changed["reason"] = entry["reason"].clone();
-        changed["url"] = entry["url"].clone();
-    }
+    let answer = match read(state, caller, page).await {
+        Ok(entry) => entry.get("value").cloned().unwrap_or(Value::Null),
+        Err(error) => {
+            tracing::warn!(%error, setting = key, "Settings page changed but not read back");
+            Value::Null
+        }
+    };
+    let mut changed = json!({"key": key, "changed": true, "answer": answer});
     if !write.extra.receipt.is_empty() {
         changed["receipt"] = write
             .extra

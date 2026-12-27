@@ -7693,17 +7693,6 @@ async fn postgres_archiving_a_project_keeps_its_work_and_one_project_live() -> a
         assert!(change("archive", home).await?.get("error").is_some());
         let restored = change("restore", spare).await?;
         assert_eq!((&restored["changed"], &restored["receipt"]), (&json!(true), &json!({"name": "Spare", "archived": false})), "{restored}");
-        assert!(restored.get("reason").is_none(), "the page still reads: {restored}");
-        // Restoring a project the connection doesn't cover closes the page to it, and the answer says so.
-        change("archive", spare).await?;
-        sqlx::query("DELETE FROM agent_connection_projects WHERE connection_id=$1 AND project_id=$2")
-            .bind(owner.id).bind(spare).execute(&pool).await?;
-        let uncovered = change("restore", spare).await?;
-        assert_eq!((&uncovered["changed"], &uncovered["answer"]), (&json!(true), &json!(null)), "{uncovered}");
-        assert!(uncovered["reason"].as_str().is_some_and(|reason| reason.contains("reaches only some of them")), "{uncovered}");
-        assert!(uncovered["url"].as_str().is_some_and(|url| url.ends_with(&format!("/#settings/projects?organization={}", owner.org_id))), "{uncovered}");
-        sqlx::query("INSERT INTO agent_connection_projects(connection_id,org_id,project_id) VALUES($1,$2,$3)")
-            .bind(owner.id).bind(owner.org_id).bind(spare).execute(&pool).await?;
         assert_eq!(live().await?, ["Events", "Spare"]);
         assert_eq!(kept().await?, before);
 
