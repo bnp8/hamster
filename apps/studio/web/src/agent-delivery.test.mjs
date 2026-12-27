@@ -138,8 +138,21 @@ test("a rate limit's Settings step is a link to the model choice; other sentence
   assert.deepEqual(parts.map(part => part.href), [undefined, "#settings/personal-inference?tab=models", undefined]);
   assert.equal(parts.map(part => part.text).join(""), sentence);
   assert.equal(parts[1].text, "choose another model in Settings");
-  for (const other of Object.entries(refusals.sentences).filter(([code]) => code !== "model_provider_rate_limited"))
+  for (const other of Object.entries(refusals.sentences).filter(([code]) => !["model_provider_rate_limited", "thread_has_no_model"].includes(code)))
     assert.equal(failureParts(other[1]).length, 1, other[0]);
+});
+
+test("a thread without a model links both Settings pages and sends a member to an admin", () => {
+  const failure = { type: "turn.failed", data: { code: "MODEL_CALL_FAILED", message: refusals.sentences.thread_has_no_model } };
+  const sentence = agentFailureReason(failure);
+  assert.equal(sentence, refusals.sentences.thread_has_no_model);
+  assert.deepEqual(failureParts(sentence), [
+    { text: "This thread has no AI model to use. Check your keys in " },
+    { text: "Settings → Personal → Inference → Connections", href: "#settings/personal-inference?tab=connections" },
+    { text: ", or ask an admin to change the Default model in " },
+    { text: "Settings → Instance → Inference → Models", href: "#settings/instance-inference?tab=models" },
+    { text: "." },
+  ]);
 });
 
 test("a code Studio does not know yet reads with the envelope's own fixed sentences", () => {

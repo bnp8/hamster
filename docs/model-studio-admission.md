@@ -527,7 +527,10 @@ refuses it only when that model certainly has no key. An installation can give i
 of its own (the owner's `--model-provider`), which Studio does not know, so the Agent says in
 `packagedKeyMissing` whether it has none. A connection from Settings in the same place replaces
 that key, and then the connection decides. Without the field, from an older Agent, nothing is
-refused. The Agent sends this refusal as its sentence too.
+refused. The Agent sends this refusal as its sentence too. The sentence names two pages by their
+Settings path: the person's own connections, and the team's models, which only an administrator
+can change. The thread, Chief, the cards and Slack draw both as links, and a connected agent gets
+them in `attention.waitingFor.settings`.
 
 When a hosted call is still rate limited after the Agent's wait (`apps/agent/src/model_rate_limit.rs`:
 up to 120 seconds, following the provider's `Retry-After` or `X-RateLimit-Reset`, which the
