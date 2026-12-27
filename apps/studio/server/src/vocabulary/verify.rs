@@ -2,7 +2,8 @@
 //! proposal is checked against the run's leased evidence, the current terms, the code
 //! inventory and the project's suppressions. A refused operation is dropped on its own and
 //! the rest applies; only a batch with nothing sound left (or a wrong shape) is refused
-//! whole. It is the only gate before a learned change applies, so it is strict.
+//! whole. It is the only gate before a learned change applies, so it is strict. Only a place in
+//! the code that was not offered is less than that: it is left out and its term is still judged.
 //!
 //! One case is held rather than refused: a brand-new name that only private or
 //! agent-written evidence uses waits until a person's own shared words, an accepted
@@ -325,8 +326,19 @@ pub enum Refusal {
     InstructionShaped {
         at: String,
     },
+    /// The term changed since the run read it, or an earlier step of the proposal retired it.
     StaleTarget {
         at: String,
+    },
+    /// A term this run was not given to review, so nothing may be taken from it.
+    NotInReview {
+        at: String,
+        term: Uuid,
+    },
+    /// An ID that is no term the run was shown, or none it may relate to.
+    UnknownTarget {
+        at: String,
+        term: Uuid,
     },
     HumanMade {
         at: String,
@@ -358,6 +370,8 @@ impl Refusal {
             Self::AuthorityClaim { .. } => "authority_claim",
             Self::InstructionShaped { .. } => "instruction_shaped",
             Self::StaleTarget { .. } => "stale_target",
+            Self::NotInReview { .. } => "not_in_review",
+            Self::UnknownTarget { .. } => "unknown_target",
             Self::HumanMade { .. } => "human_made",
             Self::NotProven { .. } => "not_proven",
             Self::FolderName { .. } => "folder_name",
@@ -376,6 +390,9 @@ impl Refusal {
             }
             Self::ReviseExisting { at, term } => {
                 json!({"at":at,"term":term,"detail":format!("A term with that name exists; revise {term} instead.")})
+            }
+            Self::NotInReview { at, term } | Self::UnknownTarget { at, term } => {
+                json!({"at":at,"term":term})
             }
             Self::UndeclaredCollision { at, phrase } => json!({"at":at,"phrase":phrase}),
             Self::NotProven { at, detail } => json!({"at":at,"detail":detail}),
@@ -452,6 +469,8 @@ pub struct Verified {
     pub no_change: Option<String>,
     /// Operations refused and dropped from an otherwise sound batch, by reason.
     pub dropped: Vec<Refusal>,
+    /// Places in the code left out of operations that were kept, by reason.
+    pub left_out_anchors: Vec<Refusal>,
 }
 
 /// Whether `name` occurs as a whole phrase in `text` (stemmed, case and punctuation free).
@@ -522,6 +541,7 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
             ids.iter().map(|id| leased[id]).collect()
         };
         let before = refusals.len();
+        let mut left_out = Vec::new();
         let saved = (working.clone(), touched.clone(), folded.clone());
         'op: {
             match op {
@@ -542,7 +562,7 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
                         });
                     }
                     let cited = cite(evidence, true, &mut refusals);
-                    let spec = term.spec(Origin::Learned);
+                    let mut spec = term.spec(Origin::Learned);
                     if let Some(existing) = ctx
                         .terms
                         .values()
@@ -579,7 +599,7 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
                         break 'op;
                     }
                     check_text(&at, &spec, &cited, true, &mut refusals);
-                    check_anchors(ctx, &at, &spec.represents, &mut refusals);
+                    spec.represents = offered(ctx, &at, &spec.represents, &mut left_out);
                     if let Err(error) = check_bounds(&spec) {
                         refusals.push(Refusal::Bounds(format!("{at}: {error}")));
                     }
@@ -678,11 +698,15 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
                     if let Some(states) = &patch.states {
                         spec.states = states.clone();
                     }
-                    check_anchors(ctx, &at, &patch.add_represents, &mut refusals);
-                    for anchor in &patch.add_represents {
-                        if !spec.represents.contains(anchor) {
-                            spec.represents.push(anchor.clone());
+                    for anchor in offered(ctx, &at, &patch.add_represents, &mut left_out) {
+                        if !spec.represents.contains(&anchor) {
+                            spec.represents.push(anchor);
                         }
+                    }
+                    // Without its places it changes nothing: there is no good part to keep.
+                    if !left_out.is_empty() && spec == *current {
+                        refusals.append(&mut left_out);
+                        break 'op;
                     }
                     check_text(
                         &at,
@@ -719,7 +743,7 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
                     let cited = cite(evidence, true, &mut refusals);
                     let (Some(kept), Some(gone)) = (ctx.terms.get(keep), ctx.terms.get(retire))
                     else {
-                        refusals.push(Refusal::StaleTarget { at: at.clone() });
+                        refusals.extend(unknown(ctx, &at, [*keep, *retire]));
                         break 'op;
                     };
                     if keep == retire || gone.spec.origin == Origin::Human {
@@ -910,7 +934,7 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
                     let cited = cite(evidence, true, &mut refusals);
                     let (Some(kept), Some(changed)) = (ctx.terms.get(keep), ctx.terms.get(other))
                     else {
-                        refusals.push(Refusal::StaleTarget { at: at.clone() });
+                        refusals.extend(unknown(ctx, &at, [*keep, *other]));
                         break 'op;
                     };
                     if !kept.spec.names().any(|n| same_name(n, phrase))
@@ -966,7 +990,14 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
                         project: *project,
                     };
                     let Some(other) = related(ctx, &working, *term, &relation) else {
-                        refusals.push(Refusal::StaleTarget { at: at.clone() });
+                        refusals.push(if working.get(target).is_some_and(|w| w.1) {
+                            Refusal::StaleTarget { at: at.clone() }
+                        } else {
+                            Refusal::UnknownTarget {
+                                at: at.clone(),
+                                term: *target,
+                            }
+                        });
                         break 'op;
                     };
                     let statement = format!("{} {} {}", current.preferred, rel.phrase(), other[0]);
@@ -1070,8 +1101,15 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
                     );
                 }
                 Operation::Reviewed { term } => {
+                    if !ctx.terms.contains_key(term) {
+                        refusals.extend(unknown(ctx, &at, [*term]));
+                        break 'op;
+                    }
                     if !ctx.review.contains(term) {
-                        refusals.push(Refusal::StaleTarget { at: at.clone() });
+                        refusals.push(Refusal::NotInReview {
+                            at: at.clone(),
+                            term: *term,
+                        });
                         break 'op;
                     }
                     verified.reviewed.push(*term);
@@ -1087,13 +1125,20 @@ pub fn verify(ctx: &RunContext, proposal: &Proposal) -> Result<Verified, Vec<Ref
             _ => None,
         };
         if let Some(target) = target
+            && ctx.terms.contains_key(&target)
             && !ctx.review.contains(&target)
         {
-            refusals.push(Refusal::StaleTarget { at: at.clone() });
+            refusals.push(Refusal::NotInReview {
+                at: at.clone(),
+                term: target,
+            });
         }
         // A refused operation is dropped on its own; the rest of the batch still applies.
         if refusals.len() > before {
             (working, touched, folded) = saved;
+            refusals.append(&mut left_out);
+        } else {
+            verified.left_out_anchors.append(&mut left_out);
         }
     }
     // Nothing sound is left: the batch is refused as a whole, as before.
@@ -1131,12 +1176,27 @@ fn current_target<'a>(
     at: &str,
     refusals: &mut Vec<Refusal>,
 ) -> Option<&'a TermSpec> {
-    let current = ctx.terms.get(&target)?;
+    let Some(current) = ctx.terms.get(&target) else {
+        refusals.extend(unknown(ctx, at, [target]));
+        return None;
+    };
     if current.sha != expected_sha || working.get(&target).is_some_and(|w| w.1) {
         refusals.push(Refusal::StaleTarget { at: at.to_owned() });
         return None;
     }
     Some(working.get(&target).map(|w| &w.0).unwrap_or(&current.spec))
+}
+
+/// The refusals for those of `targets` that are no current term.
+fn unknown<const N: usize>(ctx: &RunContext, at: &str, targets: [Uuid; N]) -> Vec<Refusal> {
+    targets
+        .into_iter()
+        .filter(|term| !ctx.terms.contains_key(term))
+        .map(|term| Refusal::UnknownTarget {
+            at: at.to_owned(),
+            term,
+        })
+        .collect()
 }
 
 /// Why an anchor cannot be dropped from a term that does not have it, with the terms that do.
@@ -1370,32 +1430,33 @@ fn check_text(
     }
 }
 
-/// Added anchors must be ones the snapshot offered and must resolve in the inventory.
-fn check_anchors(ctx: &RunContext, at: &str, anchors: &[String], refusals: &mut Vec<Refusal>) {
+/// The added anchors a term may have: ones the snapshot offered that resolve in the inventory.
+/// The others go to `left_out`, each with why.
+fn offered(
+    ctx: &RunContext,
+    at: &str,
+    anchors: &[String],
+    left_out: &mut Vec<Refusal>,
+) -> Vec<String> {
+    let mut kept = Vec::new();
     for written in anchors {
-        let Ok(anchor) = written.parse::<Anchor>() else {
-            refusals.push(Refusal::AnchorUnresolved {
-                at: at.to_owned(),
-                anchor: written.clone(),
-            });
-            continue;
-        };
-        if !ctx.candidates.contains(&anchor.to_string()) {
-            refusals.push(Refusal::AnchorNotCandidate {
-                at: at.to_owned(),
-                anchor: written.clone(),
-            });
-        } else if !ctx
-            .inventories
-            .iter()
-            .any(|i| i.resolve(&anchor) == Resolution::Resolved)
-        {
-            refusals.push(Refusal::AnchorUnresolved {
-                at: at.to_owned(),
-                anchor: written.clone(),
-            });
+        let (at, anchor) = (at.to_owned(), written.clone());
+        match written.parse::<Anchor>() {
+            Ok(a) if !ctx.candidates.contains(&a.to_string()) => {
+                left_out.push(Refusal::AnchorNotCandidate { at, anchor });
+            }
+            Ok(a)
+                if ctx
+                    .inventories
+                    .iter()
+                    .any(|i| i.resolve(&a) == Resolution::Resolved) =>
+            {
+                kept.push(anchor);
+            }
+            _ => left_out.push(Refusal::AnchorUnresolved { at, anchor }),
         }
     }
+    kept
 }
 
 #[cfg(test)]
