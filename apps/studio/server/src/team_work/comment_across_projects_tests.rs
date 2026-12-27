@@ -53,6 +53,11 @@ async fn setup(pool: &PgPool) -> anyhow::Result<Setup> {
             .bind(project).bind(org).bind(owner).execute(&mut *tx).await?;
     }
     tx.commit().await?;
+    // SAFETY: these ignored database tests run one at a time. Nothing listens on the runtime
+    // URL: nothing below reaches a harness.
+    unsafe {
+        std::env::set_var("STUDIO_ORGANIZATION_EXECUTION_JSON", json!({org.to_string():{"tenantId":"tenant","projectId":"profile","runtimeUrl":"http://127.0.0.1:9","applicationId":"system-agent","revision":"rev"}}).to_string());
+    }
     allow(pool, org, home, member, &["read", "comment"]).await?;
     allow(pool, org, other, member, &["read", "comment"]).await?;
     allow(pool, org, home, teammate, &["read"]).await?;
