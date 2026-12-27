@@ -27,6 +27,33 @@ try {
   await page.goto(`${fixture.base}#threads`);
   const waiting = page.getByRole('row').filter({ has: page.getByRole('button', { name: 'Waiting thread', exact: true }) });
   await waiting.waitFor();
+  // The server takes one nudge a day: a second one, after a reload, answers that it was already sent.
+  const nudges = [];
+  await page.route('**/api/v1/threads/Waiting/nudge', async route => {
+    nudges.push(route.request().postDataJSON());
+    await route.fulfill({ json: { alreadySent: nudges.length > 1, recipientId: 'max' } });
+  });
+  const nudgeDialog = page.getByRole('dialog', { name: 'Nudge Max Tuzzolino' });
+  const sendNudge = async note => {
+    await waiting.getByRole('button', { name: 'Nudge', exact: true }).click();
+    await nudgeDialog.getByText('They also get the thread’s title and a link to it in Hamster, and in Slack if they get updates there.', { exact: true }).waitFor();
+    await nudgeDialog.getByLabel('Message').fill(note);
+    await nudgeDialog.getByRole('button', { name: 'Send nudge', exact: true }).click();
+  };
+  const nudgeDone = waiting.getByText('Nudged · just now', { exact: true });
+  await sendNudge('First note');
+  await nudgeDialog.waitFor({ state: 'hidden' });
+  await nudgeDone.waitFor();
+  await page.reload();
+  await sendNudge('Second note');
+  assert.equal(await nudgeDialog.getByRole('alert').innerText(), 'Already nudged today');
+  assert.equal(await nudgeDialog.getByLabel('Message').inputValue(), 'Second note', 'The message that was not sent stays');
+  await nudgeDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await nudgeDialog.waitFor({ state: 'hidden' });
+  await nudgeDone.waitFor();
+  assert.deepEqual(nudges.map(sent => sent.note), ['First note', 'Second note']);
+  await page.reload();
+  await waiting.waitFor();
   assert.equal(await waiting.locator('.list-row-trailing').innerText(), 'Waiting');
   const owner = waiting.getByRole('img', { name: 'Owner: Edwin Chow' });
   assert.equal(await owner.innerText(), 'EC', 'The Owner cell shows only the initials avatar');
@@ -95,7 +122,7 @@ try {
   await page.getByText('No threads yet. Threads start when you ask Chief.', { exact: true }).waitFor();
   await evidenceThemes(page, 'thread-table-empty');
   assert.deepEqual(errors, []);
-  console.log('PASS thread table: avatar and complete waiting context on hover and keyboard focus; direct lifecycle dialogs cancel without commands; detail emphasis; desktop/mobile light/dark and empty states.');
+  console.log('PASS thread table: a nudge closes its dialog and a second one that day says so; avatar and complete waiting context on hover and keyboard focus; direct lifecycle dialogs cancel without commands; detail emphasis; desktop/mobile light/dark and empty states.');
 } catch (error) {
   console.error('TOOLTIPS', await page.locator('[role="tooltip"], [data-slot="tooltip-trigger"]').evaluateAll(elements => elements.map(element => ({ html: element.outerHTML, rect: element.getBoundingClientRect().toJSON() }))));
   await page.screenshot({ path: '/tmp/studio-thread-table-failure.png' });
