@@ -311,9 +311,7 @@ async fn keeps_lock(pool: PgPool) -> anyhow::Result<()> {
         let pool = pool.clone();
         async move { SendLock::take(&pool, conversation).await }
     });
-    while waiting(&pool, std::slice::from_ref(&key)).await? < 1 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_waiting(&pool, &key).await?;
     for _ in 0..3 {
         lock.renew().await?;
         assert_eq!(notes(&pool).await?, 1, "the write is committed");
@@ -325,18 +323,88 @@ async fn keeps_lock(pool: PgPool) -> anyhow::Result<()> {
     let second = tokio::time::timeout(Duration::from_secs(5), second).await???;
     assert_eq!(notes(&pool).await?, 1);
     second.release().await?;
-    // A commit that is refused leaves no lock on the connection.
+    // A commit that is refused leaves no lock behind, and the pool goes on.
     let mut lock = SendLock::take(&single, conversation).await?;
     write(&mut lock, "first").await?;
     assert!(lock.renew().await.is_err());
     drop(lock);
-    let _: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&single).await?;
-    let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1,0))")
-        .bind(&key)
-        .fetch_one(&mut *pool.acquire().await?)
-        .await?;
-    assert!(free, "a refused commit let the lock go");
+    taken_again(&pool, conversation).await?;
+    taken_again(&single, conversation).await?;
     single.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "isolated TEST_DATABASE_URL; real PostgreSQL, no model calls"]
+async fn postgres_a_send_dropped_while_it_commits_leaves_no_lock() -> anyhow::Result<()> {
+    studio_db::test_util::isolated("send_dropped", dropped_commit).await
+}
+
+async fn dropped_commit(pool: PgPool) -> anyhow::Result<()> {
+    let conversation = Uuid::new_v4();
+    // Every commit of a note waits for `gate`, and is then taken or refused.
+    let gate = format!("gate:{conversation}");
+    sqlx::query("CREATE TABLE notes(note text)")
+        .execute(&pool)
+        .await?;
+    let decide = format!(
+        "CREATE FUNCTION decide() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         PERFORM pg_advisory_xact_lock(hashtextextended('{gate}',0)); \
+         IF NEW.note='refused' THEN RAISE EXCEPTION 'refused by the test'; END IF; \
+         RETURN NULL; END $$"
+    );
+    sqlx::query(&decide).execute(&pool).await?;
+    sqlx::query("CREATE CONSTRAINT TRIGGER decide AFTER INSERT ON notes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION decide()")
+        .execute(&pool)
+        .await?;
+    let single = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(ACQUIRE)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await?;
+    for note in ["taken", "refused"] {
+        let mut held = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(&gate)
+            .execute(&mut *held)
+            .await?;
+        let mut lock = SendLock::take(&single, conversation).await?;
+        write(&mut lock, note).await?;
+        tokio::select! {
+            done = lock.renew() => anyhow::bail!("{note}: the commit did not wait: {done:?}"),
+            reached = until_waiting(&pool, &gate) => reached?,
+        }
+        // The send is dropped before the database answers, and the answer comes later.
+        drop(lock);
+        held.commit().await?;
+        taken_again(&pool, conversation)
+            .await
+            .map_err(|error| anyhow::anyhow!("{note}: {error}"))?;
+        taken_again(&single, conversation)
+            .await
+            .map_err(|error| anyhow::anyhow!("{note}, same pool: {error}"))?;
+    }
+    assert_eq!(notes(&pool).await?, 1, "only the taken note is kept");
+    single.close().await;
+    Ok(())
+}
+
+/// Another send of the conversation gets its lock soon.
+async fn taken_again(pool: &PgPool, conversation: Uuid) -> anyhow::Result<()> {
+    let take = SendLock::take(pool, conversation);
+    let Ok(lock) = tokio::time::timeout(Duration::from_secs(5), take).await else {
+        anyhow::bail!("the conversation's lock was left behind");
+    };
+    lock?.release().await?;
+    Ok(())
+}
+
+/// Until someone waits for the lock `key`.
+async fn until_waiting(pool: &PgPool, key: &str) -> sqlx::Result<()> {
+    let keys = [key.to_owned()];
+    while waiting(pool, &keys).await? < 1 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     Ok(())
 }
 
