@@ -1,6 +1,8 @@
 //! Delivery project selection is separate from the project that answers an ask.
 //! Chief identifies the required repositories in its brief. Studio checks their intersection
 //! before publishing a scope or starting work; a channel default is never evidence of ownership.
+//! When every project the member can reach holds one and the same repository, there is nothing
+//! to choose between: the work needs it unless the model clearly says otherwise ([`choose`]).
 use super::*;
 use crate::chat::ambient::{
     decide::{Answer, Answers, Question},
@@ -89,19 +91,27 @@ pub(crate) async fn resolve_with(
     )
     .await?;
     let mut candidates = Vec::new();
+    // Repositories of the member's projects that this ask cannot use: outside its connection or
+    // audience. The code may be there, so the one repository in reach is then not the only one.
+    let mut out_of_reach = BTreeSet::new();
     for mut candidate in rows {
         if !allowed.contains(candidate.id) {
+            out_of_reach.extend(candidate.repositories);
             continue;
         }
         if let Some(grant) = context.external_grant_id
             && !chat
             && !agent_access::covers(&state.pool, grant, candidate.id).await?
         {
+            out_of_reach.extend(candidate.repositories);
             continue;
         }
         match crate::intelligence::workspace::audience_read(&broad, context, candidate.id).await {
             Ok(()) => {}
-            Err(AppError::Forbidden | AppError::NotFound) => continue,
+            Err(AppError::Forbidden | AppError::NotFound) => {
+                out_of_reach.extend(candidate.repositories);
+                continue;
+            }
             Err(error) => return Err(error),
         }
         // Skip per-repository loading when Chief named an explicit target project.
@@ -138,6 +148,8 @@ pub(crate) async fn resolve_with(
                 }
                 if readable {
                     candidate.repositories.push(source.binding.full_name);
+                } else {
+                    out_of_reach.insert(source.binding.full_name);
                 }
             }
             tx.commit().await?;
@@ -192,7 +204,7 @@ pub(crate) async fn resolve_with(
             ).await.map(|decision| decision.answers);
         let answers = ownership_answers(decided, &brief, &repositories, conversation)?;
         match tracing::info_span!("delivery_project", %conversation, organization = %context.organization_id)
-            .in_scope(|| choose(home, &brief, &candidates, &repositories, &answers)) {
+            .in_scope(|| choose(home, &brief, &candidates, &repositories, &out_of_reach, &answers)) {
             Ok(project) => project,
             Err(_) => {
                 let (guess, alternates) =
@@ -353,24 +365,34 @@ pub(crate) async fn for_source(
     for_thread(state, context, thread).await
 }
 
+/// The project that holds every repository the work needs, or why none could be settled.
+/// `out_of_reach` names repositories of the member's other projects, which this ask cannot use.
 fn choose(
     home: Uuid,
     brief: &str,
     candidates: &[ProjectCandidate],
     repositories: &[String],
+    out_of_reach: &BTreeSet<String>,
     answers: &Answers,
 ) -> Result<Uuid, Value> {
+    let clear_no =
+        |key: &str| matches!(answers.get(key), Some(Answer::YesNo(p)) if (0.0..=0.2).contains(p));
     // A definite "incomplete" can mean required source is outside the accessible
     // catalog, so the named repositories alone would produce a partial delivery.
-    let incomplete =
-        matches!(answers.get("complete"), Some(Answer::YesNo(p)) if (0.0..=0.2).contains(p));
+    let incomplete = clear_no("complete");
+    // With one repository in all the member's projects, a middling score only says that the
+    // brief did not name it. It is held only when the source is clearly elsewhere (above), and
+    // work that clearly needs no source stays at home (below).
+    let only = !incomplete
+        && !clear_no("source")
+        && matches!(repositories, [one] if out_of_reach.iter().all(|other| other == one));
     let required: Vec<_> = repositories
         .iter()
         .enumerate()
         .filter_map(
             |(index, repository)| match answers.get(&format!("r{index}")) {
                 Some(Answer::YesNo(p)) if (0.8..=1.0).contains(p) => Some(repository),
-                _ => None,
+                _ => only.then_some(repository),
             },
         )
         .collect();
@@ -395,11 +417,7 @@ fn choose(
             _ => None,
         })
         .map(|candidate| candidate.id)
-        .or_else(|| {
-            (required.is_empty()
-                && matches!(answers.get("source"), Some(Answer::YesNo(p)) if (0.0..=0.2).contains(p)))
-            .then_some(home)
-        })
+        .or_else(|| (required.is_empty() && clear_no("source")).then_some(home))
         .filter(|_| !incomplete);
     let (detail, message, next_step) = if incomplete {
         (
@@ -442,6 +460,7 @@ fn choose(
         candidates = %json!(catalog),
         explicit_override = ?named,
         chosen_project = ?chosen,
+        only_repository = only,
         decision = if chosen.is_some() { "ready" } else { detail },
         "delivery project routing"
     );
