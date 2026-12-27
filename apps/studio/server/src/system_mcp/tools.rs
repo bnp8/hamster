@@ -1359,14 +1359,14 @@ fn invalid(message: &str, recovery: &str, ontology: &str) -> Value {
 const KEY_RECOVERY: &str = "Add ?key= with a stable ID you make up for this one change: 1 to 128 letters, digits, ., :, _ or - (for example ?key=steer-checkout-1). Retry an uncertain result with the same key and body; a new key is a new change.";
 /// The next step when the person's access does not allow a call, or the item is in another
 /// project. The connection still works (an ended one is `unauthorized`), so signing in again
-/// changes nothing. A queued Discovery ask refused as forbidden reports it too.
-pub(crate) const NOT_ALLOWED_RECOVERY: &str = "Nothing changed, and signing in again doesn't change this. Do what the message says if it names a step. If the item is in another project (read projects), call it there. Otherwise the person's access doesn't allow this: tell them, and offer to ask an admin in access.ask.to (read /) after their yes; without access.ask, say an admin of this instance must do it.";
+/// changes nothing.
+const NOT_ALLOWED_RECOVERY: &str = "Nothing changed, and signing in again doesn't change this. Do what the message says if it names a step. If the item is in another project (read projects), call it there. Otherwise the person's access doesn't allow this: tell them, and offer to ask an admin in access.ask.to (read /) after their yes; without access.ask, don't offer to message anyone.";
 /// A thread message refused under the member's role on the thread. `read threads/<threadId>`
 /// gives `yourAccess`, so a client can tell before it writes.
-pub(crate) const THREAD_MESSAGE_RECOVERY: &str = "The person's role on this thread does not allow a message: commenting on or steering a thread needs the comment permission, which Read only, Contributor and Admin access include. Do not retry. Tell the person they cannot comment here and that Read only access or higher can, and offer to ask an admin in access.ask.to (read /) for it after their yes; without access.ask, say an admin of this instance must do it. Nothing changed.";
-/// The next step when the sign-in ended or was removed, also for a Discovery ask still queued
-/// at that point.
-pub(crate) const UNAUTHORIZED_RECOVERY: &str = "The sign-in no longer works. Tell the person. Reconnect the System connector only if they still expect access, never to get around a permission or a removal.";
+pub(crate) const THREAD_MESSAGE_RECOVERY: &str = "The person's role on this thread does not allow a message: commenting on or steering a thread needs the comment permission, which Read only, Contributor and Admin access include. Do not retry. Tell the person they cannot comment here and that Read only access or higher can, and offer to ask an admin in access.ask.to (read /) for it after their yes; without access.ask, don't offer to message anyone. Nothing changed.";
+/// What a queued Discovery ask reports when its connection lost its authority before the ask
+/// was sent.
+pub(crate) const FORBIDDEN_RECOVERY: &str = "This connector's sign-in does not allow this in its project. If your access just changed, reconnect the System connector; otherwise ask a project administrator.";
 
 /// The next step when a person may not change the project's knowledge: publishing needs their
 /// own edit permission, also when Chief publishes for them (`knowledge_files` `publish`). An
@@ -1666,7 +1666,7 @@ fn refusal(call: &Call, status: u16, message: &str) -> Value {
         ("forbidden", _) if route.entity() == "threads" && route.verb == Verb::Message => THREAD_MESSAGE_RECOVERY.into(),
         ("forbidden", _) if route.entity() == "settings" => SETTINGS_FORBIDDEN_RECOVERY.into(),
         ("forbidden", _) => NOT_ALLOWED_RECOVERY.into(),
-        ("unauthorized", _) => UNAUTHORIZED_RECOVERY.into(),
+        ("unauthorized", _) => "The sign-in no longer works. Tell the person. Reconnect the System connector only if they still expect access, never to get around a permission or a removal.".into(),
         ("not_found", _) if route.entity() == "memory" => "Check the factId with search memory?q=<words> or read memory. Memory is private: only your own facts are visible.".into(),
         // Sign-in attempts live in the server process, so a restart (such as a release
         // rollout) drops them along with any code already pasted.
