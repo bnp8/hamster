@@ -11,7 +11,7 @@ use crate::{
         prompts::{headline, summary_open},
         worker,
     },
-    error::AppResult,
+    error::{AppError, AppResult},
     system_mcp::links,
 };
 use chrono::{DateTime, Utc};
@@ -538,6 +538,19 @@ fn change_facts(passed_all: Option<&(usize, usize)>, media: Option<&usize>) -> V
     facts
 }
 
+/// The change list when it could not be read. A member who may not see changes has none to miss.
+fn unread_changes(error: &AppError) -> Value {
+    match error {
+        AppError::Forbidden | AppError::NotFound => json!({"changes":[],"errors":[]}),
+        _ => json!({"changes":[],"errors":["Changes could not be loaded."]}),
+    }
+}
+
+/// Whether the decisions and every change list answered.
+fn complete(decisions: &Value, changes: &Value) -> bool {
+    decisions["mine"]["complete"] == true && changes["errors"].as_array().is_none_or(Vec::is_empty)
+}
+
 /// Reads the member's unsnoozed Home data (snooze filtering is applied dynamically at render time).
 pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
     let origin = state.config.origin();
@@ -555,7 +568,7 @@ pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
                 .await
                 .unwrap_or_else(|error| {
                     tracing::info!(%error, "Slack Home shows no changes");
-                    json!({"changes":[]})
+                    unread_changes(&error)
                 });
             crate::source::read_listed_checks(state, grant, &mut changes).await;
             Ok(changes)
@@ -706,7 +719,7 @@ pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
             shipped: attach_evidence(shipped),
             mine: attach_evidence(mine),
             team,
-            complete: decisions["mine"]["complete"] == true,
+            complete: complete(&decisions, &changes),
         },
         merges: merged,
     })
@@ -1123,6 +1136,23 @@ mod tests {
             &json!({"stage":"Shape the idea","state":"Open"})
         ));
         assert!(!in_flight(&json!({"stage":"Merged","state":"Done"})));
+    }
+
+    #[test]
+    fn home_is_complete_only_when_every_change_list_answered() {
+        let decisions = json!({"mine":{"complete":true}});
+        let listed = json!({"changes":[],"errors":[]});
+        assert!(complete(&decisions, &listed));
+        assert!(!complete(&json!({"mine":{"complete":false}}), &listed));
+        // One repository did not answer; the others did.
+        let partly = json!({"changes":[{"id":"submission:1"}],
+            "errors":["Changes for a/b could not be loaded."]});
+        assert!(!complete(&decisions, &partly));
+        let failed = AppError::Unavailable("GitHub did not answer.".into());
+        assert!(!complete(&decisions, &unread_changes(&failed)));
+        for denied in [AppError::Forbidden, AppError::NotFound] {
+            assert!(complete(&decisions, &unread_changes(&denied)));
+        }
     }
 
     #[tokio::test]

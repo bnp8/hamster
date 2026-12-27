@@ -494,6 +494,72 @@ async fn postgres_needs_you_messages_preview_hide_old_and_clear() -> anyhow::Res
     .await
 }
 
+/// A background redraw that can't load leaves the Home on screen alone. A press still says so, and
+/// a member who lost their link still sees it.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_failed_background_redraw_keeps_the_home_on_screen() -> anyhow::Result<()> {
+    environment();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    // SAFETY: isolated database tests run in a separate process.
+    unsafe {
+        std::env::set_var(
+            "STUDIO_SLACK_API_URL",
+            format!("http://{}", listener.local_addr()?),
+        )
+    };
+    let (published, mut views) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let stub = axum::Router::new()
+        .route(
+            "/views.publish",
+            axum::routing::post(move |body: String| async move {
+                published.send(body).expect("test waits");
+                Json(json!({"ok":true,"view":{"hash":"H1"}}))
+            }),
+        )
+        .fallback(|| async { Json(json!({"ok":false})) });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, stub).await;
+    });
+    studio_db::test_util::isolated("home_failed_redraw", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let install = install(&pool, &ana).await?;
+        link(&pool, &install, "U1", &ana).await?;
+        let mut shown = || {
+            views.try_recv().ok().map(|body| {
+                url::form_urlencoded::parse(body.as_bytes())
+                    .find(|(key, _)| key == "view")
+                    .expect("view")
+                    .1
+                    .into_owned()
+            })
+        };
+        let redraw = json!({"team":"T1","user":"U1","action":REFRESH});
+        publish(&state, &install, "U1", &redraw).await?;
+        assert!(shown().expect("Home").contains(TABS_BLOCK));
+
+        sqlx::query("ALTER TABLE thread_activity RENAME TO thread_activity_gone")
+            .execute(&pool)
+            .await?;
+        publish(&state, &install, "U1", &redraw).await?;
+        assert_eq!(shown(), None, "nothing was pressed: Home stays");
+        let pressed = json!({"team":"T1","user":"U1","action":OVERVIEW});
+        publish(&state, &install, "U1", &pressed).await?;
+        assert!(shown().expect("error").contains(RETRY));
+
+        sqlx::query("UPDATE chat_links SET revoked_at=now()")
+            .execute(&pool)
+            .await?;
+        publish(&state, &install, "U1", &redraw).await?;
+        assert!(shown().expect("link notice").contains(LINK));
+        Ok(())
+    })
+    .await?;
+    server.abort();
+    Ok(())
+}
+
 /// A reply answers only the replier's own copy: another recipient's message still waits.
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
