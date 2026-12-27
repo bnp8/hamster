@@ -116,6 +116,30 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
   }
+  // Signals skips a service whose name breaks its rule, so the form refuses that name before any request.
+  const naming = await open(true, []);
+  await naming.telemetry.getByRole('button', { name: 'Add application', exact: true }).click();
+  const applicationName = naming.telemetry.getByLabel('Application name', { exact: true });
+  let creates = 0;
+  await naming.page.route('**/api/v1/organizations/org-1/projects/project-1/telemetry', route => {
+    if (route.request().method() === 'POST') creates++;
+    return route.fallback();
+  });
+  for (const [value, works] of [['Checkout API', false], ['-api', false], ['checkout-api', true], ['a.b_c:d-e', true]]) {
+    await applicationName.fill(value);
+    assert.equal(await applicationName.evaluate(element => element.checkValidity()), works, `Application name ${value}`);
+  }
+  const environmentName = naming.telemetry.getByRole('textbox', { name: /^Environment/ });
+  for (const [value, works] of [['pre prod', false], ['pre-prod', true]]) {
+    await environmentName.fill(value);
+    assert.equal(await environmentName.evaluate(element => element.checkValidity()), works, `Environment ${value}`);
+  }
+  await applicationName.fill('Checkout API');
+  await naming.telemetry.getByRole('button', { name: 'Create credential', exact: true }).click();
+  assert.equal(creates, 0, 'A refused name sends nothing');
+  assert.equal(await applicationName.getAttribute('title'), 'Start with a letter or number. After that, use letters, numbers, dots, dashes, colons and underscores, with no spaces.');
+  assert.deepEqual(naming.errors, []);
+  await naming.page.close();
   const onlyRevoked = await open(true, [revokedRow]);
   await onlyRevoked.telemetry.getByText('No active applications', { exact: true }).waitFor();
   assert.equal(await onlyRevoked.telemetry.getByText('Nothing has sent telemetry yet', { exact: true }).count(), 0, 'A revoked application can have sent telemetry');

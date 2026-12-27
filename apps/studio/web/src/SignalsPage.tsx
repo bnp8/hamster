@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { ListFilter, X } from "lucide-react";
 import { useAuth } from "./auth/AuthBoundary";
 import { ListPanel } from "./components/ListPanel";
@@ -14,7 +15,7 @@ import { Button } from "./components/ui/button";
 import { Field, FieldLabel } from "./components/ui/field";
 import { Input } from "./components/ui/input";
 import { Alerts } from "./Alerts";
-import type { AlertInput } from "./alert-settings";
+import { loadAlerts, type AlertInput, type AlertSettings } from "./alert-settings";
 import { SignalErrors, SignalErrorDetail, type SignalError } from "./SignalErrors";
 import { SignalList } from "./SignalList";
 import { SignalDetail } from "./SignalDetail";
@@ -29,6 +30,7 @@ import type { LegacySignalView, MetricDescriptor, SignalInvestigation, SignalIss
 import "./signals.css";
 import "./uncertain-line.css";
 import { runAction } from "./run-action";
+import { settingsQueryKey } from "./workspace-query-keys.mjs";
 
 type Route = ReturnType<typeof signalsRoute> & Partial<Record<"project" | "start" | "end" | "scope" | "environment" | "span" | "service" | "aggregation" | "attribute" | "attribute_value" | "group_by", string>>;
 const tabs: { value: SignalTab; label: string }[] = [
@@ -124,6 +126,17 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
   const base = `/api/v1/organizations/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(project)}/telemetry`;
   const canOpenSuggestions = configured || maintenance;
   const sourceList = useSignalRead<SignalSources>(configured ? `${base}/sources` : null);
+  // The alert settings list only projects this member can add alerts to, and which records those alerts count.
+  const { userId } = useContext(SignalScope);
+  const alertSettings = useQuery<AlertSettings | null>({
+    queryKey: settingsQueryKey("", "", userId, "alerts"),
+    queryFn: ({ signal }) => loadAlerts(signal),
+    staleTime: 30_000,
+    retry: false,
+    enabled: configured && active && !!route.signal && (route.view === "traces" || route.view === "errors"),
+  });
+  const alertProject = alertSettings.data?.projects?.find(entry => entry.id === project);
+  const alertScope = alertProject && (alertProject.platform ? "system" : "product");
   const rawQuery = view === "alerts" ? "" : queries[view];
   const query = useSignalSearch(rawQuery);
   const serviceQuery = useSignalSearch(service);
@@ -323,7 +336,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
         onFocus={active && focusSuggestions.current ? () => { focusSuggestions.current = false; } : undefined} />
         : configured && traceDetails ? <SignalTraceDetail key={detailKey} base={base} traceId={route.signal} window={windowForDetail} selected={route.span}
           onSelect={span => { navigateUrl(signalsUrl("traces", route.signal, { ...windowForDetail, project, span: traceSpanKey(span) })); }}
-          onClose={close} onInvestigate={input => void investigate(input)} onCreateAlert={span => {
+          onClose={close} onInvestigate={input => void investigate(input)} alertScope={alertScope} onCreateAlert={span => {
             const status = Number(span.attributes?.["http.response.status_code"] ?? span.attributes?.["http.status_code"]);
             setAlertDraft({ name: `HTTP ${status} on ${span.service}`, projectId: project, environment: span.environment,
               service: span.service, kind: "http_status_count", statusCode: status, threshold: 0, windowSeconds: 60,
@@ -331,7 +344,7 @@ function ProjectSignals({ orgId, project, route, configured, maintenance, access
             navigate("alerts");
           }} />
           : configured && selectedError ? <SignalErrorDetail item={selectedError} project={project} onClose={close} detailRef={focusAfterContinuation}
-            onCreateAlert={input => { setAlertDraft(input); navigate("alerts"); }} />
+            alertScope={alertScope} onCreateAlert={input => { setAlertDraft(input); navigate("alerts"); }} />
           : configured && resolvingError ? <UnavailableDetail close={close}
             loading={errors.loading || (errors.checkingMore && !continuingError) || filtering}
             message={errors.error} retry={errors.refresh}
