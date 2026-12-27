@@ -487,9 +487,10 @@ repository). Studio reads the repository with the token before it stores
 anything, so a wrong address, or a token that cannot read the repository, is
 refused at once. A token that can read but not write is found at the first push,
 which reports `failed`. `DELETE` on the same
-path removes the copy's connection and deletes the token saved here; the
-repository on the other host is not changed. The reply's `tokenRevoked` is `false`
-when deleting the token may have failed.
+path removes the copy's connection and answers `200` with `tokenRevoked`. When it is
+`true`, Studio no longer uses the saved token. When it is `false`, the saved token
+may still be usable here, so revoke it on the other host. The repository there is
+not changed.
 
 An organization administrator's agent can set up the same flow through the System
 MCP. By default the access token does not pass through chat or the MCP.

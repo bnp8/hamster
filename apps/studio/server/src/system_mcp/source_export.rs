@@ -94,9 +94,9 @@ pub(super) async fn execute(
             let mut result =
                 agent::export_remove(state, grant.actor_id, grant.org_id, grant.project_id).await?;
             result["message"] = json!(if result["tokenRevoked"] == false {
-                "The export is removed, but its access token may still be saved here. The person should revoke it on the other host. The repository there is not changed."
+                "The export is removed, but the saved token may still be usable here. The person should revoke it on the other host. The repository there is not changed."
             } else if result["removed"] == true {
-                "The export is removed and its access token is no longer saved here. The repository on the other host is not changed."
+                "The export is removed, and Studio no longer uses the saved token. The repository on the other host is not changed."
             } else {
                 "The selected repository has no export to remove."
             });
@@ -543,7 +543,7 @@ mod tests {
             assert!(matches!(execute(&state, &admin, EXPORT_MODE, &json!({"mode": "mirror_only"})).await, Err(AppError::Conflict(message)) if message.contains("already")));
             let only = remove().await?;
             assert_eq!(only["removed"], true, "{only}");
-            assert!(only["message"].as_str().unwrap().contains("no longer saved here"), "{only}");
+            assert!(only["message"].as_str().unwrap().contains("Studio no longer uses the saved token"), "{only}");
             assert!(!exported(*second).await?, "a project's one export is removed");
             assert!(secret_store::read(project, second_token).await.is_err(), "its token is revoked");
             assert!(exported(*first).await?, "another repository's export stays");
@@ -558,7 +558,7 @@ mod tests {
             let kept = remove().await?;
             assert_eq!(kept["removed"], true, "{kept}");
             assert!(!exported(*first).await?);
-            assert!(kept["message"].as_str().unwrap().contains("may still be saved here"), "{kept}");
+            assert!(kept["message"].as_str().unwrap().contains("may still be usable here"), "{kept}");
             Ok(())
         })
         .await

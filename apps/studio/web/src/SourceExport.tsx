@@ -5,6 +5,7 @@ import {AlertTriangle,Upload} from 'lucide-react';
 import {request} from './api';
 import {Field, formClass, reloadWarning} from './admin/AdminControls';
 import {PanelAddAction} from './components/PanelAddAction';
+import {Alert,AlertDescription} from './components/ui/alert';
 import {Button} from './components/ui/button';
 import {Input} from './components/ui/input';
 import {PillPicker} from './components/PillPicker';
@@ -68,6 +69,7 @@ function ExportRow({path,name,current,prefill,refresh}:{path:string;name:string;
  const [busy,setBusy]=useState(false);
  const [error,setError]=useState('');
  const [notice,setNotice]=useState('');
+ const [keptTokenHost,setKeptTokenHost]=useState('');
  const [kind,setKind]=useState<ExportKind>(prefill?.kind??current?.kind??'github');
  const [remote,setRemote]=useState(prefill?.remote??current?.remote??'');
  const [token,setToken]=useState('');
@@ -83,7 +85,7 @@ function ExportRow({path,name,current,prefill,refresh}:{path:string;name:string;
  }
  async function remove(){
   setBusy(true);setError('');setNotice('');
-  const outcome=await runAction(async()=>{await request(path,{method:'DELETE'})},{toastId:'source:export-remove',onUncertain:setError});
+  const outcome=await runAction(async()=>{const reply=await request<{tokenRevoked?:boolean}|undefined>(path,{method:'DELETE'});if(reply?.tokenRevoked===false)setKeptTokenHost(current&&exportHost(current.remote)||'the other host')},{toastId:'source:export-remove',onUncertain:setError});
   if(outcome==='ok'){setRemoving(false);setRemote('');setKind('github');setSyncMode('mirror_only');await refresh(failure=>reloadWarning('remote repository settings','source:export-reload',failure))}
   setBusy(false);
  }
@@ -197,6 +199,7 @@ function ExportRow({path,name,current,prefill,refresh}:{path:string;name:string;
     </div>
    </div>}
   </div>}
+  {keptTokenHost&&<Alert variant="warning" className="mt-2"><AlertTriangle aria-hidden="true"/><AlertDescription>The disconnected remote's saved token may still be usable here. Revoke it on {keptTokenHost}.</AlertDescription></Alert>}
   {notice&&!showForm&&<p role="status" className="mt-2 text-sm text-emerald-700 dark:text-emerald-400">{notice}</p>}
   {error&&!showForm&&<p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
   {showForm&&<form className={formClass} aria-describedby={error?errorId:undefined} onSubmit={e=>{e.preventDefault();void connect()}}>
