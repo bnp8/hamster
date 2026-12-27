@@ -1056,6 +1056,10 @@ pub(crate) fn settles(event: &Value) -> Vec<(&'static str, Uuid, Option<Vec<Stri
                         .collect();
                     closed.push(("thread_question", thread, Some(open)));
                 }
+                // Nobody can answer a stopped delivery's question.
+                if change == "stopped" {
+                    closed.push(("thread_question", thread, None));
+                }
                 if matches!(change, "approved" | "merged" | "rejected") {
                     closed.push(("approval", thread, None));
                 }
@@ -1109,6 +1113,7 @@ pub(crate) fn elsewhere(event: &Value) -> Value {
             Some("approved") => outcome["answer"] = json!("Approved"),
             Some("merged") => outcome["answer"] = json!("Approved · merged"),
             Some("rejected") => outcome["answer"] = json!("Rejected"),
+            Some("stopped") => outcome["note"] = json!("No longer open."),
             _ => {}
         }
     }
@@ -1159,13 +1164,24 @@ const REVIEW_RECIPIENT: &str = "(CASE WHEN p.kind='review' THEN CASE WHEN p.deta
       AND history.actor_id=$3 AND history.created_at<=p.created_at \
       AND (history.revoked_at IS NULL OR p.created_at<history.revoked_at)) END)";
 
-/// The member a chat connection belongs to, while prompts reach them: (install, chat user,
-/// whether their Slack profile is all).
-async fn reached(pool: &sqlx::PgPool, connection: Uuid) -> AppResult<Option<(Uuid, String, bool)>> {
+/// Slack Home's rule for a mention that no longer waits (`views::home::data::mentions`): the member
+/// (`$3`) wrote on the thread by hand after it, replied to it, or their agent picked it up.
+const MENTION_ANSWERED: &str = "EXISTS(SELECT 1 FROM thread_activity e JOIN thread_activity a ON a.thread_id=e.thread_id \
+    WHERE e.thread_id=p.target_id AND e.id::text=p.request_id AND a.actor_id=$3 \
+      AND ((a.kind='picked_up' AND a.subject_kind='entry' AND a.subject_id=e.id::text) \
+        OR (a.kind='comment' AND a.created_at>e.created_at \
+          AND (a.data->>'via' IN ('studio','slack') OR a.data->'replyTo'->>'entryId'=e.id::text))))";
+
+/// The linked member a chat connection belongs to: (install, chat user, whether their Slack
+/// profile is all, whether direct messages reach them).
+async fn reached(
+    pool: &sqlx::PgPool,
+    connection: Uuid,
+) -> AppResult<Option<(Uuid, String, bool, bool)>> {
     Ok(sqlx::query_as(&format!(
-        "SELECT l.install_id,l.external_user_id,{SLACK_ALL} \
+        "SELECT l.install_id,l.external_user_id,{SLACK_ALL},({REACHES} AND {SLACK_OPTED_IN}) \
          FROM chat_links l JOIN chat_installs i ON i.id=l.install_id \
-         WHERE l.connection_id=$1 AND l.revoked_at IS NULL AND {REACHES} AND {SLACK_OPTED_IN}"
+         WHERE l.connection_id=$1 AND l.revoked_at IS NULL AND i.revoked_at IS NULL"
     ))
     .bind(connection)
     .fetch_optional(pool)
@@ -1271,17 +1287,22 @@ pub(crate) async fn send_test(
 
 /// Called by the sweep for each event of a chat subscription: closes what the event settles,
 /// then records a prompt for each item the member can act on. Nothing is posted here. Returns
-/// whether direct messages reach the member: `false` on Home only, where nothing is recorded.
+/// whether direct messages reach the member: `false` on Home only, where nothing is recorded and
+/// only a stop closes anything, so its question is gone when they turn messages on again.
 pub(crate) async fn record(
     state: &AppState,
     subscription: &Subscription,
     body: &str,
 ) -> AppResult<bool> {
-    let Some((install, user, all_updates)) = reached(&state.pool, subscription.grant_id).await?
+    let Some((install, user, all_updates, on)) =
+        reached(&state.pool, subscription.grant_id).await?
     else {
         return Ok(false);
     };
     let event: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    if !on && (event["name"] != "thread.updated" || event["data"]["change"] != "stopped") {
+        return Ok(false);
+    }
     // The messages that waited before this link arrive as one event. They are not replayed one
     // by one: the member's summary shows them, read again as the member when it is posted.
     if event["name"] == "message.updated" && event["data"]["change"] == "waiting" {
@@ -1351,6 +1372,7 @@ pub(crate) async fn record(
     let mut items = items_for(&event, viewer.as_deref());
     if items.is_empty()
         && all_updates
+        && on
         && let Some(notice) = notice(&event)
         // The incident's own DM already told them; the hand-off thread starting is the same news.
         && !super::incident_notice::already_told(&state.pool, install, &user, &event).await?
@@ -1542,7 +1564,7 @@ pub(crate) async fn record(
     // A live summary follows what this event opened or settled.
     touch_summary(&state.pool, install, &user, false).await?;
     worker::wake_prompts();
-    Ok(true)
+    Ok(on)
 }
 
 /// The request id of a member's one summary row (kind `overflow`).
@@ -1725,7 +1747,7 @@ pub(crate) async fn refresh_unnamed(
     grant: &Grant,
     document: Uuid,
 ) -> AppResult<()> {
-    let Some((install, user, _)) = reached(&state.pool, grant.id).await? else {
+    let Some((install, user, _, true)) = reached(&state.pool, grant.id).await? else {
         return Ok(());
     };
     if let Some(row) = sqlx::query(&format!(
@@ -4104,6 +4126,7 @@ async fn prepare_waiting(
     let rows: Vec<(String, Uuid, Value)> = sqlx::query_as(&format!(
         "SELECT p.kind,p.target_id,p.detail FROM chat_prompts p WHERE p.install_id=$1 AND p.external_user_id=$2 \
          AND p.state='open' AND p.kind IN ('thread_question','discovery_input','proposal','review','approval','comment_mention') \
+         AND (p.kind<>'comment_mention' OR NOT {MENTION_ANSWERED}) \
          AND (p.kind<>'review' OR ($4 AND {REVIEW_RECIPIENT})) ORDER BY created_at DESC"
     ))
     .bind(install).bind(user).bind(grant.actor_id).bind(reviews).fetch_all(&state.pool).await?;
