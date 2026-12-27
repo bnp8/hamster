@@ -439,7 +439,7 @@ async fn finish_delivery(
         None => ("cancelled", None),
         Some(Delivery::Gone) => (
             "cancelled",
-            Some("The destination is gone. Update its webhook."),
+            Some("The webhook answered “gone” on the last delivery attempt."),
         ),
         Some(Delivery::TooLarge) => ("cancelled", Some("This alert was too large to deliver.")),
         Some(Delivery::Failed(failure)) => ("pending", Some(failure.describe())),

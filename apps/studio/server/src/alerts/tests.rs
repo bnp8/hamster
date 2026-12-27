@@ -446,7 +446,7 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
     for (status, reason) in [
         (
             StatusCode::GONE,
-            "The destination is gone. Update its webhook.",
+            "The webhook answered “gone” on the last delivery attempt.",
         ),
         (
             StatusCode::PAYLOAD_TOO_LARGE,
