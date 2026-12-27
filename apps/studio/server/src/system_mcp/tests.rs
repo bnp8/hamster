@@ -7566,7 +7566,7 @@ async fn postgres_a_project_rename_keeps_its_slug_and_refuses_taken_names() -> a
         let sent = json!({"resource": archived["id"], "name": "Older", "expectedVersion": archived["version"]}).to_string();
         let renamed = agent.call("update", RENAME, Some(&sent)).await?;
         assert_eq!(renamed["receipt"], json!({"previousName": "Old", "name": "Older"}), "{renamed}");
-        assert!(renamed["url"].as_str().is_some_and(|url| url.ends_with("/#settings/projects")), "{renamed}");
+        assert!(renamed["url"].as_str().is_some_and(|url| url.ends_with(&format!("/#settings/projects?organization={}", owner.org_id))), "{renamed}");
 
         // Creating by a name in other letters returns the project that has it, as it is named.
         let existing = agent.call("create", "source/project", Some("AGENT NAME")).await?;
@@ -7686,7 +7686,7 @@ async fn postgres_archiving_a_project_keeps_its_work_and_one_project_live() -> a
         let uncovered = change("restore", spare).await?;
         assert_eq!((&uncovered["changed"], &uncovered["answer"]), (&json!(true), &json!(null)), "{uncovered}");
         assert!(uncovered["reason"].as_str().is_some_and(|reason| reason.contains("reaches only some of them")), "{uncovered}");
-        assert!(uncovered["url"].as_str().is_some_and(|url| url.ends_with("/#settings/projects")), "{uncovered}");
+        assert!(uncovered["url"].as_str().is_some_and(|url| url.ends_with(&format!("/#settings/projects?organization={}", owner.org_id))), "{uncovered}");
         sqlx::query("INSERT INTO agent_connection_projects(connection_id,org_id,project_id) VALUES($1,$2,$3)")
             .bind(owner.id).bind(owner.org_id).bind(spare).execute(&pool).await?;
         assert_eq!(live().await?, ["Events", "Spare"]);
