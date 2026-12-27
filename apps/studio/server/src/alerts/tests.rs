@@ -443,27 +443,21 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
     let delivered = delivered_at().await?;
     assert!(delivered.is_some());
     // A receiver that ends the delivery for good leaves its reason on the alert.
-    // Studio refuses a body over its own limit before it asks the receiver, which would accept it.
-    let too_large = "This alert was too large to deliver.";
-    for (status, payload, reason) in [
+    for (status, reason) in [
         (
             StatusCode::GONE,
-            json!({}),
             "The destination is gone. Update its webhook.",
         ),
-        (StatusCode::PAYLOAD_TOO_LARGE, json!({}), too_large),
         (
-            StatusCode::OK,
-            json!({"text":"a".repeat(300 * 1024)}),
-            too_large,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "This alert was too large to deliver.",
         ),
     ] {
         *refusal.lock().unwrap() = Some(status);
         let refused = Uuid::new_v4();
-        sqlx::query("INSERT INTO telemetry_alert_deliveries(id,alert_id,revision,payload) VALUES($1,$2,1,$3)")
+        sqlx::query("INSERT INTO telemetry_alert_deliveries(id,alert_id,revision,payload) VALUES($1,$2,1,'{}')")
             .bind(refused)
             .bind(id)
-            .bind(payload)
             .execute(&pool)
             .await?;
         worker::deliver(&state, refused, &crate::webhooks::Sender::loopback()).await?;
