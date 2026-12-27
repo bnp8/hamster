@@ -8161,7 +8161,7 @@ mod tests {
                         ["display_type"]
                         .as_str()
                         .unwrap_or_default()
-                        .contains("Finished")
+                        .contains("Closed")
                 );
 
                 calls.lock().unwrap().clear();
@@ -8910,7 +8910,7 @@ mod tests {
                         "custom_partial_view"
                     );
 
-                    // The close form saved -> Flexpane refreshes in-place to Finished + Reopen thread.
+                    // The close form saved -> Flexpane refreshes in-place to Closed + Reopen thread.
                     calls.lock().unwrap().clear();
                     crate::workspace::execute_command(
                         &state,
@@ -8942,7 +8942,7 @@ mod tests {
                             .expect("presentDetails called");
                         assert_eq!(
                             det.1["metadata"]["entity_payload"]["fields"]["status"]["value"],
-                            "Finished"
+                            "Closed"
                         );
                         assert_eq!(
                             det.1["metadata"]["entity_payload"]["actions"]["primary_actions"][1]

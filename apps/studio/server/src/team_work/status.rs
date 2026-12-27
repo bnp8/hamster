@@ -36,7 +36,7 @@ fn candidate(attention: &Value) -> bool {
 }
 
 /// Why a person closed a thread, with the words the web app, Slack and agent reads show for it.
-/// Only `Finished` carries the done mark.
+/// A finished thread reads Closed; its detail line gives the reason. Only it carries the done mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CloseReason {
     Finished,
@@ -55,7 +55,7 @@ impl CloseReason {
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Finished => "Finished",
+            Self::Finished => "Closed",
             Self::Replaced => "Replaced",
             Self::Dropped => "Dropped",
         }
@@ -871,7 +871,7 @@ mod tests {
             },
         );
         assert_eq!(closed["key"], "closed");
-        assert_eq!(closed["label"], "Finished");
+        assert_eq!(closed["label"], "Closed");
         assert_eq!(closed["detail"], "Finished");
         assert_eq!(closed["closed"]["byName"], "Bo");
         let replaced = read_with(

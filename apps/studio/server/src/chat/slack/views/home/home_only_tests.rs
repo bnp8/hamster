@@ -599,7 +599,7 @@ async fn postgres_a_closed_thread_says_why_and_waits_on_nobody() -> anyhow::Resu
     studio_db::test_util::isolated("home_closed_thread", |pool| async move {
         let state = events::state_for(pool.clone()).await?;
         let ana = events::member(&state, "Ana").await?;
-        for (reason, label) in [("finished", "Finished"), ("dropped", "Dropped")] {
+        for (reason, label) in [("finished", "Closed"), ("dropped", "Dropped")] {
             let closed = thread(&state, &ana, label).await?;
             sqlx::query("INSERT INTO thread_closures(thread_id,state,reason,set_by) VALUES($1,'closed',$2,$3)")
                 .bind(closed).bind(reason).bind(ana.actor_id).execute(&pool).await?;
