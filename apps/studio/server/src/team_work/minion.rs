@@ -648,16 +648,21 @@ fn parked_period() -> String {
 /// recent saved work independently of the supervisor's coding observations. An
 /// unchanged re-commit confirms the code; it does not change it (`progressed_at`).
 const CODE_CHANGED_AT: &str = "(SELECT max(c.progressed_at) FROM team_code_checkpoints c WHERE c.thread_id=e.thread_id AND c.generation=e.generation)";
+/// When a coding turn of environment `e`'s generation last ended. The code it leaves is
+/// saved only after that, and the agent still has to read its result. A turn first reported
+/// when it was already over did not run in this generation: a woken sandbox reports the
+/// attempts it finds on its disk that way, so those hold nothing.
+const CODING_ENDED_AT: &str = "(SELECT max(t.ended_at) FROM team_coding_turns t WHERE t.thread_id=e.thread_id AND t.generation=e.generation AND t.ended_at>t.started_at)";
 /// Environment `e` (with its work `w`) its backstop may suspend: no code change
-/// (`CODE_CHANGED_AT`), preview use (`last_preview_at`), completion or delivery within
-/// its `parked_period`, or a hold that reached `HOLD_CEILING`. A delivery stamps the
-/// environment's `updated_at` (`delivered`), as does its activation. A parked thread
-/// also waits that long from its work's last change (`w.updated_at`: the question, or
-/// the observed end of its turn); a running one does not, as a history read that
-/// fails stamps it again on every pass.
+/// (`CODE_CHANGED_AT`), end of a coding turn (`CODING_ENDED_AT`), preview use
+/// (`last_preview_at`), completion or delivery within its `parked_period`, or a hold that
+/// reached `HOLD_CEILING`. A delivery stamps the environment's `updated_at`
+/// (`delivered`), as does its activation. A parked thread also waits that long from its
+/// work's last change (`w.updated_at`: the question, or the observed end of its turn); a
+/// running one does not, as a history read that fails stamps it again on every pass.
 fn past_hold() -> String {
     format!(
-        "(COALESCE({CODE_CHANGED_AT}<now()-{period},true) AND (GREATEST({},e.updated_at,CASE WHEN {} THEN w.updated_at END)<now()-{period} OR e.preview_hold_started_at<now()-interval '{HOLD_CEILING}'))",
+        "(COALESCE(GREATEST({CODE_CHANGED_AT},{CODING_ENDED_AT})<now()-{period},true) AND (GREATEST({},e.updated_at,CASE WHEN {} THEN w.updated_at END)<now()-{period} OR e.preview_hold_started_at<now()-interval '{HOLD_CEILING}'))",
         super::preview::RETAINED_FROM,
         parked(),
         period = parked_period()
