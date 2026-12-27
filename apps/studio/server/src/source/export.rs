@@ -13,6 +13,7 @@ use crate::{
 use axum::{
     Json,
     extract::{Path, State},
+    http::StatusCode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -743,9 +744,9 @@ pub(super) async fn remove(
     State(state): State<AppState>,
     user: CurrentUser,
     Path((org, project, id)): Path<(Uuid, Uuid, Uuid)>,
-) -> AppResult<Json<Value>> {
-    let revoked = remove_in(&state, user, org, project, id).await?;
-    Ok(Json(json!({"tokenRevoked": revoked})))
+) -> AppResult<StatusCode> {
+    remove_in(&state, user, org, project, id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Remove the repository's export target and revoke its token. The repository on the

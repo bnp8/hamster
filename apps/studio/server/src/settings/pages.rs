@@ -2538,10 +2538,7 @@ pub(super) const PAGES: &[Page] = &[
                     request: None,
                 },
                 offered: |read| !connected_exports(read).is_empty(),
-                extra: Extra {
-                    receipt: &["tokenRevoked"],
-                    ..Extra::NONE
-                },
+                extra: Extra::NONE,
             },
         ],
         withhold: &[
