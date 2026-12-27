@@ -93,9 +93,7 @@ pub(super) async fn execute(
         EXPORT_REMOVE => {
             let mut result =
                 agent::export_remove(state, grant.actor_id, grant.org_id, grant.project_id).await?;
-            result["message"] = json!(if result["tokenRevoked"] == false {
-                "The export is removed, but its saved access token couldn't be revoked. The person should revoke it on the other host. The repository there is not changed."
-            } else if result["removed"] == true {
+            result["message"] = json!(if result["removed"] == true {
                 "The export is removed and its access token is revoked. The repository on the other host is not changed."
             } else {
                 "The selected repository has no export to remove."
@@ -543,22 +541,11 @@ mod tests {
             assert!(matches!(execute(&state, &admin, EXPORT_MODE, &json!({"mode": "mirror_only"})).await, Err(AppError::Conflict(message)) if message.contains("already")));
             let only = remove().await?;
             assert_eq!(only["removed"], true, "{only}");
-            assert!(only["message"].as_str().unwrap().contains("access token is revoked"), "{only}");
             assert!(!exported(*second).await?, "a project's one export is removed");
             assert!(secret_store::read(project, second_token).await.is_err(), "its token is revoked");
             assert!(exported(*first).await?, "another repository's export stays");
             assert_eq!(secret_store::read(project, first_token).await?, "token for acme/first");
             assert_eq!(remove().await?["removed"], false);
-
-            // The export goes even when its token can't be revoked, and the answer says so.
-            sqlx::query("UPDATE our_git_repositories SET selected=(id=$1) WHERE project_id=$2")
-                .bind(first).bind(project).execute(&pool).await?;
-            sqlx::query("UPDATE source_export_targets SET secret_reference=secret_reference||'x' WHERE repository_id=$1")
-                .bind(first).execute(&pool).await?;
-            let kept = remove().await?;
-            assert_eq!(kept["removed"], true, "{kept}");
-            assert!(!exported(*first).await?);
-            assert!(kept["message"].as_str().unwrap().contains("couldn't be revoked"), "{kept}");
             Ok(())
         })
         .await

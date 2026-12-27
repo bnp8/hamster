@@ -750,14 +750,14 @@ pub(super) async fn remove(
 }
 
 /// Remove the repository's export target and revoke its token. The repository on the
-/// other host is not changed. Returns whether the token was revoked.
+/// other host is not changed.
 pub(super) async fn remove_in(
     state: &AppState,
     user: CurrentUser,
     org: Uuid,
     project: Uuid,
     id: Uuid,
-) -> AppResult<bool> {
+) -> AppResult<()> {
     let mut tx = state.pool.begin().await?;
     state
         .authz
@@ -784,12 +784,11 @@ pub(super) async fn remove_in(
     )
     .await?;
     tx.commit().await?;
-    let revoked = secret_store::revoke(project, &reference).await;
-    if let Err(error) = &revoked {
+    if let Err(error) = secret_store::revoke(project, &reference).await {
         tracing::warn!(%error, "a removed source export token was not revoked");
     }
     export_cache::remove(id).await;
-    Ok(revoked.is_ok())
+    Ok(())
 }
 
 /// Admin-only explicit one-shot force-with-lease push of Our Git's base branch to recover

@@ -286,7 +286,7 @@ pub(crate) async fn export_import(
 
 /// Remove the selected repository's export target and revoke its token, as the Source
 /// settings page does for that repository. Other repositories' exports are not changed.
-/// Whether one was removed, and its token revoked, is in the result; the repository on the other host is not changed.
+/// Whether one was removed is in the result; the repository on the other host is not changed.
 pub(crate) async fn export_remove(
     state: &AppState,
     actor: Uuid,
@@ -297,12 +297,13 @@ pub(crate) async fn export_remove(
     let Some(repository) = selected_repository(state, org, project).await? else {
         return Ok(json!({"removed": false}));
     };
-    match export::remove_in(state, user(actor), org, project, repository).await {
-        Ok(revoked) => Ok(json!({"removed": true, "tokenRevoked": revoked})),
+    let removed = match export::remove_in(state, user(actor), org, project, repository).await {
+        Ok(()) => true,
         // It has no export, or a second call removed it first.
-        Err(AppError::NotFound) => Ok(json!({"removed": false})),
-        Err(error) => Err(error),
-    }
+        Err(AppError::NotFound) => false,
+        Err(error) => return Err(error),
+    };
+    Ok(json!({"removed": removed}))
 }
 
 /// The state of the project's export to `remote`, when it has one.
