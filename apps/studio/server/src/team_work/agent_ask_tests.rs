@@ -211,6 +211,44 @@ async fn ordinary(pool: PgPool, url: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; run alone"]
+async fn postgres_a_message_not_clearly_the_agents_is_the_models_to_decide() -> anyhow::Result<()> {
+    let url = std::env::var("TEST_DATABASE_URL")?;
+    studio_db::test_util::isolated("agent_unclear", move |pool| unclear(pool, url)).await
+}
+
+/// Chief's no stands only for the agent's own ask. A turn relayed after it, a chat app's message
+/// that lost its place, and a message in a conversation not made over MCP go to the model.
+async fn unclear(pool: PgPool, url: String) -> anyhow::Result<()> {
+    let (calls, server) = broker(false).await?;
+    let (state, chief, _platform, _system) = fixture(&pool, url).await?;
+    let text = "Fix the footer.";
+
+    let relayed = agent_chat(&pool, &state, &chief, "relayed", text).await?;
+    let forwarded = "The footer overlaps the page.";
+    sent(&pool, &relayed, forwarded, Value::Null, "complete").await?;
+    sqlx::query("UPDATE backend_operations SET request=request||$3,created_at=now()+interval '1 second' WHERE resource_id=$1 AND request->>'text'=$2")
+        .bind(relayed.conversation_id)
+        .bind(forwarded)
+        .bind(json!({"provenance": {"sourceId": Uuid::new_v4()}}))
+        .execute(&pool)
+        .await?;
+    starts(&pool, &state, &relayed, Some(false), &calls).await?;
+
+    for (name, facts) in [("bare", json!({})), ("speaker", json!({"speaker": "Max"}))] {
+        let lost = chat(&state, &chief, &format!("mcp-invocation-{name}")).await?;
+        sent(&pool, &lost, text, facts, "complete").await?;
+        starts(&pool, &state, &lost, Some(false), &calls).await?;
+    }
+
+    let elsewhere = chat(&state, &chief, "made-in-hamster").await?;
+    sent(&pool, &elsewhere, text, Value::Null, "complete").await?;
+    starts(&pool, &state, &elsewhere, Some(false), &calls).await?;
+    server.abort();
+    Ok(())
+}
+
 async fn agent_chat(
     pool: &PgPool,
     state: &AppState,
