@@ -215,12 +215,17 @@ async fn ask_stop(
 
 /// Before admission: a sleeping or unprovisioned environment records one durable
 /// wake request and the delivery waits without spending its retry budget.
+///
+/// The caller keeps the row locked while it sends. `FOR NO KEY UPDATE` holds back every
+/// stop, wake and claim as `FOR UPDATE` would, but not the foreign key check of a record
+/// that names this thread: the sandbox reports coding, validation and checkpoints while a
+/// message is sent, some with the organization row held that the send itself needs.
 pub(crate) async fn admission_ready(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     thread: Uuid,
 ) -> AppResult<bool> {
     let row: Option<(String, bool)> = sqlx::query_as(
-        "SELECT e.phase,p.archived_at IS NOT NULL FROM team_delivery_environments e JOIN team_work w ON w.thread_id=e.thread_id JOIN projects p ON p.id=w.project_id WHERE e.thread_id=$1 FOR UPDATE OF e",
+        "SELECT e.phase,p.archived_at IS NOT NULL FROM team_delivery_environments e JOIN team_work w ON w.thread_id=e.thread_id JOIN projects p ON p.id=w.project_id WHERE e.thread_id=$1 FOR NO KEY UPDATE OF e",
     )
     .bind(thread)
     .fetch_optional(&mut **tx)
