@@ -1347,6 +1347,17 @@ pub(crate) async fn record(
     }
     let pending_stale_before = chrono::Utc::now().timestamp() - PENDING_STALE_SECS;
     for (kind, target, open, only_change) in closing {
+        // A merge ends a delivery's question; it was not approved, so its card says it is closed.
+        let outcome = if kind == "thread_question" && merged {
+            let mut closed = outcome.clone();
+            if let Some(fields) = closed.as_object_mut() {
+                fields.remove("answer");
+            }
+            closed["note"] = json!("No longer open.");
+            closed
+        } else {
+            outcome.clone()
+        };
         // Leave an open prompt alone while a non-stale Slack click is in flight (for example,
         // while Chief's workspace is cold-starting) so a concurrent sweep cannot flip the card
         // to "Answered in Hamster" before the click settles or fails.
