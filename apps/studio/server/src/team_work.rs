@@ -6448,6 +6448,8 @@ mod agent_ask_tests;
 #[cfg(test)]
 mod browser_message_tests;
 #[cfg(test)]
+mod comment_across_projects_tests;
+#[cfg(test)]
 mod continuation_link_tests;
 #[cfg(test)]
 mod contract_start_tests;
