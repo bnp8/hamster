@@ -1254,6 +1254,69 @@ async fn postgres_a_question_in_a_muted_channel_does_not_ask_for_a_reply() -> an
     .await
 }
 
+/// A mute that can't be read never holds a question back. It keeps its answer buttons and asks
+/// for no typed reply, because the thread may be muted.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_question_whose_mute_cannot_be_read_does_not_ask_for_a_reply()
+-> anyhow::Result<()> {
+    let (url, calls, _) = stub_slack().await;
+    // SAFETY: the database smokes run serially with their own Slack endpoint.
+    unsafe { std::env::set_var("STUDIO_SLACK_API_URL", &url) };
+    studio_db::test_util::isolated("question_mute_unread", |pool| async move {
+        let (mut install, mut origin) = origin_row(&pool).await?;
+        origin.respondents = vec!["UANA".into()];
+        crate::chat::channels::mute(&pool, install.id, "C1", None, None, "U9").await?;
+        sqlx::query("ALTER TABLE chat_mutes RENAME TO chat_mutes_unread")
+            .execute(&pool)
+            .await?;
+        let mut now = 0;
+        // An app too old for answer buttons asks with the plain prompt.
+        for app_version in [install.app_version, 0] {
+            install.app_version = app_version;
+            origin.muted = muted(&pool, &origin).await;
+            let data = json!({"title": "Add CSV export", "questions": [{"id": Uuid::new_v4(),
+                "question": "Which account?\n\nAnswers: Connected · Built-in"}]});
+            let key = crate::chat::worker::bridge_key("question", &data);
+            now += 1000;
+            calls.lock().unwrap().clear();
+            assert!(handle(&pool, &install, &origin, "question", &key, &data, now).await?);
+            let sent: Vec<(String, String, String)> = calls
+                .lock()
+                .unwrap()
+                .iter()
+                .flat_map(|(method, body)| {
+                    url::form_urlencoded::parse(body.as_bytes())
+                        .map(|(name, value)| {
+                            (method.clone(), name.into_owned(), value.into_owned())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let asked = &sent
+                .iter()
+                .find(|(method, name, value)| {
+                    method == "chat.postMessage"
+                        && name == "blocks"
+                        && value.contains("Which account?")
+                })
+                .expect("the question is posted")
+                .2;
+            assert!(asked.contains("<@UANA>"), "{asked}");
+            assert_eq!(
+                asked.contains("Write an answer"),
+                app_version != 0,
+                "{asked}"
+            );
+            for (_, name, value) in &sent {
+                assert!(!value.contains("eply in this thread"), "{name}: {value}");
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[test]
 fn waiting_on_a_person_offers_no_stop() {
     assert!(!review::has_controls("ready") && !review::has_controls("question"));
