@@ -120,9 +120,10 @@ Antigravity, Capy and OMP configuration.
 
 ## Reconnect
 
-An `unauthorized` or `forbidden` refusal on a call that worked before means the
-connection expired. Before that, the instance root says when it ends; on an instance
-that does not say, a recorded sign-in older than 30 days means the same.
+An `unauthorized` refusal on a call that worked before means the sign-in no longer works.
+Reconnect only if the developer still expects access, never to get around a permission or
+a removal. While connected, the instance root says when the sign-in ends; on an instance
+that does not say, one recorded more than 30 days ago has expired.
 
 - **Claude Code:** `/mcp`, choose the server, then **Re-authenticate** (or
   **Clear authentication** and **Authenticate**).
