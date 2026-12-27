@@ -97,8 +97,7 @@ export function WebSearchSettings() {
         if (!isError && data) {
           const now = savedSettings(data.entries);
           setStartedFrom(now);
-          const name = providers.find(item => item.id === now.provider)?.name ?? now.provider;
-          setError(`${now.serverUrl ? `${name} at ${now.serverUrl}` : name} was saved after you opened this page. Save again to replace it with yours.`);
+          setError(`These settings changed after you opened this page. The saved provider is now ${providers.find(item => item.id === now.provider)?.name ?? now.provider}. Save again to replace it with yours.`);
         }
       }
     } finally { setBusy(false); }
