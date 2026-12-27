@@ -6453,6 +6453,8 @@ pub mod oauth_vault;
 #[cfg(test)]
 mod owner_lapse_tests;
 #[cfg(test)]
+mod comment_across_projects_tests;
+#[cfg(test)]
 mod record_thread_tests;
 #[cfg(test)]
 mod send_lock_tests;
