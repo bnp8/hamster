@@ -1282,8 +1282,9 @@ def start_context(client, root, home, now, project_hook=False, fetch=fetch_manif
     if has_builtin_git(entry):
         lines += git_lines(url, now)
     lines.append(
-        "If a call is refused as unauthorized, the sign-in has expired: help the "
-        "developer reconnect, then continue."
+        "If a call is refused as unauthorized, the sign-in no longer works: tell the "
+        "developer, and help them reconnect only if they still expect access, never to "
+        "get around a permission or a removal."
     )
     if (workspace or why != "project") and repositories_stale(entry, now):
         lines.append(

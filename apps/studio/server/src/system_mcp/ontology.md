@@ -15,7 +15,7 @@ put the report text in the body (see `feedback`).
 
 - `read` gets a record or listing, including listings filtered with `q` such as `signals/traces`.
 - `search` finds by words or request. Both `read` and `search` leave records unchanged.
-- `create` adds a record, including a retry at `threads/<threadId>/deliveries/retries`.
+- `create` adds a record, including a retry at `threads/<threadId>/deliveries/<deliveryId>/retries`.
 - `update` changes an existing record, including `changes/<changeId>/approval` and
   `incidents/<incidentId>/closure`. End records with `cancellation`, `removal` or `revocation`.
   There is no `delete`.
@@ -33,8 +33,8 @@ put the report text in the body (see `feedback`).
   ID you make up for that one change, 1 to 128 letters, digits, `.`, `:`, `_` or `-`. After an
   uncertain result, call again with the **same** path, key and body: the change applies at
   most once. A new key is a new change; the same key with a different body is a `conflict`.
-  A change whose path shows no key is safe to repeat as it is: the same call again has no
-  further effect.
+  For a change without a key, follow its `recovery`; don't assume it is safe to repeat.
+  Repeating a test alert can send another.
 - Results are JSON. A refusal is `{error:{code, status, message, retryable, recovery}}`:
   follow `recovery`. A wrong path or verb also returns `allow` (the verbs that path takes)
   and `ontology` (the part of this file that applies).
@@ -732,7 +732,7 @@ needs their manage access.
 | Verb | Path | Body | What it does |
 |---|---|---|---|
 | read | `incidents[?status=open\|recovered\|closed]` | none | The project's incidents as `items`, each with `id`, `issue_id`, `kind`, `service`, `scope`, `environment`, `status`, `opened_at`, `last_failure_at`, `recovered_at`, `closed_at` and `closure_reason`. |
-| read | `incidents/<incidentId>` | none | One `incident`, and its `work`: the `thread_id` of the later analysis thread, if any, the `releases` verified for that thread in the incident's environment, `analysis_outcome` (`suggested`, `insufficient_evidence`, `failed`, or `unknown` when none is saved), and `analysis_summary` (the first paragraph of Chief's summary under a `suggested` or `insufficient_evidence` outcome, whether or not the incident has a thread). `shipping` is separate. `verified` names the thread recorded on an approved Our Git merge matching a source revision on the incident. `rationale` is that thread's brief, not proof of authorship, intent, or incident cause. Otherwise `shipping.status` is `unknown`. A nearby change or this analysis thread is not used in its place. `status` `unavailable` means release evidence could not be read just now. Joining a later incident does not rewrite the thread's opening text. |
+| read | `incidents/<incidentId>` | none | One `incident`, and its `work`: the `thread_id` of the later analysis thread, if any, the `releases` verified for that thread in the incident's environment, `analysis_outcome` (`suggested`, `insufficient_evidence`, `failed`, or `unknown` when none is saved), and `analysis_summary` (the first paragraph of Chief's summary under a `suggested` or `insufficient_evidence` outcome, whether or not the incident has a thread). `shipping` is separate. `verified` names the thread recorded on an approved Our Git merge matching a source revision on the incident. `rationale` is that thread's brief, not proof of authorship, intent, or incident cause. Otherwise `shipping.status` is `unknown`. A nearby change or this analysis thread is not used in its place. `work_state` is the state of that thread's delivery, and `fix_merge_commit` the commit its one merged change landed as. `no_start_reason` says why Start work started nothing: `capacity`, `permission`, `timed_out`, `no_repository`, or `blocked` when the person can't see which. `merge_verification_unavailable: true` means merge evidence could not be read just now. Beside `work`, `error_mute` is the mute on this error, or null when it isn't muted; with `error_mute_unavailable: true` it could not be checked. `status` `unavailable` means release evidence could not be read just now. Joining a later incident does not rewrite the thread's opening text. |
 | update | `incidents/<incidentId>/closure?key=<key>` | required: why the incident is closed, at most 2048 characters | Closes the incident as Close does in {productName}. A retry with the same key applies once. |
 
 ## memory
@@ -841,9 +841,9 @@ These settings follow their Settings page and its rules, so use them for these c
 - Project variables and secrets: the rows `settings/project/variables/<variableId>` (older: `read variables`, `update variables/<variableId>`, its `removal` and `update secrets/<secretId>/removal`). Creating a variable stays `create variables`.
 - Models: `settings/personal/inference/models` and `settings/instance/inference/models`, changes `inference/models/default` and `inference/models/reasoning`, and on the personal page `inference/models/coding-agent` (older: `read models`, `update models/defaults/<job>` and its `removal`). A connection's catalog stays `read models/connections/<connectionId>/catalog`.
 - People: `settings/organization/people` lists members, their roles and pending invitations, with changes `people/suspend`, `people/restore`, `people/set-workspace-role`, `people/reset-workspace-role`, `people/set-project-role` and `people/remove-project-role` (older: `read members`, `members/<memberId>/suspension`, `/restoration`, and `grants` across this instance). The page needs a connection that covers every project; a connection limited to some projects reads `settings/project/access` for a project's people and access, or `read members`.
-- Groups: `settings/organization/groups`, changes `groups/add-member` and `groups/remove-member` (older: `members/<memberId>/groups`). Those two changes also need a connection that covers every project.
-- Projects: `settings/organization/projects` lists the projects, with change `projects/rename`. Send the project's `version` from that read as `expectedVersion`; if someone changed the project since, the rename is refused, so read it again. The project's links and paths stay the same. The answer's `receipt` has `previousName` and `name`, and its `url` opens the project's Settings: give the person all three. `projects/archive` hides a live project and stops its running work; its threads, knowledge and links stay, and `projects/restore` brings it back. Confirm an archive with the person first. The only live project can't be archived, and neither can the project this connection signs in through: the person does that on the page. There is no way to delete a project. These changes need a connection that covers every project.
-- Project access: `settings/project/access`, changes `access/share` and `access/revoke` (older: `create grants` and `update grants/<grantId>/removal` on a project).
+- Groups: `settings/organization/groups`, changes `groups/add`, `groups/add-member` and `groups/remove-member` (older: `members/<memberId>/groups`). Those changes also need a connection that covers every project.
+- Projects: `settings/organization/projects` lists the projects, with change `projects/rename`. Send the project's `version` from that read as `expectedVersion`; if someone changed the project since, the rename is refused, so read it again. The project's links and paths stay the same. The answer's `receipt` has `previousName` and `name`, and its `url` opens the project's Settings: give the person all three. `projects/archive` hides a live project and stops its running work; its threads, knowledge and links stay, and `projects/restore` brings it back. Confirm an archive with the person first. The only live project can't be archived, and neither can the project this connection signs in through: the person does that on the page. There is no way to delete a project. `projects/connect` connects a repository to a project that has none. These changes need a connection that covers every project.
+- Project access: `settings/project/access`, changes `access/share`, `access/revoke`, `access/inheritance` (whether it inherits access from its parent) and `access/move` (to another parent) (older: `create grants` and `update grants/<grantId>/removal` on a project).
 
 ## variables
 
@@ -1319,13 +1319,14 @@ that turn and wait for the person's answer before introducing code setup or loca
 | `not_found` | No such path, or nothing at that ID that you can see | Use an ID from a result; only this project's items are visible. |
 | `method_not_allowed` | That verb doesn't exist on that path, or the call moved to another verb | Use a verb from `allow`, as `recovery` says. |
 | `invalid_input` | A missing body or key, a malformed ID, or an unknown query name | Fix what `message` names. |
-| `conflict` | The key was used for a different change, or the thing changed | Read it again, then retry with fresh input or a new key. |
+| `conflict` | The key was used for a different change, or the current state doesn't allow this request | Follow `recovery`. |
 | `gone` | The conversation has ended | Start a new ask with a new key. |
 | `not_configured` | An operator has to install or configure something on this installation | Do not retry. Tell the person once, and continue the setup that remains. |
 | `workspace_start_failed` | Chief's workspace could not start; this synchronous request was not queued | Do not retry the call. Tell the person what it says: an operator must restore it, or they can ask again. |
 | `rate_limited` | Too many `create feedback/hamster` reports of one kind in the last hour | For your own tool trouble, carry on without sending more for now; for the person's words, tell them it was not recorded and they can send it again later. |
-| `forbidden` / `unauthorized` | Not yours to do, or the sign-in expired | Sign in again. This connection reaches only the projects `read projects` lists. A connection lasts 30 days and does not renew; `read /` gives `connection.expiresAt`. |
-| `unavailable` / `internal` | {productName} couldn't complete the call | Retry with the same path, key and body. |
+| `forbidden` | Not yours to do | Follow `recovery`, not a new sign-in. This connection reaches only the projects `read projects` lists. |
+| `unauthorized` | The sign-in no longer works | Connect again only if the person still expects access, never to get around a permission or a removal. |
+| `unavailable` / `internal` | {productName} couldn't complete the call | Follow `recovery`. |
 
 
 An accepted decision can replace specific passages in an earlier accepted record. Include each target in `supabuild.replaces_passages` as `{document, before, after}`. Give its stable document ID, quote the unique old passage verbatim and include the replacement verbatim in the new decision body. When enabled, knowledge dreaming applies the authorized change after acceptance and preserves the other clauses.
