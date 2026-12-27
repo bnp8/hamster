@@ -94,8 +94,8 @@ struct Extra {
     link: Option<ChangedLink>,
 }
 
-/// Reads a link from Studio's origin, the route's own answer and the page's entry as it reads now.
-type ChangedLink = fn(&str, &Value, &Value) -> Option<String>;
+/// Reads a link from Studio's origin, the organization and the route's own answer.
+type ChangedLink = fn(&str, Uuid, &Value) -> Option<String>;
 
 impl Extra {
     const NONE: Self = Self {
@@ -434,10 +434,12 @@ const PROJECT_WRITES: &[Write] = &[
         offered: |read| !ids_in(read, "projects").is_empty(),
         extra: Extra {
             receipt: &["previousName", "name"],
-            link: Some(|origin, renamed, entry| {
+            link: Some(|origin, organization, renamed| {
                 // Settings opens no page of an archived project; this page lists it.
-                if archived_projects(&entry["value"]).contains(&renamed["id"]) {
-                    return entry["url"].as_str().map(str::to_owned);
+                if renamed["archived"] == true {
+                    return Some(
+                        SettingsPage::OrganizationProjects.organization_url(origin, organization),
+                    );
                 }
                 let project = renamed["id"].as_str()?.parse().ok()?;
                 Some(ProjectSettingsPage::Source.url(origin, project))
@@ -3591,7 +3593,7 @@ async fn send(
     if let Some(url) = write
         .extra
         .link
-        .and_then(|link| link(state.config.origin(), &answered, &entry))
+        .and_then(|link| link(state.config.origin(), grant.org_id, &answered))
     {
         changed["url"] = url.into();
     }

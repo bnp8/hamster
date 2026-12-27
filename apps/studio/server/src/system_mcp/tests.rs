@@ -7571,6 +7571,21 @@ async fn postgres_a_project_rename_keeps_its_slug_and_refuses_taken_names() -> a
         // Creating by a name in other letters returns the project that has it, as it is named.
         let existing = agent.call("create", "source/project", Some("AGENT NAME")).await?;
         assert_eq!((&existing["created"], &existing["name"], &existing["id"]), (&json!(false), &json!("Agent name"), &json!(project)), "{existing}");
+
+        // The link holds when the page can't be read again after the rename: first a project the
+        // connection doesn't cover is restored meanwhile, then the person loses access.
+        sqlx::raw_sql(&format!("CREATE FUNCTION close_projects() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+            IF NEW.name='Closed' THEN UPDATE projects SET archived_at=NULL WHERE name='Taken';
+            ELSE DELETE FROM authz_grants WHERE subject_id='{}'; END IF; RETURN NULL; END $$;
+            CREATE TRIGGER close_projects AFTER UPDATE OF name ON projects FOR EACH ROW EXECUTE FUNCTION close_projects()", owner.actor_id)).execute(&pool).await?;
+        for (name, reason) in [("Closed", true), ("Unreadable", false)] {
+            sqlx::query("UPDATE projects SET archived_at=now() WHERE name='Taken'").execute(&pool).await?;
+            let version: i64 = sqlx::query_scalar("SELECT version FROM resources WHERE id=$1::uuid").bind(archived["id"].as_str()).fetch_one(&pool).await?;
+            let renamed = agent.call("update", RENAME, Some(&json!({"resource": archived["id"], "name": name, "expectedVersion": version}).to_string())).await?;
+            assert_eq!((&renamed["changed"], &renamed["answer"], renamed.get("reason").is_some()), (&json!(true), &json!(null), reason), "{renamed}");
+            assert_eq!(renamed["receipt"]["name"], name, "{renamed}");
+            assert!(renamed["url"].as_str().is_some_and(|url| url.ends_with(&format!("/#settings/projects?organization={}", owner.org_id))), "{renamed}");
+        }
         Ok(())
     }).await
 }
