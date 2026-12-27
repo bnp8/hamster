@@ -1148,6 +1148,7 @@ async fn execute_lifecycle(
         external,
         starter: row.get("starter"),
         respondents: Vec::new(),
+        muted: false,
         review: None,
         controls: None,
         sync_link,
