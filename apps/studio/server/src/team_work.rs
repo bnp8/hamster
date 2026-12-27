@@ -6433,6 +6433,8 @@ mod tests {
 #[cfg(test)]
 mod browser_message_tests;
 #[cfg(test)]
+mod comment_across_projects_tests;
+#[cfg(test)]
 mod continuation_link_tests;
 #[cfg(test)]
 mod contract_start_tests;
@@ -6452,8 +6454,6 @@ pub mod minion;
 pub mod oauth_vault;
 #[cfg(test)]
 mod owner_lapse_tests;
-#[cfg(test)]
-mod comment_across_projects_tests;
 #[cfg(test)]
 mod record_thread_tests;
 #[cfg(test)]
