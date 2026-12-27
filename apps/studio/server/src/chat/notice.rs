@@ -117,8 +117,12 @@ fn heading(data: &Value) -> &str {
 }
 
 /// The plain text a notification and a client without cards show: what happened, no link.
-pub(crate) fn fallback(change: &str, data: &Value) -> String {
-    let (_, _, line) = stage(change, data);
+pub(crate) fn fallback(change: &str, data: &Value, muted: bool) -> String {
+    let line = match stage(change, data).2 {
+        // A reply typed under a mute is dropped, so it isn't asked for.
+        _ if muted && change == "question" => "the delivery has a question for you.",
+        line => line,
+    };
     cut(&format!("{}: {line}", heading(data)), 300)
 }
 
@@ -523,6 +527,7 @@ async fn show_in_origins(
             continue;
         };
         if change == "question" {
+            origin.muted = muted(&state.pool, &origin).await;
             // A name that cannot be read never holds the question back: it is asked unnamed.
             origin.respondents = respondents(&state.pool, origin.install, data)
                 .await
@@ -647,11 +652,23 @@ async fn origins(
             external: row.get("external"),
             starter: row.get("starter"),
             respondents: Vec::new(),
+            muted: false,
             review: None,
             controls: None,
             sync_link: None,
         })
         .collect())
+}
+
+/// Whether a mute covers this thread, or may: one that can't be read counts as a mute, so the
+/// question still goes out but asks for no typed reply.
+async fn muted(pool: &sqlx::PgPool, origin: &Origin) -> bool {
+    super::channels::muted(pool, origin.install, &origin.conversation, &origin.thread)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "question posted without knowing whether its thread is muted");
+            true
+        })
 }
 
 /// One chat thread that started a delivery.
@@ -665,6 +682,9 @@ struct Origin {
     /// The chat users the delivery's questions wait on, for the members who linked this app:
     /// the question names them, so it reaches them in the conversation it is asked in.
     respondents: Vec<String>,
+    /// The channel or thread is muted, or its mute can't be read: a reply typed there could be
+    /// dropped and never answer.
+    muted: bool,
     review: Option<review::Review>,
     controls: Option<review::Controls>,
     sync_link: Option<super::thread_list::SyncThreadLink>,
@@ -843,7 +863,7 @@ async fn show(
         content.push_str(" — ");
         content.push_str(&review_ask::waiting_line(provider, user));
     }
-    let text = fallback(change, data);
+    let text = fallback(change, data, origin.muted);
     card.review = origin.review.as_ref().map(|review| {
         if reviewer.is_none() {
             review.render(&mut live, install);
@@ -913,7 +933,7 @@ async fn show(
     if change == "question" {
         let respondents = &origin.respondents;
         let notification = asked::notification(provider, data, respondents);
-        match asked::message(install, data, respondents) {
+        match asked::message(install, data, respondents, origin.muted) {
             Some((message, closed)) => {
                 // A new message alerts the people it names; an edit would be silent.
                 let ts = provider
@@ -933,6 +953,10 @@ async fn show(
             }
             None => {
                 let mut prompt = question_prompt(provider, data);
+                if origin.muted {
+                    // Only the question: a reply here could be dropped.
+                    prompt.children.truncate(1);
+                }
                 address(provider, respondents, &mut prompt);
                 provider
                     .post_card(
