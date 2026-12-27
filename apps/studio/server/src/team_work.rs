@@ -6393,6 +6393,8 @@ mod tests {
 }
 
 #[cfg(test)]
+mod agent_ask_tests;
+#[cfg(test)]
 mod browser_message_tests;
 #[cfg(test)]
 mod continuation_link_tests;
