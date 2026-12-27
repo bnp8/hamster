@@ -1360,10 +1360,10 @@ const KEY_RECOVERY: &str = "Add ?key= with a stable ID you make up for this one 
 /// The next step when the person's access does not allow a call, or the item is in another
 /// project. The connection still works (an ended one is `unauthorized`), so signing in again
 /// changes nothing.
-const NOT_ALLOWED_RECOVERY: &str = "Nothing changed, and signing in again doesn't change this. Do what the message says if it names a step. If the item is in another project (read projects), call it there. Otherwise the person's access doesn't allow this: tell them, and offer to ask a project admin (access.admins in read /) after their yes.";
+const NOT_ALLOWED_RECOVERY: &str = "Nothing changed, and signing in again doesn't change this. Do what the message says if it names a step. If the item is in another project (read projects), call it there. Otherwise the person's access doesn't allow this: tell them, and offer to ask an admin in access.ask.to (read /) after their yes; without access.ask, don't offer to message anyone.";
 /// A thread message refused under the member's role on the thread. `read threads/<threadId>`
 /// gives `yourAccess`, so a client can tell before it writes.
-pub(crate) const THREAD_MESSAGE_RECOVERY: &str = "The person's role on this thread does not allow a message: commenting on or steering a thread needs the comment permission, which Read only, Contributor and Admin access include. Do not retry. Tell the person they cannot comment here and that Read only access or higher can, and offer to ask a project admin (access.admins in read /) for it after their yes. Nothing changed.";
+pub(crate) const THREAD_MESSAGE_RECOVERY: &str = "The person's role on this thread does not allow a message: commenting on or steering a thread needs the comment permission, which Read only, Contributor and Admin access include. Do not retry. Tell the person they cannot comment here and that Read only access or higher can, and offer to ask an admin in access.ask.to (read /) for it after their yes; without access.ask, don't offer to message anyone. Nothing changed.";
 /// What a queued Discovery ask reports when its connection lost its authority before the ask
 /// was sent.
 pub(crate) const FORBIDDEN_RECOVERY: &str = "This connector's sign-in does not allow this in its project. If your access just changed, reconnect the System connector; otherwise ask a project administrator.";

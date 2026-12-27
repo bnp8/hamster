@@ -3474,6 +3474,34 @@ fn refusal_recovery(call: &Call, error: AppError) -> String {
         .to_owned()
 }
 
+/// A refusal offers only admins a message can reach (`access.ask.to`), and nobody without
+/// `access.ask`. It can't tell who must act, so it doesn't say.
+fn names_reachable_admins(recovery: &str) {
+    assert!(
+        recovery.contains("an admin in access.ask.to (read /)")
+            && recovery.contains("without access.ask, don't offer to message anyone.")
+            && !recovery.contains("must do it")
+            && !recovery.contains("access.admins"),
+        "{recovery}"
+    );
+}
+
+#[test]
+fn a_refused_call_offers_only_admins_a_message_reaches() {
+    names_reachable_admins(&refusal_recovery(
+        &call(Verb::Read, "threads", None),
+        AppError::Forbidden,
+    ));
+}
+
+#[test]
+fn a_refused_thread_message_offers_only_admins_a_message_reaches() {
+    names_reachable_admins(&refusal_recovery(
+        &call(Verb::Message, &format!("threads/{T}?key=s-1"), Some("Go")),
+        AppError::Forbidden,
+    ));
+}
+
 /// A change the person has to make is not one to correct and send again.
 #[test]
 fn a_change_left_to_the_person_is_not_sent_again() {
