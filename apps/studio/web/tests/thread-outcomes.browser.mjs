@@ -137,6 +137,32 @@ try {
     assert.equal(await pinsLine.count(), 0, 'A good list read after the uncertain unpin clears the Pinned line');
     assert.equal(fixture.reads.list, listReads + 1, 'The line gets one list read; the list is not polled beside an open thread');
     console.log('PASS A1d uncertain (sidebar): the Pinned line shows with no toast; one list read clears it.');
+
+    // Two unpins overlap: the first one's line asks for a read, and the second one's line replaces it while that read is
+    // still out. The newer line gets a read of its own, and only one.
+    const answers = [];
+    await page.route(url => url.pathname === `/api/v1/threads/${threadId}/commands`, route => { answers.push(route); });
+    const unpin = pinned.getByRole('button', { name: `Unpin ${title}` });
+    await pinned.getByRole('button', { name: title, exact: true }).hover();
+    await unpin.click();
+    await until(() => answers.length === 1, 'The first unpin is sent');
+    await unpin.click();
+    await until(() => answers.length === 2, 'The second unpin is sent before the first is answered');
+    fixture.holdList();
+    const overlapReads = fixture.reads.list;
+    await answers[0].fulfill({ status: 503, json: { error: 'Studio is temporarily unavailable (503). Try again in a few minutes.' } });
+    await pinsLine.waitFor();
+    await until(() => fixture.reads.list === overlapReads + 1, 'The first line gets its read');
+    await answers[1].fulfill({ status: 504, json: { error: uncertain } });
+    const newerLine = pinned.getByRole('alert').filter({ hasText: uncertain });
+    await newerLine.waitFor();
+    await settle(page);
+    fixture.releaseList();
+    await newerLine.waitFor({ state: 'detached' });
+    const readsAfter = fixture.reads.detail;
+    await until(() => fixture.reads.detail >= readsAfter + 2, 'The open thread keeps being read', 15000);
+    assert.equal(fixture.reads.list, overlapReads + 2, 'Each line gets one list read, and no poll starts');
+    console.log('PASS A1d uncertain (overlap): a second unpin’s line does not stay when it replaces the first one’s during its read.');
     await page.context().close();
   }
 

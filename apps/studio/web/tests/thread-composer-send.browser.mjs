@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { createActivityFixture, evidenceThemes, settle as settleFrames, threadId, threadSnapshot, title, until } from './thread-activity-fixture.mjs';
 import { linkedAlertText, noToast, toastWith } from './toasts.mjs';
+import { AGENT_TAKES_TEXT_ONLY } from '../src/work-summary-text.mjs';
 
 // A discussion's composer sends optimistically: the message joins the list and the field empties at
 // the click, and the server's answer alone decides what happens next. The thread's own field posts
@@ -445,6 +446,44 @@ try {
   await form.locator('.composer-attachment[data-status="error"]').getByRole('button', { name: /^Remove / }).click();
   assert.equal(await sendButton.isEnabled(), true, 'Send is offered once the extra file is removed');
   await read(snapshot({}, settled));
+
+  // A release's conversation is about the thread itself, so its messages reach the delivery agent
+  // while that agent takes messages. It takes text only: the composer offers no files then.
+  const released = (options = {}) => ({ ...snapshot(options, settled), revision: 1 });
+  fixture.setList([{ ...listRow, version: ++version, revision: 1 }]);
+  // The list names the release's conversation, so its tab opens it only once the page has read the list.
+  const listRead = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/threads');
+  await mount(released(), { own: true });
+  await listRead;
+  await settle();
+  await page.getByRole('tab', { name: 'Release', exact: true }).click();
+  await input.waitFor();
+  assert.equal(await form.locator('input[type="file"]').count(), 0, 'No file input while the delivery agent takes the message');
+  // Files attached while the message went to Chief (here, with no work) stay when the work takes
+  // messages again: nothing is sent, the reason shows, and the person can remove them.
+  await read(released({ delegated: false }));
+  await form.locator('input[type="file"]').setInputFiles({ name: 'screenshot.txt', mimeType: 'text/plain', buffer: Buffer.from('Screenshot') });
+  const screenshot = form.locator('.composer-attachment[data-status="ready"]').filter({ hasText: 'screenshot.txt' });
+  await screenshot.waitFor();
+  const withScreenshot = 'See the screenshot';
+  await input.fill(withScreenshot);
+  await read(released());
+  await noCommandsDuring(() => input.press('Enter'), 'A message with files is not sent to the delivery agent');
+  await composerError.filter({ hasText: AGENT_TAKES_TEXT_ONLY }).waitFor();
+  assert.equal(await input.inputValue(), withScreenshot, 'The text stays in the field');
+  assert.equal(await screenshot.count(), 1, 'The file stays in the field');
+  assert.equal(await rows(withScreenshot).count(), 0, 'Nothing was posted');
+  await form.getByRole('button', { name: /Remove screenshot\.txt/ }).click();
+  // Without the files the same message goes, about the thread itself.
+  fixture.command(released());
+  const beforeText = fixture.commands.length;
+  await input.press('Enter');
+  await until(() => fixture.commands.length === beforeText + 1, 'The message goes once the files are removed');
+  assert.equal(fixture.commands.at(-1).action, 'message');
+  assert.equal(fixture.commands.at(-1).payload.text, withScreenshot);
+  assert.equal(fixture.commands.at(-1).payload.attachmentIds, undefined, 'No file goes with it');
+  await answered();
+  fixture.setList([listRow]);
 
   // Orderings. Each case opens its own tab (so its own sessionStorage), where every read of the
   // thread and every command is held until the case answers it, in the order and with the body the

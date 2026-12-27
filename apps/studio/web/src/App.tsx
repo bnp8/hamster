@@ -341,8 +341,10 @@ function WorkspaceApp() {
   };
   const threadListActive=threadsActive&&!selected;
   const summariesActive=threadListActive||(chiefActive&&chiefThreadScope===pageContext);
-  // With nothing else reading the list, an uncertain pin gets one read of its own, so its line does not outlast the doubt.
-  const settlePins=!summariesActive&&uncertain.lines.some(line=>line.scope.kind==="pins"&&line.after!==null);
+  // With nothing else reading the list, an uncertain pin gets one read of its own, so its line does not outlast the doubt. It is
+  // the newest line's `after`: a line that replaces another one during its read gets the next read.
+  const pinsAfter=summariesActive?[]:uncertain.lines.flatMap(line=>line.scope.kind==="pins"&&line.after!==null?[line.after]:[]);
+  const settlePins=pinsAfter.length?Math.max(...pinsAfter):null;
   const pageRoutes = useRef({ context: pageContext, Knowledge: hashUrl("#knowledge"), Signals: hashUrl("#signals"), Releases: hashUrl("#releases") });
   if (pageRoutes.current.context !== pageContext) {
     pageRoutes.current = { context: pageContext, Knowledge: hashUrl("#knowledge"), Signals: hashUrl("#signals"), Releases: hashUrl("#releases") };
@@ -408,7 +410,7 @@ function WorkspaceApp() {
   },[listAttempt]);
   useEffect(()=>{
     // Chief consumes live summaries only while structured child references are visible.
-    if(!orgId||(!summariesActive&&!settlePins&&loadedRef.current))return;
+    if(!orgId||(!summariesActive&&settlePins===null&&loadedRef.current))return;
     return pollActivity({
       live:summariesActive,
       generation:signal=>{
