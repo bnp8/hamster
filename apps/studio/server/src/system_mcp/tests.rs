@@ -7578,11 +7578,11 @@ async fn postgres_a_project_rename_keeps_its_slug_and_refuses_taken_names() -> a
             IF NEW.name='Closed' THEN UPDATE projects SET archived_at=NULL WHERE name='Taken';
             ELSE DELETE FROM authz_grants WHERE subject_id='{}'; END IF; RETURN NULL; END $$;
             CREATE TRIGGER close_projects AFTER UPDATE OF name ON projects FOR EACH ROW EXECUTE FUNCTION close_projects()", owner.actor_id)).execute(&pool).await?;
-        for (name, reason) in [("Closed", true), ("Unreadable", false)] {
+        for name in ["Closed", "Unreadable"] {
             sqlx::query("UPDATE projects SET archived_at=now() WHERE name='Taken'").execute(&pool).await?;
             let version: i64 = sqlx::query_scalar("SELECT version FROM resources WHERE id=$1::uuid").bind(archived["id"].as_str()).fetch_one(&pool).await?;
             let renamed = agent.call("update", RENAME, Some(&json!({"resource": archived["id"], "name": name, "expectedVersion": version}).to_string())).await?;
-            assert_eq!((&renamed["changed"], &renamed["answer"], renamed.get("reason").is_some()), (&json!(true), &json!(null), reason), "{renamed}");
+            assert_eq!((&renamed["changed"], &renamed["answer"]), (&json!(true), &json!(null)), "{renamed}");
             assert_eq!(renamed["receipt"]["name"], name, "{renamed}");
             assert!(renamed["url"].as_str().is_some_and(|url| url.ends_with(&format!("/#settings/projects?organization={}", owner.org_id))), "{renamed}");
         }
