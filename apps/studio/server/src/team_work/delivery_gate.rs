@@ -309,15 +309,18 @@ fn prompt(member: Option<&str>, title: &str, message: &str, offered: Option<&str
     )
 }
 
-/// The member's newest own message: one they typed, or their own MCP client's ask in the
-/// Discovery conversation they started (the rule `presentation::inputs` uses). A forwarded,
-/// relayed or agent turn never counts. Its operation id and its text.
+/// The one rule for the member's own message `b`: one they typed, or their own MCP client's ask
+/// in the Discovery conversation they started (the rule `presentation::inputs` uses). A
+/// forwarded, relayed or agent turn never counts. [`member_words`] and [`from_agent`] share it.
+const OWN_MESSAGE: &str = "(b.request->>'sourceKind'='human' OR (b.request->>'sourceKind'='external_agent' AND EXISTS(SELECT 1 FROM agent_conversations c WHERE c.id=b.resource_id AND c.org_id=b.org_id AND c.creator_id=b.actor_id AND c.creation_operation LIKE 'mcp-invocation-%'))) AND COALESCE(b.request->'provenance','null'::jsonb)='null'::jsonb";
+
+/// The member's newest own message ([`OWN_MESSAGE`]): its operation id and its text.
 pub(crate) async fn member_words(
     state: &AppState,
     context: &ExecutionContext,
 ) -> Option<(String, String)> {
     let conversation = context.conversation_id?;
-    sqlx::query_as("SELECT b.operation_id,b.request->>'text' FROM backend_operations b WHERE b.org_id=$1 AND b.resource_id=$2 AND b.actor_id=$3 AND b.action='agent_message' AND b.state IN('pending','dispatching','complete') AND b.request->>'text' IS NOT NULL AND (b.request->>'sourceKind'='human' OR (b.request->>'sourceKind'='external_agent' AND EXISTS(SELECT 1 FROM agent_conversations c WHERE c.id=b.resource_id AND c.org_id=b.org_id AND c.creator_id=b.actor_id AND c.creation_operation LIKE 'mcp-invocation-%'))) AND COALESCE(b.request->'provenance','null'::jsonb)='null'::jsonb ORDER BY b.created_at DESC,b.updated_at DESC,b.operation_id DESC LIMIT 1")
+    sqlx::query_as(&format!("SELECT b.operation_id,b.request->>'text' FROM backend_operations b WHERE b.org_id=$1 AND b.resource_id=$2 AND b.actor_id=$3 AND b.action='agent_message' AND b.state IN('pending','dispatching','complete') AND b.request->>'text' IS NOT NULL AND {OWN_MESSAGE} ORDER BY b.created_at DESC,b.updated_at DESC,b.operation_id DESC LIMIT 1"))
         .bind(context.organization_id)
         .bind(conversation)
         .bind(context.actor_id)
@@ -328,16 +331,17 @@ pub(crate) async fn member_words(
         .flatten()
 }
 
-/// Whether the member's newest message in this chat came from their own agent over MCP, not typed
-/// by them. Slack and Teams asks are `external_agent` messages in the same kind of conversation;
-/// theirs name the place they were typed in (`chat`). An agent's follow-up in a conversation
-/// from a Slack thread is marked `hamster` and stays the agent's. A message whose send got no
-/// answer counts: it may be the one Chief is answering.
+/// Whether the member's newest message in this chat is their own ([`OWN_MESSAGE`]) and came from
+/// their agent over MCP, not typed by them. Slack and Teams asks are `external_agent` messages in
+/// the same kind of conversation; theirs carry `chat`, with the place they were typed in. An
+/// agent's follow-up in a conversation from a Slack thread is marked `hamster` and stays the
+/// agent's; `chat` without a place is a chat app's message that lost it, so the model decides. A
+/// message whose send got no answer counts: it may be the one Chief is answering.
 pub(crate) async fn from_agent(state: &AppState, context: &ExecutionContext) -> AppResult<bool> {
     let Some(conversation) = context.conversation_id else {
         return Ok(false);
     };
-    let agent: Option<bool> = sqlx::query_scalar("SELECT COALESCE(b.request->>'sourceKind'='external_agent',false) AND COALESCE(b.request->'chat'->>'place','hamster')='hamster' FROM backend_operations b WHERE b.org_id=$1 AND b.resource_id=$2 AND b.actor_id=$3 AND b.action='agent_message' AND (b.state<>'rejected' OR b.result->>'reason'='unconfirmed') ORDER BY b.created_at DESC,b.updated_at DESC,b.operation_id DESC LIMIT 1")
+    let agent: Option<bool> = sqlx::query_scalar(&format!("SELECT COALESCE(b.request->>'sourceKind'='external_agent' AND (NOT b.request ? 'chat' OR b.request->'chat'->>'place'='hamster') AND {OWN_MESSAGE},false) FROM backend_operations b WHERE b.org_id=$1 AND b.resource_id=$2 AND b.actor_id=$3 AND b.action='agent_message' AND (b.state<>'rejected' OR b.result->>'reason'='unconfirmed') ORDER BY b.created_at DESC,b.updated_at DESC,b.operation_id DESC LIMIT 1"))
         .bind(context.organization_id)
         .bind(conversation)
         .bind(context.actor_id)
