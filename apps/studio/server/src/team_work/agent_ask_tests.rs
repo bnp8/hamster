@@ -238,3 +238,73 @@ async fn starts(
     assert_eq!(calls.load(Ordering::SeqCst), before + 1);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; run alone"]
+async fn postgres_the_only_repository_starts_a_vague_agent_ask() -> anyhow::Result<()> {
+    let url = std::env::var("TEST_DATABASE_URL")?;
+    studio_db::test_util::isolated("only_repository", move |pool| only(pool, url)).await
+}
+
+/// The model scores the project check 0.5 throughout. With one repository in all the member's
+/// projects the work starts there; a no is still a record, and a second repository, in reach or
+/// not, still holds the ask.
+async fn only(pool: PgPool, url: String) -> anyhow::Result<()> {
+    let (_, server) = broker(false).await?;
+    let (state, chief, _platform, system) = fixture(&pool, url).await?;
+    let vague = |start: Option<bool>| {
+        let mut call = call(start);
+        call["message"] = json!("The footer overlaps the page. [vague]");
+        call
+    };
+    let text = "Fix the footer.";
+
+    // Four repositories: held, as before.
+    let several = agent_chat(&pool, &state, &chief, "several", text).await?;
+    let held = delegate(&state, &several, &vague(None)).await?;
+    assert_eq!(held["delivery"]["reason"], "project_unsure", "{held}");
+
+    sqlx::query("DELETE FROM our_git_repositories WHERE full_name<>'gethamster/oss-system'")
+        .execute(&pool)
+        .await?;
+    let record = agent_chat(&pool, &state, &chief, "record", text).await?;
+    let held = delegate(&state, &record, &vague(Some(false))).await?;
+    assert_held(&held);
+    assert_eq!(held["project"]["id"], json!(system), "{held}");
+    let one = agent_chat(&pool, &state, &chief, "one", text).await?;
+    let started = delegate(&state, &one, &vague(None)).await?;
+    assert_eq!(started["delivery"]["started"], true, "{started}");
+    assert_eq!(started["project"]["id"], json!(system), "{started}");
+
+    // A repository in a project the agent's connection does not cover may be the one meant.
+    let other = Uuid::new_v4();
+    sqlx::query("INSERT INTO projects(id,org_id,name,slug) VALUES($1,$2,'Mobile','mobile')")
+        .bind(other)
+        .bind(chief.context.organization_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO resources(id,org_id,project_id,parent_id,kind,creator_id) VALUES($1,$2,$1,$2,'project',$3)")
+        .bind(other)
+        .bind(chief.context.organization_id)
+        .bind(chief.context.actor_id)
+        .execute(&pool)
+        .await?;
+    let source = Uuid::new_v4();
+    sqlx::query("INSERT INTO provider_connections(id,tenant_id,library_id,method,slot,scope,org_id,label,provider_name,profile_name,state,public_config) VALUES($1,'routing-test','our-git','token',$2,'organization',$3,'Our Git',$2,'default','active','{\"remote\":\"http://127.0.0.1:1/fixture.git\"}')")
+        .bind(source)
+        .bind(format!("source-{source}"))
+        .bind(chief.context.organization_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO our_git_repositories(id,project_id,full_name,base_branch,selected) VALUES($1,$2,'gethamster/mobile','main',true)")
+        .bind(source)
+        .bind(other)
+        .execute(&pool)
+        .await?;
+    let hidden = agent_chat(&pool, &state, &chief, "hidden", text).await?;
+    let held = delegate(&state, &hidden, &vague(None)).await?;
+    assert_eq!(held["delivery"]["started"], false, "{held}");
+    assert_eq!(held["delivery"]["reason"], "project_unsure", "{held}");
+    server.abort();
+    Ok(())
+}
