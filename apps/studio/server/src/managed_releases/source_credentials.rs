@@ -2,7 +2,7 @@
 use super::*;
 use axum::http::{HeaderMap, header};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use subtle::ConstantTimeEq;
 
 #[derive(Deserialize)]
@@ -93,10 +93,10 @@ pub(super) async fn lease(
 #[derive(sqlx::FromRow)]
 pub(crate) struct ServiceScope {
     pub(crate) project: Uuid,
-    pub(super) org: Uuid,
-    pub(super) credentials_project: Uuid,
+    pub(crate) org: Uuid,
+    pub(crate) credentials_project: Uuid,
     pub(super) repository_id: Option<String>,
-    pub(super) preparation: bool,
+    pub(crate) preparation: bool,
 }
 
 pub(super) async fn authorize_service(
@@ -115,23 +115,14 @@ pub(crate) async fn authorize_source_service(
     headers: &HeaderMap,
     preparation: bool,
 ) -> AppResult<ServiceScope> {
-    let mapped: Option<ServiceScope> = sqlx::query_as("SELECT owner.id AS project,owner.org_id AS org,s.credentials_project_id AS credentials_project,s.repository_id,false AS preparation FROM source_release_scopes s JOIN projects owner ON owner.id=s.project_id AND owner.archived_at IS NULL JOIN projects credentials ON credentials.id=s.credentials_project_id AND credentials.org_id=owner.org_id WHERE s.backend_tenant_id=$1 AND s.backend_project_id=$2")
-        .bind(tenant).bind(backend).fetch_optional(&state.pool).await?;
-    let mut scope = if let Some(scope) = mapped {
-        scope
-    } else {
-        let rows: Vec<ServiceScope> = sqlx::query_as("SELECT id AS project,org_id AS org,id AS credentials_project,NULL::text AS repository_id,false AS preparation FROM projects WHERE archived_at IS NULL AND ((backend_tenant_id=$1 AND backend_project_id=$2) OR (org_id::text=$1 AND id::text=$2 AND backend_project_id IS NULL)) LIMIT 2")
-            .bind(tenant).bind(backend).fetch_all(&state.pool).await?;
-        let [scope] = <[ServiceScope; 1]>::try_from(rows).map_err(|_| AppError::Unauthorized)?;
-        scope
-    };
+    let mut scope = service_scope(&mut *state.pool.acquire().await?, tenant, backend).await?;
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or(AppError::Unauthorized)?;
     let equal = |expected: &str| {
-        bool::from(Sha256::digest(supplied.as_bytes()).ct_eq(&Sha256::digest(expected.as_bytes())))
+        bool::from(Sha384::digest(supplied.as_bytes()).ct_eq(&Sha384::digest(expected.as_bytes())))
     };
     if preparation && client::preparation_token().as_deref().is_some_and(equal) {
         scope.preparation = true;
@@ -146,6 +137,24 @@ pub(crate) async fn authorize_source_service(
     Ok(scope)
 }
 
+/// The Studio project a Releases scope names. It checks no credential.
+pub(crate) async fn service_scope(
+    db: &mut sqlx::PgConnection,
+    tenant: &str,
+    backend: &str,
+) -> AppResult<ServiceScope> {
+    let mapped: Option<ServiceScope> = sqlx::query_as("SELECT owner.id AS project,owner.org_id AS org,s.credentials_project_id AS credentials_project,s.repository_id,false AS preparation FROM source_release_scopes s JOIN projects owner ON owner.id=s.project_id AND owner.archived_at IS NULL JOIN projects credentials ON credentials.id=s.credentials_project_id AND credentials.org_id=owner.org_id WHERE s.backend_tenant_id=$1 AND s.backend_project_id=$2")
+        .bind(tenant).bind(backend).fetch_optional(&mut *db).await?;
+    if let Some(scope) = mapped {
+        Ok(scope)
+    } else {
+        let rows: Vec<ServiceScope> = sqlx::query_as("SELECT id AS project,org_id AS org,id AS credentials_project,NULL::text AS repository_id,false AS preparation FROM projects WHERE archived_at IS NULL AND ((backend_tenant_id=$1 AND backend_project_id=$2) OR (org_id::text=$1 AND id::text=$2 AND backend_project_id IS NULL)) LIMIT 2")
+            .bind(tenant).bind(backend).fetch_all(&mut *db).await?;
+        let [scope] = <[ServiceScope; 1]>::try_from(rows).map_err(|_| AppError::Unauthorized)?;
+        Ok(scope)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ApprovalRequest {
@@ -154,6 +163,8 @@ pub(super) struct ApprovalRequest {
     branch: String,
     commit_sha: String,
     tree_sha: String,
+    #[serde(default)]
+    registered_runner: bool,
 }
 
 /// A branch push alone is not a Source approval.
@@ -179,9 +190,48 @@ pub(super) async fn approval(
     {
         return Err(AppError::Forbidden);
     }
-    let approved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM source_merged_revisions WHERE project_id IN ($1,$6) AND provider='our_git' AND repository_id=$2 AND branch_ref=$3 AND commit_sha=$4 AND tree_sha=$5)")
-        .bind(scope.project).bind(input.repository_id).bind(format!("refs/heads/{}",input.branch))
-        .bind(input.commit_sha).bind(input.tree_sha).bind(scope.credentials_project)
-        .fetch_one(&state.pool).await?;
+    let approved = accepted(
+        &state.pool,
+        scope.project,
+        scope.credentials_project,
+        &input.repository_id,
+        &format!("refs/heads/{}", input.branch),
+        &input.commit_sha,
+        &input.tree_sha,
+        input.registered_runner,
+    )
+    .await?;
     Ok(Json(json!({"approved":approved})))
+}
+
+/// A mirrored or imported revision can be on the release branch without a
+/// reviewed Our Git submission. Only the latter may run on a registered Mac.
+pub(crate) async fn accepted(
+    db: impl sqlx::PgExecutor<'_>,
+    project: Uuid,
+    credentials_project: Uuid,
+    repository: &str,
+    branch: &str,
+    commit: &str,
+    tree: &str,
+    registered: bool,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM source_merged_revisions m
+        WHERE m.project_id IN ($1,$2) AND m.provider='our_git' AND m.repository_id=$3
+        AND m.branch_ref=$4 AND m.commit_sha=$5 AND m.tree_sha=$6
+        AND (NOT $7 OR EXISTS (SELECT FROM source_submissions s
+            WHERE s.project_id=m.project_id AND s.repository_id::text=m.repository_id
+              AND m.approval_reference='our_git:'||s.id::text AND s.state='merged'
+              AND s.approved_by IS NOT NULL AND s.merge_sha=m.commit_sha)))",
+    )
+    .bind(project)
+    .bind(credentials_project)
+    .bind(repository)
+    .bind(branch)
+    .bind(commit)
+    .bind(tree)
+    .bind(registered)
+    .fetch_one(db)
+    .await?)
 }

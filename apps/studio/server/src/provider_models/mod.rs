@@ -1,8 +1,15 @@
 //! Scoped model choices reuse the connected OpenShell provider registry.
+mod advertised_names;
 pub(crate) mod budgets;
-mod catalog;
+pub(crate) mod catalog;
+pub(crate) mod coding;
+mod credential_source;
 pub(crate) mod credentials;
 pub(crate) mod decisions;
+pub(crate) mod endpoints;
+pub(crate) mod fallback;
+pub(crate) mod outage;
+pub(crate) mod rate_limit_hint;
 mod reasoning;
 pub(crate) mod saved_openrouter;
 mod selection;
@@ -14,12 +21,15 @@ use crate::{
     intelligence::ExecutionContext,
 };
 pub(crate) use selection::{
-    Selection, authorize_call, authorize_selected, hosted_coding, hosted_transport, native,
-    selected,
+    ModelProvider, Selection, authorize_call, authorize_selected, hosted_coding, hosted_transport,
+    native, selected,
 };
 use serde_json::{Value, json};
 pub use settings::router;
-pub(crate) use settings::{Save, catalog_for, save_default, settings_for};
+pub fn fallback_router() -> axum::Router<AppState> {
+    fallback::router()
+}
+pub(crate) use settings::{Save, catalog_for, chief_has_model, save_default, settings_for};
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 fn tenant() -> AppResult<String> {
@@ -30,15 +40,15 @@ fn tenant() -> AppResult<String> {
 fn invalid(message: &str) -> AppError {
     AppError::Invalid(message.into())
 }
-fn compatible(library: &str) -> Option<&'static str> {
+fn compatible(library: &str) -> Option<ModelProvider> {
     match library {
-        "openrouter" => Some("openrouter"),
-        "tuara" => Some("tuara"),
-        "openai" => Some("openai"),
-        "anthropic" => Some("anthropic"),
-        "codex" => Some("chatgpt"),
-        "gcp" => Some("vertex"),
-        "openai-compatible" => Some("openai-compatible"),
+        "openrouter" => Some(ModelProvider::OpenRouter),
+        "tuara" => Some(ModelProvider::Tuara),
+        "openai" => Some(ModelProvider::OpenAi),
+        "anthropic" => Some(ModelProvider::Anthropic),
+        "codex" => Some(ModelProvider::ChatGpt),
+        "gcp" => Some(ModelProvider::Vertex),
+        "openai-compatible" => Some(ModelProvider::OpenAiCompatible),
         _ => None,
     }
 }

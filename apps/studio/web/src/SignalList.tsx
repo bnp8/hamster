@@ -1,15 +1,17 @@
 import { SignalRowTitle } from "./SignalResults";
 import { Badge } from "./components/ui/badge";
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "./components/ui/table";
+import { dateAndTime } from "./reader-dates.mjs";
 import { evidenceTitle, signalDuration, signalKey, signalLabel } from "./signals.mjs";
 import type { SignalRecord, LegacySignalView } from "./signals-types";
 
+/** A span without a status (`unset`) says nothing about its outcome, so it has no badge. */
 export function SignalStatus({ value }: { value?: string }) {
-  return value ? <Badge variant={value === "failed" || value === "error" ? "destructive" : "secondary"}>{value === "ok" ? "OK" : signalLabel(value)}</Badge> : null;
+  return value && value !== "unset" ? <Badge variant={value === "failed" || value === "error" ? "destructive" : "secondary"}>{value === "ok" ? "OK" : signalLabel(value)}</Badge> : null;
 }
 
 export function SignalTime({ value }: { value?: string }) {
-  return value ? <time dateTime={value} title={new Date(value).toLocaleString()}>{new Date(value).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })}</time> : <>—</>;
+  return value ? <time dateTime={value} title={new Date(value).toLocaleString()}>{dateAndTime(value, undefined, undefined, { second: "2-digit" })}</time> : <>—</>;
 }
 
 export function SignalList({ items, view, selected, onOpen }: {

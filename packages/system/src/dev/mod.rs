@@ -12,6 +12,7 @@ mod layout;
 mod leftovers;
 mod login;
 mod model_broker;
+mod model_choice;
 mod orphans;
 mod our_git;
 mod preparation;
@@ -20,6 +21,7 @@ mod secrets;
 mod services;
 mod stack;
 mod supervise;
+mod tls_proxy;
 mod tools;
 
 use anyhow::{Result, bail};
@@ -76,6 +78,7 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             stack::reset(&layout)
         }
+        Some("_tls-proxy") => tls_proxy::run_cli(&args[1..]),
         Some("help") | Some("--help") => {
             print!("{USAGE}");
             Ok(())

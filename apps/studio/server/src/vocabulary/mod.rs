@@ -2,14 +2,19 @@
 //! OKF knowledge files (`type: term`); this module owns what surrounds them: code
 //! inventories that anchor terms, learning through project-mode dreaming, undo, and
 //! the Studio and agent surfaces that read them.
+mod code_runs;
 pub mod dreaming;
 pub mod evidence;
 pub mod feed;
 pub mod inventory;
 pub mod record;
+mod review;
+mod run_snapshot;
 pub mod seed;
 pub mod settings;
+mod shared;
 pub mod status;
+pub mod term_refs;
 pub mod terminology;
 pub mod terms;
 #[cfg(test)]
@@ -33,11 +38,15 @@ use uuid::Uuid;
 
 /// How often Studio checks project repositories for a new commit to scan.
 const WATCH_SECONDS: u64 = 300;
+/// Delay before the first background watch pass so pod startup and rolling deploys
+/// prioritize live requests before running repository scans.
+const WATCH_STARTUP_DELAY_SECONDS: u64 = 30;
 
 /// Background loop: when a project's code moves, scan the new commit, and read what is new
 /// in each project's shared record. Each scan is keyed by commit and each record item by its
 /// source and digest, so concurrent replicas at worst repeat idempotent work.
 pub async fn watch(state: AppState) {
+    tokio::time::sleep(std::time::Duration::from_secs(WATCH_STARTUP_DELAY_SECONDS)).await;
     loop {
         // Boxed: the sweep loads the knowledge graph, a large future for a worker's stack.
         if let Err(error) = Box::pin(record::sweep_all(&state)).await {
@@ -46,7 +55,9 @@ pub async fn watch(state: AppState) {
         match inventory::watched_projects(&state).await {
             Ok(projects) => {
                 for (org, project) in projects {
-                    if let Err(error) = rescan_and_learn(&state, org, project).await {
+                    if let Err(error) =
+                        rescan_and_learn(&state, org, project, inventory::ScanMode::Watch).await
+                    {
                         tracing::warn!(%project, %error, "Vocabulary inventory scan pending");
                     }
                 }
@@ -58,28 +69,55 @@ pub async fn watch(state: AppState) {
 }
 
 /// Scans the project's code and, when a commit is new, records what changed as evidence
-/// and makes the project due: code moved, or (first scan) the vocabulary bootstraps.
+/// for the project's next run over its commits. After a first scan the project is due at once:
+/// its vocabulary bootstraps.
 pub async fn rescan_and_learn(
     state: &AppState,
     org: Uuid,
     project: Uuid,
+    mode: inventory::ScanMode,
 ) -> AppResult<Vec<inventory::Scanned>> {
-    let scanned = inventory::scan_project(state, org, project).await?;
+    let scanned = inventory::scan_project(state, org, project, mode).await?;
     for change in scanned.iter().filter(|s| s.changed) {
         let previous = inventory::previous(state, project, &change.repo, &change.commit).await?;
-        let current = inventory::latest(state, project)
-            .await?
-            .into_iter()
-            .find(|i| i.repo == change.repo);
-        let Some(current) = current else { continue };
+        let current = match change.inventory.clone() {
+            Some(inv) => inv,
+            None => match inventory::latest(state, project)
+                .await?
+                .into_iter()
+                .find(|i| i.repo == change.repo)
+            {
+                Some(inv) => inv,
+                None => continue,
+            },
+        };
         let first = previous.is_none();
         if first {
             // First connection: learn the vocabulary area by area, plus any glossary the
             // operator approved as a research source for this project (ontology as code).
-            seed::bootstrap(state, org, project, &current).await?;
+            seed::bootstrap_arc(
+                state,
+                org,
+                project,
+                std::sync::Arc::clone(&current.inventory),
+            )
+            .await?;
             seed::research_glossaries(state, org, project).await?;
+            let mut tx = state.pool.begin().await?;
+            evidence::requeue_held(&mut tx, project).await?;
+            tx.commit().await?;
+            settings::due_now(state, org, project, "bootstrap").await?;
         } else {
-            let excerpt = inventory_delta(&current, previous.as_ref());
+            let current_for_delta = std::sync::Arc::clone(&current);
+            let previous_for_delta = previous.clone();
+            let excerpt = tokio::task::spawn_blocking(move || {
+                inventory_delta(
+                    &current_for_delta.inventory,
+                    previous_for_delta.as_deref().map(|p| &*p.inventory),
+                )
+            })
+            .await
+            .map_err(anyhow::Error::from)?;
             evidence::record(
                 state,
                 org,
@@ -91,14 +129,6 @@ pub async fn rescan_and_learn(
             )
             .await?;
         }
-        evidence::requeue_held(state, project).await?;
-        settings::due_now(
-            state,
-            org,
-            project,
-            if first { "bootstrap" } else { "code" },
-        )
-        .await?;
     }
     Ok(scanned)
 }
@@ -227,7 +257,7 @@ async fn rescan(
     Path(project): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
     let org = project_org(&state, user.user_id, project, "edit").await?;
-    let scanned = rescan_and_learn(&state, org, project).await?;
+    let scanned = rescan_and_learn(&state, org, project, inventory::ScanMode::Manual).await?;
     Ok(Json(json!({
         "scanned": scanned.iter().map(|s| json!({"repo":s.repo,"commit":s.commit,"changed":s.changed,"anchors":s.anchors,"incomplete":s.incomplete})).collect::<Vec<_>>(),
     })))
@@ -428,7 +458,7 @@ async fn correct_from_conversation(
     args: Value,
 ) -> AppResult<Value> {
     let input: Correction = serde_json::from_value(args)
-        .map_err(|_| AppError::Invalid("Provide operationId, an optional termId, preferred, definition and optional aliases and avoid.".into()))?;
+        .map_err(|error| AppError::Invalid(format!("Provide operationId, the termId (an ID) of the term to correct or none for a new concept, preferred, definition (may be empty for an existing term) and optional aliases and avoid: {error}.")))?;
     crate::integrations::operations::validate_operation(&input.operation_id)?;
     let (Some(conversation), Some(project)) = (ctx.conversation_id, ctx.project_id) else {
         return Err(AppError::Forbidden);
@@ -515,17 +545,18 @@ async fn correct_from_conversation(
         return Ok(json!({"applied":false,"queued":true,
             "detail":"The person's latest message does not state every name, the definition, the instruction and each related term in this correction, so it was not applied as theirs. Their message is evidence; the next vocabulary run learns from it. Use their words, or ask them to confirm."}));
     }
-    // A brand-new term named only in a person's own private session waits for shared
-    // corroboration, as learning does (ADR 0012): a private nickname never becomes team
-    // vocabulary because one person used it. Corrections to existing terms are theirs.
-    if input.term_id.is_none() && private_session(state, conversation).await? {
+    // A brand-new term named only where not every reader of the project can read it, a person's
+    // own private session or a closed thread, waits for shared corroboration, as learning does
+    // (ADR 0012): a private nickname never becomes team vocabulary because one person used it.
+    // Corrections to existing terms are theirs.
+    if input.term_id.is_none() && closed_conversation(state, project, conversation).await? {
         let names: Vec<String> = std::iter::once(draft.preferred.clone())
             .chain(draft.aliases.clone())
             .collect();
         if !corroborated(state, project, &graph, &names).await? {
             settings::due_now(state, org, project, "code").await?;
             return Ok(json!({"applied":false,"held":true,
-                "detail":"This name is new and only this private conversation uses it, so it waits until the project's shared material (code, docs or a project thread) uses it too. Nothing was published; tell the person it will be added once the team uses the name."}));
+                "detail":"This name is new and only this conversation, which not everyone in the project can read, uses it, so it waits until the project's shared material (code, docs or a thread everyone can read) uses it too. Nothing was published; tell the person it will be added once the team uses the name."}));
         }
     }
     let source = format!("message:{conversation}/{operation}");
@@ -598,10 +629,26 @@ async fn attested_relations(
     Ok(true)
 }
 
-/// Whether a conversation is someone's own private Chief session rather than shared work.
-async fn private_session(state: &AppState, conversation: Uuid) -> AppResult<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_conversations c JOIN resources r ON r.id=c.id WHERE c.id=$1 AND c.thread_id IS NULL AND r.private)")
-        .bind(conversation).fetch_one(&state.pool).await?)
+/// Whether not every reader of the project can read a conversation: someone's own private Chief
+/// session, or one on a [closed](shared::closed) thread.
+async fn closed_conversation(
+    state: &AppState,
+    project: Uuid,
+    conversation: Uuid,
+) -> AppResult<bool> {
+    let (thread, private): (Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT c.thread_id,r.private FROM agent_conversations c JOIN resources r ON r.id=c.id WHERE c.id=$1",
+    )
+    .bind(conversation)
+    .fetch_optional(&state.pool)
+    .await?
+    .unwrap_or_default();
+    Ok(match thread {
+        Some(thread) => shared::closed(&state.pool, project)
+            .await?
+            .contains(&thread),
+        None => private,
+    })
 }
 
 /// Whether the project's shared material uses one of the names: its code, its
@@ -616,19 +663,23 @@ async fn corroborated(
     if names.iter().any(|n| inventories.iter().any(|i| i.names(n))) {
         return Ok(true);
     }
+    let closed = shared::closed(&state.pool, project).await?;
     let documents = graph.nodes.values().filter(|n| {
-        !n.concept
-            .as_ref()
-            .is_some_and(|c| crate::knowledge_files::okf::is_term(&c.kind))
+        !closed.contains(&n.id)
+            && !n
+                .concept
+                .as_ref()
+                .is_some_and(|c| crate::knowledge_files::okf::is_term(&c.kind))
     });
     for node in documents {
         if names.iter().any(|n| verify::phrase_in(&node.content, n)) {
             return Ok(true);
         }
     }
-    let shared: Vec<String> = sqlx::query_scalar("SELECT excerpt FROM vocabulary_evidence WHERE project_id=$1 AND NOT private AND excerpt IS NOT NULL ORDER BY captured_at DESC LIMIT 500")
+    shared::withdraw(&state.pool, project, &closed).await?;
+    let messages: Vec<String> = sqlx::query_scalar("SELECT excerpt FROM vocabulary_evidence WHERE project_id=$1 AND NOT private AND excerpt IS NOT NULL ORDER BY captured_at DESC LIMIT 500")
         .bind(project).fetch_all(&state.pool).await?;
-    Ok(shared
+    Ok(messages
         .iter()
         .any(|text| names.iter().any(|n| verify::phrase_in(text, n))))
 }

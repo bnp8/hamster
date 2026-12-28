@@ -567,6 +567,94 @@ class MirrorPlanTests(unittest.TestCase):
                 exec(blocks[-1], {})
 
 
+class InstallerBootstrapTests(unittest.TestCase):
+    def select(self, target, digest, track="general-release"):
+        script = (ROOT / "distribution/install.sh").read_text()
+        block = next(part.split("\nPYTHON", 1)[0] for part in script.split("<<'PYTHON'\n")[1:]
+                     if 'catalog, track, target, platform, origin' in part)
+        selected = {"uri": mirror.PUBLIC_ORIGIN + "/releases/old/helper.tar.gz",
+                    "bytes": 123, "sha256": digest}
+        with tempfile.TemporaryDirectory() as temporary:
+            catalog = Path(temporary) / "tracks.json"
+            catalog.write_text(json.dumps({"tracks": {track: {"components": {
+                "system-helper": {"artifacts": {target: selected}}}}}}))
+            output = io.StringIO()
+            with mock.patch.object(sys, "argv", ["select", str(catalog), track, target,
+                                                  "test-platform", mirror.PUBLIC_ORIGIN]), contextlib.redirect_stdout(output):
+                exec(block, {})
+            return output.getvalue().splitlines()
+
+    def test_historical_readers_bootstrap_with_fixed_p384_reader_without_preview(self):
+        source = '8fddc45cc3bf3804e07dd4f6d96b90ab7780e167'
+        readers = {
+            'local-linux-x86_64': ((
+                '35d73d808a2d5b8a7927b9b539d6bfd9550746ee814bce074dab8f3a2f88aaa8',
+                'ecd1c1875b4f2599670f6c6b0fc8cfcd84433bd0cc13ac6bbad5d5a49729007f',
+                '63dd8942c066040eae1b5654250feb46df12d4330318c442b3b447f4c36c338b',
+                'fc5b4898ccf9cc98dcd9d77b9b33ae81e9fc02ac3aad803c298ad00597142d17',
+            ), '6ae0e97538470ed0801d4d2d1839d67af90f02837c1783d05e5c54b981a33bb9', 6899442),
+            'local-darwin-arm64': ((
+                'f3528b425cde5d3e15346842aa8f76a6687a007b5f06b68d033567ebb3facdd8',
+                '22720b8e0bb7d72c34085b54f359a0e337d8510b3f4ac498904535dc783237c2',
+                'fc5fc4c56878978a953467983c447ca549a075c437538a99e5b0f255328e18d5',
+                '3af01a02d5cec57b734a7ebd9a8dcd7127575f363e9f195ae4594dfa148ad7ff',
+            ), '96d848958df57954ff0a532a2778831e32530bc47d65f0fc7c7e2b69fff0a63e', 5810795),
+        }
+        for target, (superseded, fixed, size) in readers.items():
+            for track in ("general-release", "early-release", "developer-preview"):
+                for digest in superseded:
+                    with self.subTest(target=target, track=track, digest=digest):
+                        result = self.select(target, digest, track)
+                        self.assertEqual(result[1], fixed)
+                        self.assertIn(f"/{source}/", result[0])
+                        self.assertEqual(result[2], str(size))
+
+    def test_other_signed_helpers_keep_their_exact_track_selection(self):
+        for target in ("local-linux-x86_64", "local-darwin-arm64", "local-linux-arm64"):
+            result = self.select(target, "a" * 64)
+            self.assertEqual(result[:3], [mirror.PUBLIC_ORIGIN + "/releases/old/helper.tar.gz", "a" * 64, "123"])
+
+
+class InstallerSignatureTests(unittest.TestCase):
+    def test_installer_accepts_only_p384_and_rejects_legacy_signatures_and_trust(self):
+        script = (ROOT / 'distribution/install.sh').read_text()
+        block = next(part.split('\nPYTHON', 1)[0] for part in script.split("<<'PYTHON'\n")[1:]
+                     if "pattern = re.compile" in part)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = root / 'tracks.json'
+            payload.write_bytes(b'{"schema_version":1,"tracks":{}}')
+            public = root / 'release-public-key.pem'
+            signatures, keys = [], []
+            for curve, digest in [('prime256v1', 'sha256'), ('secp384r1', 'sha384')]:
+                key, pem, signature = (root / (curve + suffix) for suffix in ('.key', '.pem', '.sig'))
+                subprocess.run(['openssl', 'ecparam', '-name', curve, '-genkey', '-noout', '-out', str(key)], check=True, capture_output=True)
+                subprocess.run(['openssl', 'pkey', '-in', str(key), '-pubout', '-out', str(pem)], check=True, capture_output=True)
+                subprocess.run(['openssl', 'dgst', '-' + digest, '-sign', str(key), '-out', str(signature), str(payload)], check=True, capture_output=True)
+                signatures.append(signature.read_bytes())
+                keys.append(pem.read_bytes())
+            public.write_bytes(keys[1])
+            (root / 'tracks.json.sig').write_bytes(signatures[1])
+            with mock.patch.object(sys, 'argv', ['verify', str(root)]):
+                exec(block, {})
+            (root / 'tracks.json.sig').write_bytes(signatures[0])
+            with mock.patch.object(sys, 'argv', ['verify', str(root)]), self.assertRaises(SystemExit):
+                exec(block, {})
+            for legacy_trust in (keys[0], b''.join(keys)):
+                public.write_bytes(legacy_trust)
+                with mock.patch.object(sys, 'argv', ['verify', str(root)]), self.assertRaises(SystemExit):
+                    exec(block, {})
+            (root / 'tracks.json.sig').write_bytes(signatures[0])
+            public.write_bytes(keys[0] + b'not a public key')
+            with mock.patch.object(sys, 'argv', ['verify', str(root)]), self.assertRaises(SystemExit):
+                exec(block, {})
+            public.write_bytes(keys[1])
+            (root / 'tracks.json.sig').write_bytes(signatures[1])
+            payload.write_bytes(b'tampered')
+            with mock.patch.object(sys, 'argv', ['verify', str(root)]), self.assertRaises(SystemExit):
+                exec(block, {})
+
+
 class InstallScriptTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -578,7 +666,8 @@ class InstallScriptTests(unittest.TestCase):
         self.log = self.root / "urls"
         self.catalog = self.root / "catalog.json"
         self.archive = self.root / "system.tar.gz"
-        payload = (b'#!/bin/sh\nif [ "$1" = --version ]; then echo "system ${FAKE_SYSTEM_VERSION:-0.1.12}"; exit 0; fi\n'
+        payload = (b'#!/bin/sh\nif [ -n "$FAKE_SYSTEM_FAILS" ]; then echo "$FAKE_SYSTEM_FAILS" >&2; exit 1; fi\n'
+                   b'if [ "$1" = --version ]; then echo "system ${FAKE_SYSTEM_VERSION:-0.1.12}"; exit 0; fi\n'
                    b'printf "%s\\n" "$*" >> "$0.args"\n')
         archive_root = self.root / "archive"
         (archive_root / "bin").mkdir(parents=True)
@@ -594,7 +683,7 @@ class InstallScriptTests(unittest.TestCase):
         self.command("uname", """#!/bin/sh
 if [ "$1" = -s ]; then echo "$SUPABUILD_TEST_UNAME_S"; elif [ "$1" = -r ]; then echo "${SUPABUILD_TEST_UNAME_R:-$SUPABUILD_TEST_UNAME_M}"; else echo "$SUPABUILD_TEST_UNAME_M"; fi
 """)
-        self.command("openssl", "#!/bin/sh\nexit 0\n")
+        self.command("openssl", "#!/bin/sh\nif [ \"$1\" = pkey ]; then echo 'ASN1 OID: secp384r1'; fi\nexit 0\n")
         self.command("xcode-select", "#!/bin/sh\nexit 0\n")
         self.command("curl", """#!/bin/sh
 while [ "$#" -gt 0 ]; do
@@ -608,7 +697,7 @@ done
 printf '%s\\n' "$url" >> "$SUPABUILD_TEST_URLS"
 case "$url" in
   */channels/tracks.json) cp "$SUPABUILD_TEST_CATALOG" "$out" ;;
-  */channels/tracks.json.sig) : >"$out" ;;
+  */channels/tracks.json.sig) printf 'fixture-signature' >"$out" ;;
   */releases/*|*/components/*) cp "$SUPABUILD_TEST_ARCHIVE" "$out" ;;
   *) exit 1 ;;
 esac
@@ -667,6 +756,14 @@ esac
         profile = (self.root / "home/.zprofile").read_text()
         self.assertEqual(profile.count(f'export PATH="{prefix}/bin:$PATH"'), 1)
 
+    def test_a_profile_path_line_says_how_new_terminals_get_it(self):
+        result = self.run_install(SHELL="/bin/bash", SYSTEM_SKIP_LANDLOCK_CHECK="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        profile = self.root / "home/.profile"
+        self.assertIn(f"in {profile}; new terminals get it after you sign in again. "
+                      f"Until then, run `. {profile}` in the terminal you are using", result.stdout)
+        self.assertNotIn("open a new terminal", result.stdout)
+
     def fake_landlock(self, abi):
         self.command("python3", "#!/bin/sh\nprintf '%s\\n' \"" + str(abi) + "\"\n")
 
@@ -688,7 +785,7 @@ esac
         result = self.run_install(SYSTEM_SKIP_INSTALL="", SYSTEM_SKIP_DOCKER_CHECK="1",
                                   SUPABUILD_TEST_UNAME_R="6.6.30-1-Microsoft")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("use Linux 6.2 or later with Landlock enabled, such as Ubuntu 24.04 or Debian 13", result.stderr)
+        self.assertIn("use Linux 6.2 or later with Landlock enabled. Ubuntu 24.04 and Debian 13 are supported.", result.stderr)
         self.assertIn("lsm=", result.stderr)
         self.assertNotIn("WSL1", result.stderr)
 
@@ -697,7 +794,7 @@ esac
         result = self.run_install(SYSTEM_SKIP_INSTALL="", SYSTEM_SKIP_DOCKER_CHECK="1",
                                   SUPABUILD_TEST_UNAME_R="5.15.0-91-generic")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("use Linux 6.2 or later with Landlock enabled, such as Ubuntu 24.04 or Debian 13", result.stderr)
+        self.assertIn("use Linux 6.2 or later with Landlock enabled. Ubuntu 24.04 and Debian 13 are supported.", result.stderr)
         self.assertIn("lsm=", result.stderr)
         self.assertNotIn("WSL1", result.stderr)
 
@@ -720,6 +817,15 @@ esac
         self.assertIn("installs the system CLI only", result.stdout)
         self.assertFalse((self.root / "home/.local/bin/system.args").exists())
 
+    def test_an_installed_cli_that_does_not_run_fails_the_install(self):
+        result = self.run_install(SYSTEM_SKIP_INSTALL="", SYSTEM_SKIP_LANDLOCK_CHECK="1",
+                                  FAKE_SYSTEM_FAILS="version `GLIBC_2.39' not found")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("version `GLIBC_2.39' not found", result.stderr)
+        self.assertIn("does not run on this machine (exit status 1). Ubuntu 24.04 and Debian 13 are supported.",
+                      result.stderr)
+        self.assertNotIn("installs the system CLI only", result.stdout)
+
     def test_docker_check_can_be_skipped(self):
         result = self.run_install(SYSTEM_SKIP_INSTALL="", SYSTEM_SKIP_DOCKER_CHECK="1")
         self.assertIn("[2/3] Skipping the Docker check.", result.stdout)
@@ -737,6 +843,17 @@ esac
         self.assertIn("Waiting for Docker…", result.stdout)
         self.assertIn("-a OrbStack", (self.root / "open").read_text())
         self.assertIn("[3/3] Installing System", result.stdout)
+
+    def test_an_interrupt_while_waiting_for_docker_stops_the_installer(self):
+        apps = self.root / "apps"
+        (apps / "OrbStack.app").mkdir(parents=True)
+        self.command("open", "#!/bin/sh\nkill -INT $PPID\n")
+        self.command("docker", "#!/bin/sh\nexit 1\n")
+        result = self.run_install(SYSTEM_SKIP_INSTALL="", SYSTEM_APPLICATIONS_DIR=str(apps),
+                                  SYSTEM_DOCKER_POLL_SECONDS="1", SYSTEM_SKIP_LANDLOCK_CHECK="1")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertNotIn("Waiting for Docker", result.stdout)
+        self.assertEqual(list(self.root.glob("system-install.*")), [])
 
     def test_missing_docker_without_a_terminal_exits_with_one_instruction(self):
         # No docker, no app, and no controlling terminal (run_install starts a new session).
@@ -780,6 +897,7 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("this terminal runs under Rosetta on an Apple silicon Mac", result.stderr)
         self.assertIn("curl -fsSL https://tryhamster.dev/install.sh | arch -arm64 sh", result.stderr)
+        self.assertIn("if you passed options, add -s -- and the same options after sh", result.stderr)
         self.assertNotIn("supported platforms are darwin-arm64 and linux-amd64", result.stderr)
         self.assertNotIn("linux-arm64", result.stderr)
         self.assertFalse(self.log.exists(), "the refusal must fetch nothing")

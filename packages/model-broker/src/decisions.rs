@@ -36,7 +36,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const OPENROUTER_KEY_ENV: &str = "MODEL_BROKER_OPENROUTER_API_KEY";
 /// An install's own key (Standalone, local dev): the operator pays OpenRouter, so a call has
 /// no credit check and no receipt, like a team key. Used only on a broker with no platform key
-/// and no billing authority; otherwise the route answers `not_configured`.
+/// and no billing authority; otherwise the route answers `not_configured`, and a tenant with an
+/// `openrouter` connection is left out.
 const INSTALL_KEY_ENV: &str = "MODEL_BROKER_INSTALL_OPENROUTER_API_KEY";
 /// A long-lived broker secret, generated once and never rotated with any OpenRouter key, that
 /// keys each tenant's anonymous OpenRouter app id. Without it (or shorter than 32 visible
@@ -78,23 +79,42 @@ fn own_key(
         (None, None) => None,
         _ => {
             tracing::warn!(
-                "{INSTALL_KEY_ENV} is set beside a platform key or a billing authority; decision calls answer not_configured"
+                "{INSTALL_KEY_ENV} is set beside a platform key or a billing authority; no OpenRouter call uses either key"
             );
             None
         }
     }
 }
 
+/// [`own_key`] from the broker's environment.
+fn configured_key() -> Option<(String, bool)> {
+    own_key(
+        std::env::var(OPENROUTER_KEY_ENV).ok(),
+        std::env::var(INSTALL_KEY_ENV).ok(),
+        std::env::var_os("MODEL_SESSION_BILLING_URL").is_some(),
+    )
+}
+
+/// The key of an `openrouter` connection's model calls, and whether they are billed: the
+/// same rule as for a decision call.
+pub(crate) fn model_key() -> anyhow::Result<(crate::contract::ProviderCredential, bool)> {
+    let (key, billed) = configured_key()
+        .filter(|(key, _)| usable(key))
+        .ok_or_else(|| anyhow::anyhow!("invalid OpenRouter key configuration"))?;
+    Ok((crate::contract::ProviderCredential(key), billed))
+}
+fn usable(key: &str) -> bool {
+    (16..=512).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
+}
+pub(crate) fn platform_headers(tenant: &str) -> reqwest::header::HeaderMap {
+    attribution_headers(std::env::var(SALT_ENV).ok().as_deref(), tenant)
+}
 pub(crate) async fn decide(
     State(broker): State<Broker>,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
-    let own = own_key(
-        std::env::var(OPENROUTER_KEY_ENV).ok(),
-        std::env::var(INSTALL_KEY_ENV).ok(),
-        std::env::var_os("MODEL_SESSION_BILLING_URL").is_some(),
-    );
+    let own = configured_key();
     let upstream = own.as_ref().map(|(key, billed)| Upstream {
         endpoint: OPENROUTER,
         key,
@@ -117,8 +137,6 @@ pub(crate) async fn relay(
     let Ok(tenant) = crate::sessions::tenant(broker, headers) else {
         return refuse(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    let usable =
-        |key: &str| (16..=512).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic());
     let team = match headers.get(TEAM_KEY_HEADER).map(|v| v.to_str()) {
         None => None,
         Some(Ok(key)) if usable(key) => Some(key),
@@ -156,7 +174,7 @@ pub(crate) async fn relay(
     ) else {
         return refuse(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let _capacity = match crate::proxy::throttle(&tenant).await {
+    let _capacity = match crate::proxy::throttle(&tenant) {
         Ok(permit) => permit,
         Err(status) => return refuse(status, "rate_limited"),
     };
@@ -281,18 +299,24 @@ fn app_headers(id: &str) -> reqwest::header::HeaderMap {
     headers
 }
 
-/// The instance's prepaid credits allow a call, checked exactly as for a Vertex session. A
-/// refusal (no credits) is `402 payment_required`; no billing authority, or one that does not
-/// answer, is `503 billing_unavailable`. Either way nothing is sent upstream or charged.
+/// The instance's prepaid credits allow a call, checked exactly as for a Vertex session. No
+/// credit is `402 payment_required`, credit that running calls hold `429 credit_held`, ended
+/// billing `403 billing_ended`, any other refusal `403 billing_refused`, and no billing
+/// authority, or one that does not answer, `503 billing_unavailable`. In each case nothing is
+/// sent upstream or charged.
 // ponytail: one authority round trip per call; cache an allow for a few seconds per tenant if
 // it shows in decision latency.
 async fn gate(tenant: &Tenant) -> Result<(), (StatusCode, &'static str)> {
-    crate::sessions::credits(tenant).await.map_err(|status| {
-        if status == StatusCode::PAYMENT_REQUIRED {
-            (status, "payment_required")
-        } else {
-            (StatusCode::SERVICE_UNAVAILABLE, "billing_unavailable")
-        }
+    use crate::authority::BillingDenied;
+    crate::sessions::credits(tenant).await.map_err(|denied| {
+        let error = match denied {
+            BillingDenied::NoCredit => "payment_required",
+            BillingDenied::CreditHeld => crate::contract::CLASS_CREDIT_HELD,
+            BillingDenied::Ended => crate::contract::CLASS_BILLING_ENDED,
+            BillingDenied::Refused => "billing_refused",
+            BillingDenied::Unavailable => "billing_unavailable",
+        };
+        (denied.status(), error)
     })
 }
 
@@ -848,9 +872,39 @@ mod tests {
         .await;
         assert_eq!((status, event), (StatusCode::SERVICE_UNAVAILABLE, None));
         assert_eq!(body, json!({"error":"billing_unavailable"}));
-        for (answer, want, error) in [
-            (409, StatusCode::PAYMENT_REQUIRED, "payment_required"),
-            (500, StatusCode::SERVICE_UNAVAILABLE, "billing_unavailable"),
+        for (answer, code, want, error) in [
+            (402, "", StatusCode::PAYMENT_REQUIRED, "payment_required"),
+            (
+                409,
+                "no_credit",
+                StatusCode::PAYMENT_REQUIRED,
+                "payment_required",
+            ),
+            (
+                409,
+                "credit_held",
+                StatusCode::TOO_MANY_REQUESTS,
+                "credit_held",
+            ),
+            (
+                409,
+                "",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "billing_unavailable",
+            ),
+            (403, "billing_ended", StatusCode::FORBIDDEN, "billing_ended"),
+            (
+                403,
+                "another_reason",
+                StatusCode::FORBIDDEN,
+                "billing_refused",
+            ),
+            (
+                500,
+                "billing_ended",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "billing_unavailable",
+            ),
         ] {
             let fixture = crate::tests::Fixture::new().await;
             let billing = MockServer::start().await;
@@ -859,7 +913,7 @@ mod tests {
             Mock::given(method("POST"))
                 .and(path("/api/internal/billing/model-session"))
                 .and(body_json(json!({"resourceId":"one"})))
-                .respond_with(ResponseTemplate::new(answer))
+                .respond_with(ResponseTemplate::new(answer).set_body_json(json!({"code":code})))
                 .expect(1)
                 .mount(&billing)
                 .await;

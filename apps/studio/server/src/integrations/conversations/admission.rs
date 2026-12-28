@@ -5,6 +5,24 @@
 use super::*;
 use crate::integrations::external_agents::{LOST_AFTER, NOT_DELIVERED, NOT_SENT, UNCONFIRMED};
 use axum::http::HeaderMap;
+use std::sync::LazyLock;
+use tokio::sync::Notify;
+
+/// Process-local wakeup for the Chief message dispatcher so a newly queued browser or bot
+/// message dispatches right away instead of waiting up to 1 s for the next polling tick.
+/// Multi-pod deployments still rely on the 1 s poll as a fallback.
+static DISPATCH_WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
+/// Process-local wakeup for `observe(?wait=true)` long-polls once `dispatch_one` settles a
+/// queued message, eliminating up to 1 s of post-delivery polling latency before streaming opens.
+static SETTLED_WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+pub fn dispatch_wake() -> &'static Notify {
+    &DISPATCH_WAKE
+}
+
+fn settled_wake() -> &'static Notify {
+    &SETTLED_WAKE
+}
 
 const QUEUED_AT: &str = "queuedAt";
 const BROWSER: &str = "browserAdmission";
@@ -18,6 +36,18 @@ const UNRECEIVED: &str = "unreceivedAt";
 /// seconds; after this, an accepted message without `message.received` did not arrive.
 const UNRECEIVED_AFTER_SECONDS: f64 = 60.0;
 const NOT_RECEIVED: &str = "Chief did not receive this message. Send it again.";
+/// The result code of a queued message whose workspace waits to start (`waiting`).
+pub(crate) const WAITING: &str = "workspace_waiting";
+/// Why an ask is refused before it is queued: with no model, Chief's workspace never answers.
+pub(crate) const NO_MODEL: &str = "Chief has no model yet. Open Settings → Inference under Instance, connect one on Connections, then choose Chief's model on Models.";
+
+async fn refuse_without_model(state: &AppState) -> AppResult<()> {
+    if crate::provider_models::chief_has_model(&state.pool).await? {
+        Ok(())
+    } else {
+        Err(AppError::Invalid(NO_MODEL.into()))
+    }
+}
 
 /// SQL for "the conversation's stored events show that a session received the browser
 /// message of operation row `alias`".
@@ -59,6 +89,7 @@ pub(super) async fn accept(
     actor: Uuid,
     id: Uuid,
     input: &Message,
+    chat: Option<&Value>,
 ) -> AppResult<Response> {
     if input.text.trim().is_empty() || input.text.len() > MESSAGE_MAX {
         return Err(AppError::Invalid(
@@ -66,16 +97,21 @@ pub(super) async fn accept(
         ));
     }
     let conversation = personal(state, actor, id, "comment").await?;
+    refuse_without_model(state).await?;
     // A reply carries the conversation on: its ended questions leave the person's list.
     super::questions::clear_on_reply(&state.pool, id, actor).await?;
     let mut payload = json!({"text":input.text,"sourceKind":"human"});
+    // Where the message came from, told to Chief as host context when it is sent.
+    if let Some(chat) = chat {
+        payload["chat"] = chat.clone();
+    }
+    let mut payload = super::stored_order(payload);
     let mut tx = state.pool.begin().await?;
     // Admission changes no policy. Share the dispatch guard so another runtime
     // request cannot delay acknowledgement, while revocation still waits for commit.
-    sqlx::query("SELECT id FROM organizations WHERE id=$1 FOR SHARE")
-        .bind(conversation.org)
-        .fetch_one(&mut *tx)
-        .await?;
+    crate::authz::share_organization(&mut tx, conversation.org)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
     state
         .authz
         .check(actor, conversation.org, id, "comment")
@@ -130,6 +166,7 @@ pub(super) async fn accept(
     sqlx::query("UPDATE backend_operations SET request=request||jsonb_build_object('browserAdmission',true,'queuedAt',clock_timestamp()) WHERE org_id=$1 AND actor_id=$2 AND operation_id=$3 AND NOT request ? 'queuedAt'")
         .bind(conversation.org).bind(actor).bind(&input.operation_id).execute(&mut *tx).await?;
     tx.commit().await?;
+    dispatch_wake().notify_one();
     Ok((StatusCode::ACCEPTED, [("preference-applied", "respond-async")], Json(json!({"conversationId":id,"operationId":input.operation_id,"state":status,"result":result}))).into_response())
 }
 
@@ -150,6 +187,11 @@ pub(super) async fn observe(
     operations::validate_operation(&operation)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(OBSERVE_SECONDS);
     loop {
+        // Register the wakeup before querying Postgres so a settlement that commits between
+        // our query and the select cannot be missed (`notify_waiters` only wakes enabled waiters).
+        let settled = settled_wake().notified();
+        tokio::pin!(settled);
+        settled.as_mut().enable();
         if !crate::auth::session_active(&state, user.session_id, user.user_id).await? {
             return Err(AppError::Unauthorized);
         }
@@ -170,7 +212,10 @@ pub(super) async fn observe(
                 json!({"conversationId":id,"operationId":operation,"deliveryId":delivery,"state":status,"result":result}),
             ));
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = &mut settled => {}
+        }
     }
 }
 
@@ -252,17 +297,45 @@ pub(crate) async fn queue_ask(
     actor: Uuid,
     operation: &str,
     grant: Uuid,
+    refused: &AppError,
 ) -> AppResult<bool> {
+    refuse_without_model(state).await?;
     let mut tx = state.pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!("chief-admit:{conversation}"))
         .execute(&mut *tx)
         .await?;
-    let queued = sqlx::query("UPDATE backend_operations SET state='pending',result=NULL,updated_at=now(),request=request||jsonb_build_object('browserAdmission',true,'queuedAt',clock_timestamp(),'grantId',$5::text) WHERE org_id=$1 AND resource_id=$2 AND actor_id=$3 AND operation_id=$4 AND action='agent_message' AND state='pending' AND (lease_until IS NULL OR lease_until<=now()) AND NOT request ? 'browserAdmission'")
-        .bind(org).bind(conversation).bind(actor).bind(operation).bind(grant.to_string())
+    let queued = sqlx::query("UPDATE backend_operations SET state='pending',result=$6,updated_at=now(),request=request||jsonb_build_object('browserAdmission',true,'queuedAt',clock_timestamp(),'grantId',$5::text) WHERE org_id=$1 AND resource_id=$2 AND actor_id=$3 AND operation_id=$4 AND action='agent_message' AND state='pending' AND (lease_until IS NULL OR lease_until<=now()) AND NOT request ? 'browserAdmission'")
+        .bind(org).bind(conversation).bind(actor).bind(operation).bind(grant.to_string()).bind(waiting(refused))
         .execute(&mut *tx).await?.rows_affected() == 1;
     tx.commit().await?;
+    if queued {
+        dispatch_wake().notify_one();
+    }
     Ok(queued)
+}
+
+/// What a message stores while it waits for a workspace that waits to start: why it waits,
+/// for the pane and for the bot that asked.
+fn waiting(error: &AppError) -> Option<Value> {
+    crate::team_work::workspace::waits_to_start(error)
+        .then(|| json!({"error": error.to_string(), "code": WAITING}))
+}
+
+/// Ends a queued message that can never be sent, as the person reads a message that was
+/// not sent (or, once a send was attempted, one whose delivery is unconfirmed).
+async fn not_sendable(state: &AppState, org: Uuid, actor: Uuid, operation: &str) -> AppResult<()> {
+    let not_sent = json!({"error":NOT_SENT,"reason":"not_sent"});
+    let unconfirmed = json!({"error":UNCONFIRMED,"reason":"unconfirmed"});
+    sqlx::query("UPDATE backend_operations SET state='rejected',result=CASE WHEN state='pending' THEN $4 ELSE $5 END,lease_until=NULL,updated_at=now() WHERE org_id=$1 AND actor_id=$2 AND operation_id=$3 AND action='agent_message' AND state IN ('pending','dispatching','unknown') AND (lease_until IS NULL OR lease_until<=now())")
+        .bind(org)
+        .bind(actor)
+        .bind(operation)
+        .bind(not_sent)
+        .bind(unconfirmed)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
 }
 
 /// Dispatches the oldest unsettled browser admission of one available conversation.
@@ -315,6 +388,14 @@ pub async fn dispatch_one(state: &AppState) -> AppResult<bool> {
         Ok(operations::Reservation::Complete(_)) | Err(AppError::Unavailable(_)) => {
             return Ok(false);
         }
+        Err(AppError::Conflict(_)) => {
+            // Its stored copy no longer hashes to the request it was accepted as (one queued
+            // before requests were built in stored key order), so it can never be sent. Left
+            // waiting, it would stay first in line and hold every later queued message.
+            tracing::warn!(conversation = %id, %operation, "a queued message cannot be sent; it is marked as not sent");
+            not_sendable(state, org, actor, &operation).await?;
+            return Ok(true);
+        }
         Err(error) => return Err(error),
     };
     if grant.is_some() && expired {
@@ -362,7 +443,7 @@ pub async fn dispatch_one(state: &AppState) -> AppResult<bool> {
             &principal,
             org,
             id,
-            actor,
+            conversation.session_actor(actor),
             &format!("{actor}:{operation}"),
         );
         operations::record_event_delivery(state, org, actor, &operation, &lease, &delivery).await?;
@@ -396,6 +477,10 @@ pub async fn dispatch_one(state: &AppState) -> AppResult<bool> {
                 Some(receipt),
             )
             .await?;
+            settled_wake().notify_waiters();
+            if grant.is_some() {
+                crate::chat::worker::notify_invocation_updated(&state.pool, id).await;
+            }
             // An ask the person's own agent relayed over MCP is their words too, for
             // vocabulary; memory takes only what they typed.
             let personal = matches!(source.as_str(), "human" | "external_agent");
@@ -420,7 +505,8 @@ pub async fn dispatch_one(state: &AppState) -> AppResult<bool> {
                 AppError::Forbidden
                 | AppError::Unauthorized
                 | AppError::NotFound
-                | AppError::Invalid(_) => "rejected",
+                | AppError::Invalid(_)
+                | AppError::SpeakerUnsupported => "rejected",
                 AppError::Unavailable(_) if !delivery_started && lease.was_pending() => "pending",
                 // A bot is told the ask failed; the browser keeps its saved message.
                 AppError::WorkspaceStartFailed(_) if grant.is_some() && lease.was_pending() => {
@@ -445,9 +531,8 @@ pub async fn dispatch_one(state: &AppState) -> AppResult<bool> {
             if matches!(error, AppError::WorkspaceStartFailed(_)) {
                 result["code"] = json!("workspace_start_failed");
             }
-            // The pane shows this wait under the saved message.
-            if crate::team_work::workspace::waits_for_room(&error) {
-                result["code"] = json!("workspace_waiting");
+            if let Some(waiting) = waiting(error) {
+                result = waiting;
             }
             if grant.is_some() && status == "rejected" {
                 if matches!(error, AppError::WorkspaceStartFailed(_)) {
@@ -465,6 +550,12 @@ pub async fn dispatch_one(state: &AppState) -> AppResult<bool> {
             }
             operations::finish_as(state, org, actor, &operation, &lease, status, Some(&result))
                 .await?;
+            if status == "rejected" || matches!(error, AppError::WorkspaceStartFailed(_)) {
+                settled_wake().notify_waiters();
+                if grant.is_some() {
+                    crate::chat::worker::notify_invocation_updated(&state.pool, id).await;
+                }
+            }
             if matches!(error, AppError::WorkspaceStartFailed(_)) {
                 // The same unavailable workspace blocks later, not-yet-sent input.
                 // Keep uncertain earlier sends distinct from confirmed non-delivery.

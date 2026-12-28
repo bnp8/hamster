@@ -61,6 +61,106 @@ try {
     assert.equal(await page.getByRole('alert').count(), 1, 'The rejection is shown only at its form');
   }
 
+  // Renaming a project: a refusal stays at the form, only a version conflict moves the form to the current version, and the new name shows without a reload.
+  const project = { id: 'project-1', name: 'Foundry', version: 3 };
+  const renames = [];
+  overview = route => reply(route, { ...admin, projects: [{ ...project }] });
+  await page.route('**/api/v1/admin/organizations/org-1/projects/project-1', route => {
+    const sent = route.request().postDataJSON();
+    renames.push([route.request().method(), sent]);
+    if (sent.expectedVersion !== project.version) return reply(route, { error: 'This changed since you opened it. Check its current name, then try again.' }, 409);
+    if (sent.name === 'Taken') {
+      // Another admin renames the project just after this refusal.
+      Object.assign(project, { name: 'Newer', version: project.version + 1 });
+      return reply(route, { error: 'Another project already uses this name. Choose a different name.' }, 400);
+    }
+    Object.assign(project, { name: sent.name, version: project.version + 1 });
+    return reply(route, project);
+  });
+  await open('projects');
+  const renameButton = name => page.getByRole('button', { name: `Rename ${name}`, exact: true });
+  await renameButton('Foundry').focus();
+  await page.keyboard.press('Enter');
+  const renameForm = page.getByRole('form', { name: 'Rename Foundry', exact: true });
+  const nameField = renameForm.getByLabel('Name', { exact: true });
+  assert.equal(await nameField.evaluate(field => field === document.activeElement), true, 'Rename opens in the name field');
+  assert.equal(await nameField.inputValue(), 'Foundry');
+  await renameForm.getByText('Links to this project stay the same.').waitFor();
+  for (const viewport of [{ width: 1280, height: 920 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    for (const dark of [false, true]) {
+      await page.locator('html').evaluate((element, dark) => element.classList.toggle('dark', dark), dark);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      if (process.env.RENAME_SCREENSHOTS) {
+        await mkdir(process.env.RENAME_SCREENSHOTS, { recursive: true });
+        await page.screenshot({ path: `${process.env.RENAME_SCREENSHOTS}/rename-${viewport.width}-${dark ? 'dark' : 'light'}.png`, animations: 'disabled' });
+      }
+    }
+  }
+  await page.locator('html').evaluate(element => element.classList.remove('dark'));
+  await page.setViewportSize({ width: 900, height: 1000 });
+  Object.assign(project, { name: 'Elsewhere', version: 4 });
+  await nameField.fill(' Platform ');
+  await page.keyboard.press('Enter');
+  await page.getByRole('alert').filter({ hasText: 'This changed since you opened it.' }).waitFor();
+  const retry = page.getByRole('form', { name: 'Rename Elsewhere', exact: true });
+  assert.equal(await retry.getByLabel('Name', { exact: true }).inputValue(), ' Platform ', 'A refusal keeps what was typed');
+  const save = name => page.getByRole('form', { name: `Rename ${name}`, exact: true }).getByRole('button', { name: 'Save name', exact: true }).click();
+  await retry.getByLabel('Name', { exact: true }).fill('Taken');
+  await save('Elsewhere');
+  await page.getByRole('alert').filter({ hasText: 'Another project already uses this name.' }).waitFor();
+  await page.getByRole('form', { name: 'Rename Newer', exact: true }).getByLabel('Name', { exact: true }).fill('Platform');
+  await save('Newer');
+  await page.getByRole('alert').filter({ hasText: 'This changed since you opened it.' }).waitFor();
+  assert.equal(project.name, 'Newer', 'A save after another refusal does not replace a newer rename unseen');
+  await page.waitForLoadState('networkidle');
+  await save('Newer');
+  await renameButton('Platform').waitFor();
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Rename Platform');
+  assert.equal(await page.getByRole('form').count(), 0);
+  assert.deepEqual(renames, [['Platform', 3], ['Taken', 4], ['Platform', 4], ['Platform', 5]].map(([name, expectedVersion]) => ['PUT', { name, expectedVersion }]));
+
+  // Archiving asks first and Restore doesn't; the only live project says why it can't be archived.
+  const listed = [{ id: 'project-1', name: 'Foundry', version: 1 }, { id: 'project-2', name: 'Spare', version: 1, archived: false }];
+  const archives = [];
+  overview = route => reply(route, { ...admin, projects: listed.map(item => ({ ...item })) });
+  await page.route('**/api/v1/admin/organizations/org-1/projects/*/archived', route => {
+    const { archived } = route.request().postDataJSON();
+    archives.push([route.request().method(), new URL(route.request().url()).pathname.split('/').at(-2), archived]);
+    listed[1].archived = archived;
+    return reply(route, { id: 'project-2', name: 'Spare', archived });
+  });
+  const archiveShot = async name => {
+    if (!process.env.ARCHIVE_SCREENSHOTS) return;
+    await mkdir(process.env.ARCHIVE_SCREENSHOTS, { recursive: true });
+    await page.screenshot({ path: `${process.env.ARCHIVE_SCREENSHOTS}/archive-${name}.png`, animations: 'disabled' });
+  };
+  const button = name => page.getByRole('button', { name, exact: true });
+  await open('projects');
+  await button('Archive Spare').click();
+  const confirmation = page.getByRole('region', { name: 'Archive Spare', exact: true });
+  await confirmation.getByText('Its threads, knowledge and links stay').waitFor();
+  await archiveShot('confirm');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Archive Spare');
+  assert.deepEqual(archives, [], 'Opening and leaving the confirmation archives nothing');
+  await button('Archive Spare').click();
+  await confirmation.getByRole('button', { name: 'Archive project', exact: true }).click();
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Restore Spare');
+  await page.getByText('Archived', { exact: false }).first().waitFor();
+  await button('Archive Foundry').click();
+  await page.getByText('Foundry is the only live project, so it can’t be archived.').waitFor();
+  assert.equal(await button('Archive project').count(), 0, 'The only live project offers no confirmation');
+  await archiveShot('last-live');
+  await button('Restore Spare').click();
+  await button('Archive Spare').waitFor();
+  assert.deepEqual(archives, [['PUT', 'project-2', true], ['PUT', 'project-2', false]]);
+
+  overview = route => reply(route, forbidden, 403);
+  await open('projects');
+  await page.getByRole('alert').getByText(forbidden.error).waitFor();
+  assert.equal(await page.getByRole('button', { name: /^(Rename|Archive|Restore)/ }).count(), 0, 'Someone who may not rename sees no control');
+
   await open('access');
   assert.equal(await page.getByRole('combobox', { name: 'Resource' }).count(), 0, 'Access is managed on the current project only');
   await page.getByRole('alert').getByText(forbidden.error).waitFor();
@@ -84,7 +184,7 @@ try {
   overview = route => reply(route, catalog);
   accessOptions = route => {
     assert.equal(route.request().method(), 'GET');
-    return reply(route, { project: catalog.projects[0], members: catalog.members, groups: catalog.groups, roles: catalog.roles });
+    return reply(route, { project: catalog.projects[0], members: catalog.members, groups: catalog.groups, roles: catalog.roles, resources: [{ id: 'org-1', name: 'Acme', kind: 'organization' }] });
   };
   access = route => reply(route, {
     resource: { id: 'project-1', name: 'Foundry', kind: 'project', projectId: 'project-1', parentId: 'org-1', private: false },
@@ -139,6 +239,97 @@ try {
   await page.getByText(/^Your permissions:/).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Add access', exact: true }).count(), 0);
   assert.equal(await page.getByRole('button', { name: 'Save access', exact: true }).count(), 0);
+
+  // Who has access: one row group per subject, filters, totals, and Revoke confirmed in a popover anchored to its button.
+  const grant = (id, subject, roleName, extra = {}) => ({ id, resource_id: 'project-1', subject_type: subject.startsWith('group') ? 'group' : 'user', subject_id: subject,
+    roleName, subjectName: { 'user-ada': 'Ada Lovelace', 'user-bo': 'Bo Tan', 'group-eng': 'Engineering' }[subject], effect: 'allow', actions: ['read'], depth: 0, delegable: false, canRevoke: true, expires_at: null, ...extra });
+  let grants = [
+    grant('g1', 'user-ada', 'Admin', { delegable: true }),
+    grant('g2', 'user-ada', 'Read', { depth: 1, scopeName: 'Acme', canRevoke: false }),
+    grant('g3', 'user-bo', 'Contributor', { expires_at: '2020-01-01T00:00:00Z' }),
+    grant('g4', 'group-eng', 'Read', { effect: 'deny' }),
+  ];
+  const revoked = [];
+  access = route => {
+    if (route.request().method() === 'DELETE') { revoked.push(route.request().url().split('/').pop()); grants = grants.filter(item => item.id !== revoked.at(-1)); return reply(route, {}); }
+    return reply(route, { resource: { id: 'project-1', name: 'Foundry', kind: 'project', projectId: 'project-1', parentId: 'org-1', private: false }, grants, effectiveActions: ['read', 'manage_access'], canChangeInheritance: true });
+  };
+  await page.route('**/api/v1/admin/organizations/org-1/grants/*', route => access(route));
+  await open('access');
+  const table = page.getByRole('table', { name: 'Who has access' });
+  await table.waitFor();
+  const summary = page.getByText(/ — showing \d+ of \d+$/);
+  assert.equal(await summary.innerText(), '2 people · 1 group · 4 grants · 1 inherited · 1 denied · 1 expired — showing 4 of 4');
+  assert.equal(await table.locator('tbody').count(), 3, 'One row group per person or group');
+  assert.equal(await table.getByRole('button', { name: /^Revoke / }).count(), 3, 'Only direct, revocable grants offer Revoke');
+  assert.equal(await table.getByText('Inherited from Acme').count(), 1);
+  if (process.env.ACCESS_SCREENSHOTS) await mkdir(process.env.ACCESS_SCREENSHOTS, { recursive: true });
+  const shot = async name => process.env.ACCESS_SCREENSHOTS && page.screenshot({ path: `${process.env.ACCESS_SCREENSHOTS}/access-${name}.png`, animations: 'disabled', fullPage: true });
+  await shot('default');
+  await page.getByRole('switch', { name: 'Show inherited' }).click();
+  assert.equal(await summary.innerText(), '2 people · 1 group · 4 grants · 1 inherited · 1 denied · 1 expired — showing 3 of 4');
+  assert.equal(await table.getByText('Inherited from Acme').count(), 0);
+  await page.getByRole('switch', { name: 'Show inherited' }).click();
+  await page.getByRole('combobox', { name: 'Filter by role' }).selectOption('Read');
+  assert.match(await summary.innerText(), /showing 2 of 4$/);
+  assert.equal(await table.locator('tbody').count(), 2);
+  await page.getByRole('combobox', { name: 'Filter by role' }).selectOption('');
+  const revoke = table.getByRole('button', { name: 'Revoke Contributor for Bo Tan', exact: true });
+  await revoke.click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText('Revoke Contributor for Bo Tan?').waitFor();
+  await dialog.getByText('You cannot undo this.').waitFor();
+  await page.waitForFunction(() => document.activeElement?.textContent === 'Cancel');
+  await shot('popover');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await revoke.evaluate(element => element === document.activeElement), true, 'Escape returns focus to Revoke');
+  await revoke.click();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await revoke.evaluate(element => element === document.activeElement), true, 'Cancel returns focus to Revoke');
+  await revoke.click();
+  await page.mouse.click(5, 5);
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(revoked, [], 'Closing the popover revokes nothing');
+  await revoke.click();
+  await dialog.getByRole('button', { name: 'Revoke', exact: true }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  await page.getByText(/showing 3 of 3$/).waitFor();
+  assert.deepEqual(revoked, ['g3']);
+  assert.equal(await page.evaluate(() => document.activeElement !== document.body && document.activeElement?.tagName === 'DIV' && !!document.activeElement.querySelector('table[aria-label="Who has access"]')), true, 'Focus stays at the table after the row goes');
+  assert.equal(await table.getByRole('button', { name: 'Revoke Read denial for Engineering', exact: true }).count(), 1, 'Revoking a denial says so');
+
+  // While a revoke is in flight, a second click sends nothing and other rows cannot start another.
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const plain = access;
+  access = async route => { if (route.request().method() === 'DELETE') await held; return plain(route); };
+  await table.getByRole('button', { name: 'Revoke Read denial for Engineering', exact: true }).click();
+  const confirm = page.getByRole('dialog').getByRole('button', { name: 'Revoke', exact: true });
+  await confirm.click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Revoking…', exact: true }).waitFor();
+  await page.getByRole('dialog').getByRole('button', { name: 'Revoking…', exact: true }).click({ force: true });
+  assert.equal(await table.getByRole('button', { name: 'Revoke Admin for Ada Lovelace', exact: true }).isDisabled(), true, 'Other rows wait for the revoke in flight');
+  release();
+  await page.getByText(/showing 2 of 2$/).waitFor();
+  assert.deepEqual(revoked, ['g3', 'g4'], 'A double click sends one DELETE');
+  access = plain;
+
+  // A revoke whose reload fails still removes the row, and the last revoke keeps focus in the section.
+  access = route => route.request().method() === 'GET' ? reply(route, { error: unreachable }, 503) : plain(route);
+  await table.getByRole('button', { name: 'Revoke Admin for Ada Lovelace', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Revoke', exact: true }).click();
+  await page.getByText(/showing 1 of 1$/).waitFor();
+  assert.deepEqual(revoked, ['g3', 'g4', 'g1']);
+  access = plain;
+  grants = [grant('g9', 'user-bo', 'Contributor')];
+  await open('access');
+  await table.waitFor();
+  await table.getByRole('button', { name: 'Revoke Contributor for Bo Tan', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Revoke', exact: true }).click();
+  await page.getByText('No direct or inherited assignments.', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement !== document.body && !!document.activeElement?.textContent?.includes('No direct or inherited assignments.')), true, 'Focus stays in the section after the last revoke');
 
   // A first access load that fails shows the reason in place with Try again.
   const projectAccess = {
@@ -240,7 +431,7 @@ try {
       const rails = await activity.locator('.timeline-event-icon').evaluateAll(icons => icons.map(icon => icon.getBoundingClientRect().x));
       assert.ok(rails.every(x => Math.abs(x - rails[0]) < 1), 'Workspace events share one date rail');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-      assert.match(await activity.locator('time').first().innerText(), /^Nov 24th, \d{1,2}:\d{2}(AM|PM)$/);
+      assert.equal(await activity.locator('time').first().getAttribute('datetime'), '2026-11-24T15:37:00Z');
       if (process.env.ACTIVITY_SCREENSHOTS) {
         await mkdir(process.env.ACTIVITY_SCREENSHOTS, { recursive: true });
         await page.screenshot({ path: `${process.env.ACTIVITY_SCREENSHOTS}/admin-activity-${viewport.width}-${dark ? 'dark' : 'light'}.png`, animations: 'disabled' });

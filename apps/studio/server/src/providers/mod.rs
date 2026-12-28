@@ -1,6 +1,6 @@
 //! One scoped provider registry; each capability retains its credential owner.
 mod credentials;
-mod infrastructure;
+pub(crate) mod infrastructure;
 mod key_check;
 mod migration;
 mod mutations;
@@ -17,6 +17,8 @@ mod repository;
 mod revocations;
 pub use revocations::run as finish_revocations;
 mod routes;
+pub(crate) mod runner_sessions;
+mod runners;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -24,17 +26,24 @@ use crate::{
     auth::CurrentUser,
     error::{AppError, AppResult},
 };
+#[cfg(test)]
+pub(crate) use oauth::attempts_for;
 pub(crate) use oauth::{
-    rollout_hold_seconds, start_for_member, status_for_member, submit_for_member,
+    SUBSCRIPTIONS, rollout_hold_seconds, start_for_member, status_for_member, submit_for_member,
+    subscription,
 };
 pub(crate) use oauth_codex::models as codex_models;
 pub(crate) use recipes::refresh_selected;
 pub(crate) use repository::can_detach;
 pub(crate) use repository::{
-    authorize_credential, coding_subscriptions, selected, selected_codex_account, selected_on,
+    authorize_credential, coding_subscription_providers, coding_subscriptions, selected,
+    selected_codex_account, selected_on,
 };
 pub fn router() -> axum::Router<AppState> {
-    routes::router().merge(infrastructure::router())
+    routes::router()
+        .merge(infrastructure::router())
+        .merge(runners::router())
+        .merge(runner_sessions::router())
 }
 use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgRow};

@@ -2,11 +2,15 @@
 """Authored-source contracts and an explicit isolated native build gate; no model."""
 import contextlib
 import hashlib
+import json
 import os
 import pathlib
+import re
 import shutil
 import sys
+import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +22,12 @@ FIXTURE = "evals/fixtures/synthetic_oauth_provider.py"
 
 
 class BuildEnvironmentTests(unittest.TestCase):
+    def test_archive_strips_only_inherited_directory_setgid(self):
+        for kind, expected in ((tarfile.DIRTYPE, 0o755), (tarfile.REGTYPE, 0o2755)):
+            member = tarfile.TarInfo("entry")
+            member.type, member.mode = kind, 0o2755
+            self.assertEqual(package.archive_member(member).mode, expected)
+
     def test_compiler_cache_settings_survive_without_provider_credentials(self):
         with patch.dict(os.environ, {"SCCACHE_DIR": "/private/cache", "SCCACHE_CACHE_SIZE": "4G", "HTTPS_PROXY": "http://build-proxy:3128", "OPENAI_API_KEY": "not-a-build-input"}):
             env = package.clean_environment()
@@ -229,6 +239,7 @@ class VertexExecutionIdentityTests(unittest.TestCase):
         self.assertEqual(args.model_id, "gemini-4-hydrogen")
         self.assertEqual(args.execution_profile, "studio")
 
+
     def test_launch_uses_packaged_model_and_rejects_other_execution_mismatches(self):
         import argparse
         with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as stack:
@@ -266,6 +277,24 @@ class VertexExecutionIdentityTests(unittest.TestCase):
                         package.launch(args)
                     native.assert_not_called()
 
+            execution.update(modelProvider="bedrock", modelId="us.anthropic.claude-sonnet-4-6")
+            router = {**env, "SYSTEM_AGENT_MODEL_PROVIDER": "openrouter",
+                      "SYSTEM_AGENT_MODEL_ID": "particle-ai/particle-1",
+                      "SYSTEM_AGENT_MODEL_BROKER_URL": "https://model-broker.test",
+                      "SYSTEM_AGENT_MODEL_BROKER_CA_FILE": "/etc/platform/ca.crt",
+                      "SYSTEM_AGENT_MODEL_BROKER_TOKEN_FILE": "/run/model-broker/token"}
+            with patch.dict(os.environ, router, clear=True):
+                package.launch(args)
+            launched = native.call_args.args[3]
+            self.assertEqual(launched["SYSTEM_AGENT_MODEL_PROVIDER"], "openrouter")
+            self.assertEqual(launched["SYSTEM_AGENT_MODEL_ID"], "particle-ai/particle-1")
+            self.assertNotIn("OPENROUTER_API_KEY", launched)
+            for key in ("SYSTEM_AGENT_MODEL_BROKER_URL", "SYSTEM_AGENT_MODEL_BROKER_TOKEN_FILE",
+                        "SYSTEM_AGENT_MODEL_BROKER_CA_FILE", "SYSTEM_AGENT_MODEL_ID"):
+                with self.subTest(key=key), patch.dict(os.environ, {**router, key: ""}, clear=True):
+                    with self.assertRaisesRegex(ValueError, "Runtime execution configuration disagrees"):
+                        package.launch(args)
+
     def test_vertex_startup_smoke_uses_public_binding_without_credential_fixtures(self):
         with tempfile.TemporaryDirectory() as temporary:
             state = pathlib.Path(temporary)
@@ -284,6 +313,46 @@ class VertexExecutionIdentityTests(unittest.TestCase):
             for key in ("SYSTEM_AGENT_CHATGPT_ACCESS_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
                         "GOOGLE_VERTEX_ACCESS_TOKEN", "STUDIO_TUARA_API_KEY", "OPENROUTER_API_KEY", "TUARA_API_KEY"):
                 self.assertNotIn(key, env)
+
+
+class BedrockExecutionIdentityTests(unittest.TestCase):
+    def test_sandbox_keeps_the_owners_brokered_particle_selection_only(self):
+        import subprocess
+        entry = (pathlib.Path(__file__).resolve().parents[1] / "sandbox/entry.sh").read_text()
+        select = entry[entry.index("relay_particle=0"):entry.index("SYSTEM_AGENT_SANDBOX_BACKEND=process")]
+        with tempfile.TemporaryDirectory() as bundle:
+            (pathlib.Path(bundle) / "model.env").write_text(
+                "SYSTEM_AGENT_MODEL_PROVIDER=bedrock\nSYSTEM_AGENT_MODEL_ID=packaged\n")
+            for relay, model, expected in (("1", "particle-ai/particle-1", "openrouter particle-ai/particle-1"),
+                                           ("0", "particle-ai/particle-1", "bedrock packaged"),
+                                           ("1", "other/model", "bedrock packaged")):
+                env = {"bundle": bundle, "SYSTEM_AGENT_MODEL_BROKER_RELAY": relay,
+                       "SYSTEM_AGENT_MODEL_PROVIDER": "openrouter", "SYSTEM_AGENT_MODEL_ID": model}
+                launched = subprocess.check_output(
+                    ["/bin/sh", "-eu", "-c", select + 'echo "$SYSTEM_AGENT_MODEL_PROVIDER $SYSTEM_AGENT_MODEL_ID"'],
+                    env=env, text=True)
+                self.assertEqual(launched.strip(), expected)
+
+    def test_bedrock_package_keeps_the_exact_profile_and_needs_no_build_credential(self):
+        model = "us.anthropic.claude-sonnet-4-6"
+        execution = {"sandboxBackend": "openshell", "profile": "studio",
+                     "modelProvider": "bedrock", "modelId": model,
+                     "contextWindowTokens": 32000}
+        self.assertTrue(package.valid_execution(execution))
+        env = package.execution_environment(execution)
+        self.assertEqual(env["SYSTEM_AGENT_MODEL_PROVIDER"], "bedrock")
+        self.assertEqual(env["SYSTEM_AGENT_MODEL_ID"], model)
+        self.assertEqual(set(env), {"SYSTEM_AGENT_SANDBOX_BACKEND", "SYSTEM_AGENT_PROFILE",
+                                   "SYSTEM_AGENT_MODEL_PROVIDER", "SYSTEM_AGENT_MODEL_ID",
+                                   "SYSTEM_AGENT_CONTEXT_WINDOW_TOKENS"})
+        with patch.object(sys, "argv", ["native_package.py", "build", "--sandbox-backend", "openshell",
+                "--model-provider", "bedrock", "--model-id", model]), patch.object(package, "build") as build:
+            package.main()
+        self.assertEqual(build.call_args.args[0].model_id, model)
+        for invalid in ("../model", "other/model", "https://example.com/model", "model\nother"):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(package.valid_execution({**execution, "modelId": invalid}))
+
 
 
 class AuthoredSourceInventoryTests(unittest.TestCase):
@@ -346,6 +415,25 @@ class AuthoredSourceInventoryTests(unittest.TestCase):
             app = pathlib.Path(temporary) / "release/app"
             package.stage_source(root, app, original)
             package.stage_build_dependencies(app)
+            # Cargo resolves dev-dependencies even for a release build. Check the
+            # real isolated layout before any Cargo fetch or compilation, including
+            # target-specific dependencies and local patches in staged manifests.
+            stage = pathlib.Path(temporary).resolve()
+            for manifest in stage.rglob("Cargo.toml"):
+                data = tomllib.loads(manifest.read_text())
+                scopes = [data, data.get("workspace", {}), *data.get("target", {}).values()]
+                tables = [scope.get(kind, {}) for scope in scopes
+                          for kind in ("dependencies", "dev-dependencies", "build-dependencies")]
+                tables.extend(data.get("patch", {}).values())
+                tables.append(data.get("replace", {}))
+                for table in tables:
+                    for name, spec in table.items():
+                        if isinstance(spec, dict) and "path" in spec:
+                            target = (manifest.parent / spec["path"] / "Cargo.toml").resolve()
+                            self.assertTrue(target.is_relative_to(stage) and target.is_file(),
+                                            f"{manifest.relative_to(stage)}: {name} path {spec['path']!r} "
+                                            "is absent from native staging. Remove the dependency or "
+                                            "include it in stage_build_dependencies.")
             dependency = app.parent.parent / "packages/identity/src/lib.rs"
             self.assertEqual(package.digest(dependency), original[key])
             self.assertEqual(package.source_files(app), original)
@@ -403,6 +491,68 @@ class AuthoredSourceInventoryTests(unittest.TestCase):
             fixture.write_text("# changed after the inventory\n")
             with self.assertRaisesRegex(ValueError, "changed during staging"):
                 package.stage_source(root, pathlib.Path(temporary) / "app", files)
+
+    def test_every_file_the_agent_embeds_is_packaged(self):
+        # Foundry, 15 December 2026: src/validation.rs began embedding verdict_sqlite.py
+        # with include_str!, the inventory refused it, and every agent build failed.
+        root = pathlib.Path(__file__).resolve().parent.parent
+        inventory = package.source_files(root)
+        embed = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)')
+        embedded = set()
+        for name in package.SOURCE_ROOTS:
+            for source in sorted((root / name).rglob("*.rs")):
+                for target in embed.findall(source.read_text()):
+                    path = (source.parent / target).resolve()
+                    # Test-only fixtures elsewhere in the repository are never packaged.
+                    if path.is_relative_to(root):
+                        embedded.add(path.relative_to(root).as_posix())
+        # The reader uses a literal path relative to CARGO_MANIFEST_DIR.
+        self.assertIn("src/validation/verdict_sqlite.py", inventory)
+        self.assertEqual(sorted(embedded - inventory.keys()), [])
+        with tempfile.TemporaryDirectory(prefix="native-embedded-") as temporary:
+            snapshot = pathlib.Path(temporary) / "app"
+            package.stage_source(root, snapshot, inventory)
+            self.assertEqual(package.source_files(snapshot, generated=True), inventory)
+
+    def test_only_a_file_rust_under_src_embeds_is_accepted_there(self):
+        def tree(root, rust, asset="src/checks/probe.sql"):
+            self.minimal_source(root)
+            (root / "src/checks").mkdir(parents=True)
+            (root / "src/checks.rs").write_text(rust)
+            path = root / asset
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("select 1;\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            tree(root, 'const PROBE: &str = include_str!("checks/probe.sql");\n')
+            files = package.source_files(root)
+            self.assertIn("src/checks/probe.sql", files)
+            package.stage_source(root, root / "staged", files)
+            self.assertEqual(package.source_files(root / "staged", generated=True), files)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            tree(root, 'const P: &str = include_str!(concat!(\n env!("CARGO_MANIFEST_DIR"),\n "/src/checks/probe.sql"\n));')
+            self.assertIn("src/checks/probe.sql", package.source_files(root))
+        refused = {
+            "other environment": ('include_str!(concat!(env!("OUT_DIR"), "/src/checks/probe.sql"))',
+                                  "src/checks/probe.sql"),
+            "outside manifest src": ('include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/../evals/probe.py"))',
+                                     "evals/probe.py"),
+            "named but not embedded": ('// checks/probe.sql\n', "src/checks/probe.sql"),
+            "embedded by another name": ('const P: &str = include_str!("checks/other.sql");\n',
+                                         "src/checks/probe.sql"),
+            "embedded as bytes": ('const P: &[u8] = include_bytes!("checks/probe.sql");\n',
+                                  "src/checks/probe.sql"),
+            "embedded from outside src": ('const P: &str = include_str!("../evals/probe.py");\n',
+                                          "evals/probe.py"),
+        }
+        for case, (rust, asset) in refused.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                root = pathlib.Path(temporary)
+                tree(root, rust, asset)
+                for generated in (False, True):
+                    with self.assertRaisesRegex(ValueError, "Unrecognized authored source"):
+                        package.source_files(root, generated=generated)
 
     def test_unlisted_python_remains_rejected_by_both_inventory_modes(self):
         for name in ("evals/fixtures/other_provider.py", "src/synthetic_oauth_provider.py"):
@@ -509,6 +659,28 @@ class PrivateRuntimePathTests(unittest.TestCase):
                 with self.subTest(path=private), self.assertRaises(ValueError):
                     package.validate_private_path(private, installed, helper)
             package.validate_private_path(base / "state", installed, helper)
+
+
+class AgentRevisionFileTests(unittest.TestCase):
+    def test_the_file_names_the_packages_commit_and_older_packages_need_none(self):
+        source = {"gitCommit": "a" * 40, "dirty": False}
+        self.assertEqual(package.package_revision(source), "a" * 40 + "\n")
+        self.assertEqual(package.package_revision({**source, "dirty": True}), "a" * 40 + "-dirty\n")
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            package.verify_revision(root, {"source": source, "files": {}})
+            (root / "bin").mkdir()
+            (root / package.REVISION).write_text(package.package_revision(source))
+            manifest = {"source": source, "files": {package.REVISION: package.digest(root / package.REVISION)}}
+            package.verify_revision(root, manifest)
+            with self.assertRaisesRegex(ValueError, "disagrees with the package's source commit"):
+                package.verify_revision(root, {**manifest, "source": {**source, "gitCommit": "b" * 40}})
+
+    def test_the_agent_reads_the_packaged_file_and_no_sandbox_bundle_holds_it(self):
+        # `<executable>.revision`, as extensions/service-lifecycle/src/version.rs reads it.
+        self.assertEqual(package.REVISION, "bin/system-agent" + ".revision")
+        bundle = (pathlib.Path(package.__file__).parent / "sandbox_bundle.py").read_text()
+        self.assertNotIn(".revision", bundle)
 
 
 class RuntimeSnapshotRevisionTests(unittest.TestCase):
@@ -714,6 +886,41 @@ class UnconfiguredProcessTests(unittest.TestCase):
                     process.kill()
                     process.wait(timeout=5)
                 process.stderr.close()
+
+
+class ProviderListTests(unittest.TestCase):
+    """The packaged provider list is the schema list; native-host-amd64 omits two names."""
+
+    ROOT = pathlib.Path(__file__).resolve().parents[3]
+
+    def schema_providers(self):
+        schema = json.loads((self.ROOT / "apps/agent/docs/native-package.schema.json").read_text())
+        return schema["properties"]["build"]["properties"]["execution"]["properties"]["modelProvider"]["enum"]
+
+    def test_agent_and_packagers_match_the_native_package_schema(self):
+        expected = self.schema_providers()
+        execution = (self.ROOT / "apps/agent/src/execution.rs").read_text()
+        block = re.search(r"model_providers!\s*\{([^}]+)\}", execution).group(1)
+        agent = re.findall(r'=\s*"([a-z]+)"', block)
+        package_src = (self.ROOT / "apps/agent/scripts/native_package.py").read_text()
+        packaged = re.search(
+            r'modelProvider"\) not in \(([^)]+)\)', package_src
+        ).group(1)
+        packaged = re.findall(r'"([a-z]+)"', packaged)
+        managed = (self.ROOT / "scripts/managed-agent.py").read_text()
+        managed_list = re.search(
+            r"MODEL_PROVIDER'\] in \{([^}]+)\}", managed
+        ).group(1)
+        managed_list = re.findall(r"'([a-z]+)'", managed_list)
+        self.assertEqual(sorted(agent), sorted(expected))
+        self.assertEqual(sorted(packaged), sorted(expected))
+        self.assertEqual(sorted(managed_list), sorted(expected))
+
+    def test_native_host_amd64_omits_openrouter_and_bedrock(self):
+        expected = set(self.schema_providers()) - {"openrouter", "bedrock"}
+        host = (self.ROOT / "scripts/native-host-amd64.py").read_text()
+        listed = re.search(r"modelProvider'\] in \{([^}]+)\}", host).group(1)
+        self.assertEqual(set(re.findall(r"'([a-z]+)'", listed)), expected)
 
 
 if __name__ == "__main__":

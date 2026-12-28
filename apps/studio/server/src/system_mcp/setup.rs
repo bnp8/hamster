@@ -40,7 +40,8 @@ pub(super) async fn execute(
     match operation {
         GITHUB_CONNECT => {
             require_admin(state, grant).await?;
-            crate::github::begin_install(state, grant.actor_id, grant.org_id, true).await
+            let device = !super::mcp_apps::from_card(args);
+            crate::github::begin_install(state, grant.actor_id, grant.org_id, device).await
         }
         GITHUB_LINK => crate::github::begin_link(state, grant.actor_id, grant.org_id).await,
         SUBSCRIPTION_START => {
@@ -56,7 +57,11 @@ pub(super) async fn execute(
             crate::providers::status_for_member(grant.actor_id, attempt).await
         }
         SUBSCRIPTION_CODE => {
-            let attempt = attempt_id(args)?;
+            let attempt = if args["attemptId"].is_null() {
+                None
+            } else {
+                Some(attempt_id(args)?)
+            };
             let code = args["code"].as_str().unwrap_or_default();
             crate::providers::submit_for_member(grant.actor_id, attempt, code).await
         }
@@ -90,27 +95,22 @@ async fn require_admin(state: &AppState, grant: &Grant) -> AppResult<()> {
 }
 
 /// `create source/project`: an organization admin creates a project, and this connection
-/// covers it at once (`agent_access::cover_created`). A project that already has the name is
+/// covers it at once (`agent_access::cover_created`). An active project that already has the name is
 /// returned as it is: this connection covers it only if the person adds it in Studio, because
 /// an agent never widens its own connection to a project that already holds work.
 async fn create_project(state: &AppState, grant: &Grant, name: &str) -> AppResult<Value> {
-    let name = name.trim();
-    if name.is_empty() || name.len() > 200 {
-        return Err(AppError::Invalid(
-            "Enter a project name of at most 200 characters.".into(),
-        ));
-    }
+    let name = crate::authz::resource_name(name)?;
     require_admin(state, grant).await?;
-    let existing: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT id,slug FROM projects WHERE org_id=$1 AND name=$2 ORDER BY id LIMIT 1",
+    let existing: Option<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id,slug,name FROM projects WHERE org_id=$1 AND lower(btrim(name))=lower($2) AND archived_at IS NULL ORDER BY id LIMIT 1",
     )
     .bind(grant.org_id)
     .bind(name)
     .fetch_optional(&state.pool)
     .await?;
-    if let Some((id, slug)) = existing {
+    if let Some((id, slug, name)) = existing {
         let covered = crate::agent_access::covers(&state.pool, grant.id, id).await?;
-        return Ok(project_receipt(state, id, &slug, name, false, covered));
+        return Ok(project_receipt(state, id, &slug, &name, false, covered));
     }
     let mut tx = state.pool.begin().await?;
     let created = create_project_in_tx(
@@ -162,7 +162,7 @@ fn project_receipt(
             "This connection covers the project. Put projects/{slug}/ before a path to act in it."
         ));
     } else {
-        let url = format!("{}/#settings/agents", state.config.origin());
+        let url = super::links::SettingsPage::PersonalAgents.url(state.config.origin());
         receipt["addProjectUrl"] = json!(url);
         receipt["note"] = json!(format!(
             "This connection does not cover this project. Only the person can add it to this connection, in {PRODUCT_NAME} with their own sign-in. Send them {url}, then read projects."
@@ -322,7 +322,7 @@ async fn notify_in_organization(
 ) {
     // A Studio webhook hears every setup step; a client's MCP Events subscription only
     // when it subscribed to setup.updated, and then carries its subscription ID.
-    let rows: Vec<(
+    type SubscriptionRow = (
         String,
         Uuid,
         bool,
@@ -331,10 +331,11 @@ async fn notify_in_organization(
         Option<String>,
         Option<String>,
         Option<String>,
-    )> = match sqlx::query_as(
+    );
+    let rows: Vec<SubscriptionRow> = match sqlx::query_as(
         "SELECT s.id, s.grant_id, s.origin='studio', s.url, s.secret, s.secret_sealed, s.auth_header, s.auth_header_sealed \
          FROM mcp_event_subscriptions s JOIN agent_connections c ON c.id=s.grant_id \
-         WHERE c.actor_id=$1 AND c.revoked_at IS NULL \
+         WHERE c.actor_id=$1 AND c.revoked_at IS NULL AND EXISTS(SELECT 1 FROM projects home WHERE home.id=c.project_id AND home.archived_at IS NULL) \
          AND ($2::uuid IS NULL OR c.org_id=$2) \
          AND (s.origin='studio' OR s.event='setup.updated') AND s.origin<>'chat' \
          AND (s.expires_at IS NULL OR s.expires_at>now()) ORDER BY s.url, s.origin='studio' DESC, s.id",
@@ -353,7 +354,8 @@ async fn notify_in_organization(
     let configured_secret = state.config.harness_service_secret.as_deref();
     // One POST per receiver URL; a Studio webhook's rows (one per event) share it.
     let mut receivers: Vec<Receiver> = Vec::new();
-    for (id, grant_id, studio, url, secret_legacy, secret_sealed, auth_legacy, auth_sealed) in rows {
+    for (id, grant_id, studio, url, secret_legacy, secret_sealed, auth_legacy, auth_sealed) in rows
+    {
         match receivers.last_mut() {
             Some(last) if last.0 == url => last.1.push(id),
             _ => {
@@ -448,10 +450,11 @@ async fn deliver(
         Delivery::Delivered => None,
         Delivery::Gone => Some("The receiver answered 410 Gone.".to_owned()),
         Delivery::TooLarge => Some("The receiver refused an event's size (413).".to_owned()),
-        Delivery::Failed(failure) => Some(format!(
-            "Not delivered after retries. {}",
-            failure.describe()
-        )),
+        Delivery::Failed(failure) => Some(if failure.is_retryable() {
+            format!("Not delivered after retries. {}", failure.describe())
+        } else {
+            format!("Not delivered. {}", failure.describe())
+        }),
     };
     if let Some(error) = &error {
         tracing::warn!(%error, "setup webhook was not delivered");

@@ -80,7 +80,7 @@ pub(super) async fn member(pool: &sqlx::PgPool, org: Uuid, email: &str) -> anyho
 }
 
 /// A password account in the identity service, as open sign-up or an earlier install makes.
-async fn ready_account(identity: &ZitadelClient, email: &str) -> anyhow::Result<String> {
+pub(super) async fn ready_account(identity: &ZitadelClient, email: &str) -> anyhow::Result<String> {
     let person = json!({"email": {"email": email}, "profile": {"givenName": email},
         "password": {"password": "fixture-current-password"}});
     let created = identity
@@ -145,7 +145,8 @@ async fn postgres_join_admits_only_the_invited_account_with_the_mailed_link() ->
         let sent = tenant_invite(&state, org, &cookie, "Ada", ada).await?;
         let id: Uuid = serde_json::from_value(sent["invitationId"].clone())?;
         let expected = json!({"invitationId": id, "sent": true, "email": ada,
-            "existingAccount": true});
+            "existingAccount": true,
+            "access": {"scope": "workspace", "role": "Contributor", "projects": []}});
         assert_eq!(sent, expected);
         let token = mailed_join_token(&identity, &invited).await?;
         let hours = hours_left(&pool, id).await?;
@@ -614,7 +615,7 @@ async fn postgres_suspended_member_kept_out_keeps_the_invitation() -> anyhow::Re
         };
 
         let (_, before) = invite().await?;
-        crate::authz::change_membership_as(&state, owner.user_id, org, user, false).await?;
+        crate::authz::change_membership_as(state, owner.user_id, org, user, false).await?;
         let before = kept_out(before).await?;
 
         let (unmanaged_id, unmanaged) = invite().await?;
@@ -640,7 +641,7 @@ async fn postgres_suspended_member_kept_out_keeps_the_invitation() -> anyhow::Re
             [true; 3],
             "still pending: before the suspension, unmanaged sender, same time"
         );
-        assert!(restorations(&pool, org, user).await?.is_empty());
+        assert!(restorations(pool, org, user).await?.is_empty());
 
         let refused = refused_restores(&log)?;
         assert_eq!(refused.len(), 1, "{refused:?}");

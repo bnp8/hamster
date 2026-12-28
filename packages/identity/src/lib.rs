@@ -22,8 +22,11 @@ pub use service::{
     ISSUER_TRANSPORT_CA_FILE, ISSUER_TRANSPORT_ORIGIN, ServiceClient, read_private_secret,
 };
 
-/// Directional Ed25519 session proofs, separate from Zitadel access tokens.
+/// Directional P-384 session proofs, separate from Zitadel access tokens.
 pub mod proof;
+
+/// TLS policy for enrolled private service peers, independent of public clients.
+pub mod private_tls;
 
 /// The Studio tool capabilities a thread minion's runtime calls outside any model turn:
 /// re-declaring the previews it restored after a wake, and the idle suspension with its
@@ -31,6 +34,10 @@ pub mod proof;
 /// without a harness session; the agent limits its out-of-turn clients to them. Adding
 /// one widens what a binding key can call without a session.
 pub const RUNTIME_CAPABILITIES: &[&str] = &[
+    "web.search",
+    "web.fetch",
+    "team.verdict_refresh.claim",
+    "team.verdict_refresh.complete",
     "team.preview",
     "team.code_checkpoint",
     "team.suspend",
@@ -56,7 +63,8 @@ pub const SYSTEM_RELAY_PORT: u16 = 18786;
 pub const RESERVED_PREVIEW_PORTS: [u16; 2] = [AGENT_PORT, SYSTEM_RELAY_PORT];
 
 /// How long a sandbox may wait for a node, as while its node pool scales up, before
-/// the owner counts a loss. Its start window opens once a node takes it.
+/// the owner reports that it does not serve and alerts. The sandbox is kept and goes on
+/// waiting. Its start window opens once a node takes it.
 pub const SANDBOX_CAPACITY_WITHIN: Duration = Duration::from_secs(600);
 /// How long a started sandbox has to serve its agent before the owner counts a loss.
 pub const SANDBOX_START_WITHIN: Duration = Duration::from_secs(180);
@@ -287,6 +295,14 @@ pub fn verification_key(
     kid: &str,
     algorithm: Algorithm,
 ) -> Result<DecodingKey, Error> {
+    DecodingKey::from_jwk(signing_key(keys, kid, algorithm)?).map_err(|_| Error::InvalidToken)
+}
+
+fn signing_key<'a>(
+    keys: &'a JwkSet,
+    kid: &str,
+    algorithm: Algorithm,
+) -> Result<&'a jsonwebtoken::jwk::Jwk, Error> {
     use jsonwebtoken::jwk::{KeyAlgorithm, KeyOperations, PublicKeyUse};
     if !identifier(kid) || kid.len() > 256 {
         return Err(Error::InvalidToken);
@@ -330,10 +346,38 @@ pub fn verification_key(
     if algorithm == Algorithm::EdDSA && (encoded["kty"] != "OKP" || encoded["crv"] != "Ed25519") {
         return Err(Error::InvalidToken);
     }
+    Ok(key)
+}
+
+fn access_token_key(keys: &JwkSet, kid: &str, algorithm: Algorithm) -> Result<DecodingKey, Error> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve};
+
+    let key = signing_key(keys, kid, algorithm)?;
+    let supported = match (&key.algorithm, algorithm) {
+        (AlgorithmParameters::RSA(rsa), Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512) => {
+            let modulus = URL_SAFE_NO_PAD
+                .decode(&rsa.n)
+                .map_err(|_| Error::InvalidToken)?;
+            let first = modulus.iter().position(|byte| *byte != 0);
+            first.is_some_and(|first| {
+                (modulus.len() - first) * 8 - modulus[first].leading_zeros() as usize >= 3072
+            })
+        }
+        (AlgorithmParameters::EllipticCurve(ec), Algorithm::ES384) => {
+            ec.curve == EllipticCurve::P384
+        }
+        _ => false,
+    };
+    if !supported {
+        return Err(Error::InvalidToken);
+    }
     DecodingKey::from_jwk(key).map_err(|_| Error::InvalidToken)
 }
 
-/// Verify an Ed25519 token against an explicitly trusted public key set.
+/// Verify a token against an explicitly trusted public key set.
+///
+/// Accepts only RSA keys of at least 3072 bits and P-384.
 ///
 /// # Errors
 /// Rejects invalid signatures, ambiguous keys, wrong issuers/audiences, expired
@@ -352,15 +396,12 @@ pub fn verify(
     }
     let invalid = |_| Error::InvalidToken;
     let header = decode_header(token).map_err(invalid)?;
-    if header.alg != Algorithm::EdDSA {
-        return Err(Error::InvalidToken);
-    }
     let kid = header
         .kid
         .filter(|v| identifier(v))
         .ok_or(Error::InvalidToken)?;
-    let key = verification_key(keys, &kid, Algorithm::EdDSA)?;
-    let mut validation = Validation::new(Algorithm::EdDSA);
+    let key = access_token_key(keys, &kid, header.alg)?;
+    let mut validation = Validation::new(header.alg);
     validation.set_issuer(&[trust.issuer]);
     validation.set_audience(&[trust.audience]);
     validation.set_required_spec_claims(&["iss", "sub", "aud", "exp", "iat", "jti"]);

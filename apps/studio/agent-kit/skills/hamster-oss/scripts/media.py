@@ -12,6 +12,9 @@ chat apps that cannot run it: a 1,000 px wide screenshot in light theme, made wi
 local headless Chrome or Chromium (`HAMSTER_OSS_CHROME` names one; otherwise the usual
 install places are tried). Upload the picture first, then the page with `poster=<its id>`.
 
+For change evidence, start from `templates/evidence.html`, fill it with observed results, and
+run `media.py describe <page.html>`. Upload screenshots directly as native PNG/JPEG/WebP images.
+
 Standard library only, so it runs on any machine with Python 3.9 or newer.
 """
 
@@ -19,6 +22,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -86,9 +90,11 @@ def describe(path):
                 "Keep it to one page with inline styles, SVG and data."
             )
         try:
-            data.decode("utf-8")
+            decoded = data.decode("utf-8")
         except UnicodeDecodeError as error:
             raise Refused("Save the .html file as UTF-8 text.") from error
+        for warning in html_warnings(decoded):
+            print(warning, file=sys.stderr)
     limit = {"video": MAX_VIDEO_BYTES, "image": MAX_IMAGE_BYTES, "text": MAX_HTML_BYTES}[media_type.split("/")[0]]
     if len(data) > limit:
         raise Refused(
@@ -104,6 +110,36 @@ def describe(path):
         "sha256": digest,
         "query": f"type={media_type}&size={len(data)}&sha256={digest}",
     }
+
+
+TEXT_REMOVED = (
+    "`media.py text` was removed because raw <pre> text dumps are not reviewable evidence. "
+    "Build a designed evidence page from `templates/evidence.html` and run `media.py describe <page.html>`, "
+    "or upload screenshots directly as native PNG/JPEG/WebP images (`image/png`) with `media.py describe <image.png>`."
+)
+ESCAPED_DATA_IMAGE = re.compile(r"&lt;img\b[^<\n]*data:[a-z0-9.+-]+/", re.IGNORECASE)
+HTML_STRUCTURE = re.compile(
+    r"<(?:h[1-6]|table|main|section|article|figure|svg|canvas|img|ul|ol|dl|p|div)\b",
+    re.IGNORECASE,
+)
+
+
+def html_warnings(text):
+    """Warnings for an .html file that looks like a raw <pre> dump or escaped markup."""
+    warnings = []
+    if ESCAPED_DATA_IMAGE.search(text):
+        warnings.append(
+            "Warning: this .html file contains escaped `<img src=\"data:...\">` markup. "
+            "Render real <img> elements inside a designed page from `templates/evidence.html`, "
+            "or upload screenshots directly as native `image/png` files."
+        )
+    if not HTML_STRUCTURE.search(text):
+        warnings.append(
+            "Warning: this .html file has no structured HTML elements (headings, tables, "
+            "sections, charts, or figures) and looks like a raw <pre> text dump. "
+            "Build a designed evidence page from `templates/evidence.html` instead."
+        )
+    return warnings
 
 
 CHROMES = (
@@ -152,6 +188,10 @@ def picture(page, out, height=800):
 
 
 def main(argv=None):
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    if raw_args and raw_args[0] == "text":
+        print(TEXT_REMOVED, file=sys.stderr)
+        return 1
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     describing = commands.add_parser("describe", help="type, size and sha256 of a file")
@@ -160,7 +200,7 @@ def main(argv=None):
     picturing.add_argument("page")
     picturing.add_argument("out")
     picturing.add_argument("--height", type=int, default=800)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_args)
     try:
         if args.command == "picture":
             print(json.dumps(picture(args.page, args.out, args.height)))

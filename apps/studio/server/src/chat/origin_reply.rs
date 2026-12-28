@@ -9,8 +9,9 @@
 //! - Only feedback comes across: acknowledgements, emoji and hand-offs to another person stay in
 //!   Slack ([`Message::runs_no_turn`]), and the decision model judges the rest
 //!   ([`super::addressee::is_feedback`], fail closed).
-//! - A Closed thread takes no replies, and a conversation shared outside the workspace (Slack
-//!   Connect) is left alone.
+//! - A Closed thread takes no replies. A conversation shared with other organizations (Slack
+//!   Connect) follows the same rules: a person from the other organization replies into the
+//!   thread only through a linked member account that may comment on it.
 //! - The comment is marked `via: slack`, so [`super::origin_mirror`] never posts it back.
 //!
 //! A reply that does not come across behaves as it did before this feature.
@@ -89,27 +90,46 @@ pub(super) async fn route(
     else {
         return Ok(Outcome::Pass);
     };
-    if super::slack::shared_outside(&install.token, &message.conversation).await {
-        return Ok(Outcome::Pass);
-    }
     if closed {
-        note_once(state, install, message, thread, "origin-closed-note", CLOSED_NOTE).await?;
+        note_once(
+            state,
+            install,
+            message,
+            thread,
+            "origin-closed-note",
+            CLOSED_NOTE,
+        )
+        .await?;
         return Ok(Outcome::Handled(true));
     }
     let linked = super::audience::linked_actor(state, install.id, &message.user).await?;
     let reads = match (linked, project) {
-        (Some(actor), Some(project)) => state
-            .authz
-            .check(actor, org, project, "read")
-            .await
-            .is_ok(),
+        (Some(actor), Some(project)) => {
+            state.authz.check(actor, org, project, "read").await.is_ok()
+        }
         _ => false,
     };
     if !reads {
-        note_once(state, install, message, Uuid::nil(), "origin-link-note", LINK_NOTE).await?;
+        note_once(
+            state,
+            install,
+            message,
+            Uuid::nil(),
+            "origin-link-note",
+            LINK_NOTE,
+        )
+        .await?;
         return Ok(Outcome::Pass);
     }
-    if !super::addressee::is_feedback(state, install, message, event_id).await? {
+    let in_sync_channel = super::thread_list::is_list_channel_for_thread(
+        &state.pool,
+        install.id,
+        thread,
+        &message.conversation,
+    )
+    .await?;
+    if !in_sync_channel && !super::addressee::is_feedback(state, install, message, event_id).await?
+    {
         return Ok(Outcome::Pass);
     }
     super::worker::list_comment(state, install, message, event_id, thread)
@@ -126,7 +146,10 @@ async fn note_once(
     kind: &str,
     text: &str,
 ) -> AppResult<()> {
-    let key: String = format!("{kind}:{}", message.user).chars().take(256).collect();
+    let key: String = format!("{kind}:{}", message.user)
+        .chars()
+        .take(256)
+        .collect();
     if super::thread_list::remember_event(&state.pool, install.id, thread, &key).await? {
         super::worker::tell(install, message, text).await?;
     }

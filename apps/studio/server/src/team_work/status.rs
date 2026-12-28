@@ -12,7 +12,7 @@
 //! reopens on real work only, and returns when that work settles or closes out (decision 3b0dca1d).
 //!
 //! Closed is the one end state and the only status set by hand (`team_work::lifecycle`), always
-//! with a reason. A thread whose delivery was stopped reads Closed (dropped) by mapping, not by a
+//! with a reason. A thread whose delivery was stopped reads Dropped by mapping, not by a
 //! stored row, so every way a delivery stops reads the same; a Reopen after the stop lifts it.
 use crate::AppState;
 use chrono::{DateTime, Duration, Utc};
@@ -33,6 +33,41 @@ pub(crate) type Unraised = (Uuid, String);
 /// unraised branch can change.
 fn candidate(attention: &Value) -> bool {
     attention["key"] == "done_no_change"
+}
+
+/// Why a person closed a thread, with the words the web app, Slack and agent reads show for it.
+/// A finished thread reads Closed; its detail line gives the reason. Only it carries the done mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CloseReason {
+    Finished,
+    Replaced,
+    Dropped,
+}
+
+impl CloseReason {
+    pub(crate) fn parse(reason: &str) -> Self {
+        match reason {
+            "finished" => Self::Finished,
+            "replaced" => Self::Replaced,
+            _ => Self::Dropped,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Finished => "Closed",
+            Self::Replaced => "Replaced",
+            Self::Dropped => "Dropped",
+        }
+    }
+}
+
+/// The words of a closed thread's status, from its attention; none while it is open.
+pub(crate) fn closed_label(attention: &Value) -> Option<&str> {
+    let status = &attention["status"];
+    (status["key"] == "closed")
+        .then(|| status["label"].as_str())
+        .flatten()
 }
 
 /// The latest Close or Reopen of a thread (`thread_closures`).
@@ -70,8 +105,6 @@ pub(crate) struct Facts<'a> {
     pub titles: &'a HashMap<Uuid, String>,
     /// The newest nudge of someone about this thread: who sent it and when.
     pub nudged: Option<(Uuid, DateTime<Utc>)>,
-    /// The creator was told this thread went idle, after its last activity.
-    pub idle_notified: bool,
 }
 
 /// The short reason line a wait reads as.
@@ -89,12 +122,14 @@ fn detail(wf: &Value) -> Option<String> {
         )),
         "knowledge_acceptance" => text("Proposed knowledge waits for a decision"),
         "change_review" => text("A change waits for review"),
+        "change_checks" => wf["message"].as_str().map(str::to_owned),
         "change_held" => text("A change conflicts with its base branch"),
         "change_merging" => text("A change is merging"),
         "coding_subscription" => text("A coding subscription must be connected"),
         "message" => text("Waiting for a message"),
         "failed" => text("The agent session failed; retry it"),
-        "blocked" | "retry" => text("Delivery needs attention"),
+        "blocked" | "retry" | "environment_stopped" => text("Delivery needs attention"),
+        "environment" if wf["waitsForMachine"] == true => text("Waiting for a free machine"),
         "environment" => text("Preparing the delivery environment"),
         _ => None,
     }
@@ -142,7 +177,7 @@ fn status(key: &str, detail: Option<String>, action: Value) -> Value {
     json!({"key":key,"label":label(key),"detail":detail,"waitingOn":Value::Null,"action":action,"closed":Value::Null})
 }
 
-/// Closed, with its reason as the detail and who closed it, when.
+/// Closed, worded by its reason, with the detail and who closed it, when.
 fn closed(
     reason: &str,
     replaced_by: Option<Uuid>,
@@ -162,6 +197,7 @@ fn closed(
         line.push_str(&format!(": {note}"));
     }
     let mut value = status("closed", Some(line), Value::Null);
+    value["label"] = json!(CloseReason::parse(reason).label());
     value["closed"] = json!({
         "reason": reason,
         "note": note,
@@ -195,7 +231,7 @@ pub(crate) fn derive(attention: &Value, facts: &Facts) -> Value {
             facts,
         );
     }
-    // A stopped delivery reads Closed (dropped) until a Reopen after the stop.
+    // A stopped delivery reads Dropped until a Reopen after the stop.
     if key == "stopped" {
         let (stopped_at, by) = facts.stopped.unwrap_or((facts.last_activity, None));
         if !facts.closure.is_some_and(|c| c.at >= stopped_at) {
@@ -214,6 +250,9 @@ pub(crate) fn derive(attention: &Value, facts: &Facts) -> Value {
     if matches!(key, "done" | "done_no_change")
         && let Some(reason) = facts.more_coming
     {
+        // A list reads on one line here; the thread shows its items and who claimed them.
+        let reason = crate::thread_conversation::remaining::detail(reason)
+            .unwrap_or_else(|| reason.to_owned());
         return status(
             "in_progress",
             Some(format!("More coming: {reason}")),
@@ -265,9 +304,6 @@ pub(crate) fn derive(attention: &Value, facts: &Facts) -> Value {
     let idle = || {
         let action = facts.starter.map_or(Value::Null, |s| nudge(s, facts));
         let mut line = String::from("Quiet for over 24 hours");
-        if facts.idle_notified {
-            line.push_str("; its creator was told");
-        }
         if let Some((by, at)) = facts.nudged.filter(|(_, at)| *at > facts.last_activity) {
             line.push_str(&format!(
                 "; {} nudged on {}",
@@ -300,10 +336,13 @@ struct Stored {
     stopped: Option<(DateTime<Utc>, Option<Uuid>)>,
     rejoined: bool,
     nudged: Option<(Uuid, DateTime<Utc>)>,
-    idle_notified: bool,
 }
 
 async fn load(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, Stored> {
+    load_from_pool(&state.pool, ids).await
+}
+
+async fn load_from_pool(pool: &sqlx::PgPool, ids: &[Uuid]) -> HashMap<Uuid, Stored> {
     let rows = sqlx::query(&format!(
         "SELECT r.id,COALESCE(w.actor_id,r.creator_id) AS starter,GREATEST(r.updated_at,COALESCE(w.updated_at,r.updated_at),COALESCE((SELECT max(e.created_at) FROM thread_activity e WHERE e.thread_id=r.id AND e.kind IN ({})),r.updated_at)) AS last_activity, \
          (w.thread_id IS NOT NULL OR EXISTS(SELECT 1 FROM workspace_messages m WHERE m.thread_id=r.id) OR EXISTS(SELECT 1 FROM workspace_artifacts a WHERE a.thread_id=r.id) OR EXISTS(SELECT 1 FROM workspace_discussions d WHERE d.thread_id=r.id)) AS has_activity, \
@@ -311,16 +350,15 @@ async fn load(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, Stored> {
          k.state AS closure_state,k.reason AS closure_reason,k.replaced_by,k.note AS closure_note,k.set_by AS closure_by,k.set_at AS closure_at,\
          CASE WHEN w.state='stopped' THEN w.updated_at END AS stopped_at,\
          CASE WHEN w.state='stopped' THEN (SELECT e.actor_id FROM thread_activity e WHERE e.thread_id=r.id AND e.kind='outcome' AND e.data->>'state'='stopped' ORDER BY e.created_at DESC LIMIT 1) END AS stopped_by,\
-         (EXISTS(SELECT 1 FROM thread_activity j WHERE j.thread_id=r.id AND ((j.kind='joined' AND {live}) OR (j.kind='outcome' AND j.data->>'state'='reopened')) AND j.created_at>GREATEST(w.updated_at,CASE WHEN c.kind='done' THEN c.set_at END,(SELECT max(GREATEST(s.created_at,s.updated_at,s.approved_at,s.rejected_at)) FROM source_submissions s WHERE s.thread_id=r.id AND s.source_branch IS NOT NULL AND s.state IN ('merged','rejected')))) OR {open_work}) AS rejoined,\
-         (SELECT n.sender_id FROM thread_nudges n WHERE n.thread_id=r.id ORDER BY n.created_at DESC LIMIT 1) AS nudge_by,(SELECT max(n.created_at) FROM thread_nudges n WHERE n.thread_id=r.id) AS nudge_at,\
-         i.notified_at AS idle_notified_at \
-         FROM resources r LEFT JOIN team_work w ON w.thread_id=r.id LEFT JOIN thread_closeouts c ON c.thread_id=r.id LEFT JOIN thread_closures k ON k.thread_id=r.id LEFT JOIN thread_idle_notices i ON i.thread_id=r.id WHERE r.id=ANY($1)",
+         (EXISTS(SELECT 1 FROM thread_activity j WHERE j.thread_id=r.id AND ((j.kind='joined' AND {live}) OR (j.kind='outcome' AND j.data->>'state'='reopened')) AND j.created_at>GREATEST(w.updated_at,CASE WHEN c.kind='done' THEN c.set_at END,(SELECT max(GREATEST(s.created_at,s.updated_at,s.approved_at,s.rejected_at)) FROM source_submissions s WHERE s.thread_id=r.id AND s.source_branch IS NOT NULL AND s.state IN ('merged','rejected')),(SELECT max(x.merged_at) FROM thread_external_changes x WHERE x.thread_id=r.id))) OR {open_work}) AS rejoined,\
+         (SELECT n.sender_id FROM thread_nudges n WHERE n.thread_id=r.id ORDER BY n.created_at DESC LIMIT 1) AS nudge_by,(SELECT max(n.created_at) FROM thread_nudges n WHERE n.thread_id=r.id) AS nudge_at \
+         FROM resources r LEFT JOIN team_work w ON w.thread_id=r.id LEFT JOIN thread_closeouts c ON c.thread_id=r.id LEFT JOIN thread_closures k ON k.thread_id=r.id WHERE r.id=ANY($1)",
         super::attention::WORK_KINDS,
         live = super::attention::LIVE_JOIN,
         open_work = super::attention::open_work("r.id"),
     ))
     .bind(ids)
-    .fetch_all(&state.pool)
+    .fetch_all(pool)
     .await
     .inspect_err(|error| tracing::warn!(%error, "Thread status facts could not be read"))
     .unwrap_or_default();
@@ -360,9 +398,6 @@ async fn load(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, Stored> {
                         (Some(by), Some(at)) => Some((by, at)),
                         _ => None,
                     },
-                    idle_notified: row
-                        .get::<Option<DateTime<Utc>>, _>("idle_notified_at")
-                        .is_some_and(|at| at > last_activity),
                 },
             )
         })
@@ -442,6 +477,49 @@ async fn unraised_for(
     crate::source::changes::unraised(&state.pool, &threads).await
 }
 
+/// Whether a thread's settled status is `done`, derived through the same attention and `derive`
+/// rules as the Threads list and thread detail (without viewer-specific names, titles, or Git
+/// checks, which never change whether `status.key == "done"`).
+pub(crate) async fn is_thread_done(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    phase: &str,
+    execution: Option<&str>,
+) -> crate::error::AppResult<bool> {
+    let (mut attentions, _) = {
+        let mut conn = pool.acquire().await?;
+        super::attention::projections_in_tx(&mut conn, &[thread_id], Uuid::nil()).await?
+    };
+    let attention = crate::workspace::thread_attention(
+        attentions.remove(&thread_id),
+        phase,
+        execution,
+        true,
+        false,
+    );
+    let Some(stored) = load_from_pool(pool, &[thread_id]).await.remove(&thread_id) else {
+        return Ok(false);
+    };
+    let names = HashMap::new();
+    let titles = HashMap::new();
+    let facts = Facts {
+        viewer: Uuid::nil(),
+        starter: stored.starter,
+        last_activity: stored.last_activity,
+        now: Utc::now(),
+        has_activity: stored.has_activity,
+        names: &names,
+        unraised: None,
+        more_coming: stored.more_coming.as_deref(),
+        nudged: stored.nudged,
+        closure: stored.closure.as_ref(),
+        stopped: stored.stopped,
+        rejoined: stored.rejoined,
+        titles: &titles,
+    };
+    Ok(derive(&attention, &facts)["key"] == "done")
+}
+
 /// One thread's attention, from the detail: adds its `status`.
 pub(crate) async fn add_one(
     state: &AppState,
@@ -493,7 +571,6 @@ pub(crate) async fn add_one(
         unraised: unraised.get(&thread),
         more_coming: stored.more_coming.as_deref(),
         nudged: stored.nudged,
-        idle_notified: stored.idle_notified,
         closure: stored.closure.as_ref(),
         stopped: stored.stopped,
         rejoined: stored.rejoined,
@@ -555,7 +632,6 @@ pub(crate) async fn add_to_summaries(state: &AppState, actor: Uuid, summaries: &
             unraised: unraised.get(&thread),
             more_coming: s.more_coming.as_deref(),
             nudged: s.nudged,
-            idle_notified: s.idle_notified,
             closure: s.closure.as_ref(),
             stopped: s.stopped,
             rejoined: s.rejoined,
@@ -581,7 +657,6 @@ mod tests {
         /// The delivery stopped this many minutes after the last activity.
         stopped: Option<i64>,
         rejoined: bool,
-        notified: bool,
     }
     const BASE: Case = Case {
         unraised: None,
@@ -592,7 +667,6 @@ mod tests {
         closure: None,
         stopped: None,
         rejoined: false,
-        notified: false,
     };
 
     fn read_with(attention: Value, case: Case) -> Value {
@@ -629,7 +703,6 @@ mod tests {
                 unraised: case.unraised,
                 more_coming: case.more_coming,
                 nudged: None,
-                idle_notified: case.notified,
                 closure: closure.as_ref(),
                 stopped: case
                     .stopped
@@ -728,7 +801,9 @@ mod tests {
             read(open.clone(), None, false, false, false)["key"],
             "not_started"
         );
-        assert_eq!(read(open.clone(), None, false, true, true)["key"], "idle");
+        let idle = read(open.clone(), None, false, true, true);
+        assert_eq!(idle["key"], "idle");
+        assert_eq!(idle["detail"], "Quiet for over 24 hours");
         // Nothing to nudge on your own idle thread.
         assert_eq!(read(open, None, true, true, true)["action"], Value::Null);
     }
@@ -764,6 +839,18 @@ mod tests {
         );
         assert_eq!(more["key"], "in_progress");
         assert_eq!(more["detail"], "More coming: the migration lands next");
+        // A list of what is left reads on one line.
+        let list = read_with(
+            done.clone(),
+            Case {
+                more_coming: Some("- Rotate the old keys\n- Remove the fallback"),
+                ..BASE
+            },
+        );
+        assert_eq!(
+            list["detail"],
+            "More coming: Rotate the old keys; Remove the fallback"
+        );
         // Done never holds while something is open: attention decides, a "done" close-out forces nothing.
         let open =
             json!({"key":"needs_you","state":"Needs you","waitingFor":{"kind":"change_review"}});
@@ -875,6 +962,22 @@ mod tests {
         assert_eq!(joined["detail"], "Reopened: new work joined the thread");
         // A later close-out clears `rejoined` (the SQL compares with it): Done again.
         assert_eq!(read_with(done, BASE)["key"], "done");
+    }
+
+    #[test]
+    fn a_start_says_when_it_waits_for_a_free_machine() {
+        let start = |waiting: Value| {
+            let attention = json!({"key":"in_progress","state":"Working","waitingFor":waiting});
+            read_with(attention, BASE)["detail"].clone()
+        };
+        assert_eq!(
+            start(json!({"kind":"environment","actionRequired":false})),
+            "Preparing the delivery environment"
+        );
+        assert_eq!(
+            start(json!({"kind":"environment","actionRequired":false,"waitsForMachine":true})),
+            "Waiting for a free machine"
+        );
     }
 
     #[test]

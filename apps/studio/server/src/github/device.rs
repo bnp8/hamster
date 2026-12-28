@@ -126,9 +126,10 @@ async fn start_for(
 }
 
 const WAIT: Duration = Duration::from_secs(45);
+const WAIT_STEP: Duration = Duration::from_secs(1);
 
 pub(crate) async fn until_settled(state: &AppState, org: Uuid, member: Uuid) -> AppResult<()> {
-    until_settled_within(&state.pool, org, member, WAIT).await
+    until_settled_within(&state.pool, org, member, WAIT, WAIT_STEP).await
 }
 
 async fn until_settled_within(
@@ -136,14 +137,19 @@ async fn until_settled_within(
     org: Uuid,
     member: Uuid,
     limit: Duration,
+    step: Duration,
 ) -> AppResult<()> {
+    until_settled_with(limit, step, || progress(pool, org, member)).await
+}
+
+async fn until_settled_with<F, Fut>(limit: Duration, step: Duration, mut check: F) -> AppResult<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AppResult<Option<Progress>>>,
+{
     let deadline = Instant::now() + limit;
-    while progress(pool, org, member).await? == Some(Progress::Waiting) && Instant::now() < deadline
-    {
-        tokio::time::sleep(
-            Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
-        )
-        .await;
+    while check().await? == Some(Progress::Waiting) && Instant::now() < deadline {
+        tokio::time::sleep(step.min(deadline.saturating_duration_since(Instant::now()))).await;
     }
     Ok(())
 }
@@ -189,7 +195,10 @@ async fn run_with_tick(state: AppState, lease: Duration, renew: Duration, tick: 
         match device_store::claim_due_for(&state.pool, Some(&[]), lease).await {
             Ok(expired) => {
                 for code in expired {
-                    tokio::spawn(poll(state.clone(), code, lease, renew));
+                    studio_core::db_pool::spawn(
+                        "GitHub device codes",
+                        poll(state.clone(), code, lease, renew),
+                    );
                 }
             }
             Err(error) => tracing::warn!(%error, "GitHub device expiry sweep pending"),
@@ -202,7 +211,10 @@ async fn run_with_tick(state: AppState, lease: Duration, renew: Duration, tick: 
         match device_store::claim_due_for(&state.pool, handles.as_deref(), lease).await {
             Ok(due) => {
                 for code in due {
-                    tokio::spawn(poll(state.clone(), code, lease, renew));
+                    studio_core::db_pool::spawn(
+                        "GitHub device codes",
+                        poll(state.clone(), code, lease, renew),
+                    );
                 }
             }
             Err(error) => tracing::warn!(%error, "GitHub device codes pending"),
@@ -576,8 +588,9 @@ mod tests {
                 .execute(&pool)
                 .await?;
             let limit = Duration::from_secs(2);
+            let step = Duration::from_millis(250);
             let start = Instant::now();
-            until_settled_within(&pool, org, member, limit).await?;
+            until_settled_within(&pool, org, member, limit, step).await?;
             assert!(
                 start.elapsed() < Duration::from_millis(50),
                 "no code: returns at once"
@@ -589,7 +602,7 @@ mod tests {
                 set_progress_for_test(&settled_pool, org, member, None).await
             });
             let start = Instant::now();
-            until_settled_within(&pool, org, member, limit).await?;
+            until_settled_within(&pool, org, member, limit, step).await?;
             assert!(
                 start.elapsed() < Duration::from_millis(1200),
                 "approved: returns soon after"
@@ -597,7 +610,7 @@ mod tests {
             settlement.await??;
             set_progress_for_test(&pool, org, member, Some(Progress::Waiting)).await?;
             let start = Instant::now();
-            until_settled_within(&pool, org, member, limit).await?;
+            until_settled_within(&pool, org, member, limit, step).await?;
             assert!(
                 start.elapsed() >= limit,
                 "still waiting: holds to the limit"
@@ -605,5 +618,40 @@ mod tests {
             Ok(())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn until_settled_returns_immediately_when_settled_and_bounds_polls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Already settled: returns immediately after a single check.
+        let checks = AtomicUsize::new(0);
+        let started = Instant::now();
+        until_settled_with(Duration::from_secs(1), Duration::from_millis(50), || {
+            checks.fetch_add(1, Ordering::SeqCst);
+            async { Ok(None) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        // Still waiting: polls are bounded by limit / step.
+        let checks = AtomicUsize::new(0);
+        let limit = Duration::from_millis(120);
+        let step = Duration::from_millis(40);
+        let started = Instant::now();
+        until_settled_with(limit, step, || {
+            checks.fetch_add(1, Ordering::SeqCst);
+            async { Ok(Some(Progress::Waiting)) }
+        })
+        .await
+        .unwrap();
+        let count = checks.load(Ordering::SeqCst);
+        assert!(started.elapsed() >= limit);
+        assert!(
+            (3..=5).contains(&count),
+            "expected bounded poll count in 3..=5 for 120ms/40ms, got {count}"
+        );
     }
 }

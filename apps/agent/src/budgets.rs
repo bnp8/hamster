@@ -2,6 +2,7 @@
 // Match Adam’s public model boundary without changing its structured provider error.
 #![allow(clippy::result_large_err)]
 use crate::client::StudioClient;
+use crate::safety_identifier;
 use adam::model::{
     LanguageModel, ModelError, ModelRequest, ModelResult, ModelStream, ModelStreamPart, SharedModel,
 };
@@ -18,12 +19,46 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    sync::Arc,
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// Maximum `create_prototype` calls allowed in one Chief turn.
+pub(crate) const MAX_PROTOTYPES_PER_TURN: u32 = 3;
+const PROTOTYPE_SESSIONS: usize = 4096;
+static PROTOTYPE_TURNS: LazyLock<Mutex<HashMap<String, (String, u32)>>> =
+    LazyLock::new(Default::default);
+
+/// Enforce the per-turn `create_prototype` cap before invoking Studio.
+pub(crate) fn admit_prototype_call(session: &str, turn: &str) -> anyhow::Result<u32> {
+    let mut turns = PROTOTYPE_TURNS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if turns.len() >= PROTOTYPE_SESSIONS && !turns.contains_key(session) {
+        turns.clear();
+    }
+    let entry = turns
+        .entry(session.to_owned())
+        .or_insert_with(|| (turn.to_owned(), 0));
+    if entry.0 != turn {
+        *entry = (turn.to_owned(), 0);
+    }
+    if entry.1 >= MAX_PROTOTYPES_PER_TURN {
+        anyhow::bail!(
+            "create_prototype limit reached: at most {MAX_PROTOTYPES_PER_TURN} prototypes may be created in one turn. Summarize what you created or ask the member before creating more."
+        );
+    }
+    entry.1 += 1;
+    Ok(entry.1)
+}
+
 pub fn install() {
-    adam::model::install_model_wrapper(Some(Arc::new(|inner| Arc::new(BudgetedModel { inner }))));
+    adam::model::install_model_wrapper(Some(Arc::new(wrap)));
+}
+
+pub(crate) fn wrap(inner: SharedModel) -> SharedModel {
+    Arc::new(BudgetedModel { inner })
 }
 /// Observe ordinary model calls without enabling budget admission. Like `install`, it names
 /// earlier-turn files instead of resending them.
@@ -31,6 +66,8 @@ pub fn install_timing() {
     adam::model::install_model_wrapper(Some(Arc::new(timing::wrap)));
 }
 mod prompt_layout;
+mod reply_limit;
+mod stuck;
 mod timing;
 
 /// A user's files reach the model with the turn that sent them. In later turns they are
@@ -43,6 +80,42 @@ pub(crate) fn earlier_files_as_names(request: &mut ModelRequest) {
     let Some(current) = request.messages.iter().rposition(person) else {
         return;
     };
+    // Composer previews arrive as file parts. Claude's adapter treats files as
+    // documents, so mark inline raster previews as images before dispatch.
+    if let ModelMessage::User {
+        content: UserMessageContent::Parts(parts),
+        provider_options,
+        ..
+    } = &mut request.messages[current]
+    {
+        for part in parts.iter_mut() {
+            if let UserContentPart::File {
+                data,
+                media_type,
+                provider_options,
+                ..
+            } = part
+                && matches!(
+                    media_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                )
+            {
+                *part = UserContentPart::Image {
+                    image: data.clone(),
+                    media_type: Some(media_type.clone()),
+                    provider_options: provider_options.clone(),
+                };
+            }
+        }
+        // Adam attaches a message cache marker to the last block. The broker
+        // admits only a type and a validated base64 source on an image.
+        if matches!(parts.last(), Some(UserContentPart::Image { .. }))
+            && let Some(options) = provider_options.as_mut()
+            && let Some(Value::Object(anthropic)) = options.get_mut("anthropic")
+        {
+            anthropic.remove("cacheControl");
+        }
+    }
     for message in &mut request.messages[..current] {
         let ModelMessage::User {
             content: UserMessageContent::Parts(parts),
@@ -76,24 +149,55 @@ pub(crate) fn signals_discovery(auth: &adam_protocol::SessionAuthContext) -> boo
         Some(adam_protocol::AuthAttributeValue::One(run)) if run == "signals")
 }
 
-/// The signed job only receives one bounded analysis. Removing tools from the
-/// request and their events from the response keeps the native sandbox read-only.
-fn confine_signals_model(request: &mut ModelRequest, provider: &str) -> bool {
-    let active = adam::context::load_context().ok().is_some_and(|context| {
-        let guard = context.lock();
-        guard.get(&SESSION_KEY).is_some_and(|session| {
-            session
+#[derive(Clone, Copy, Default)]
+enum ToolPolicy {
+    #[default]
+    Ordinary,
+    Signals,
+    Knowledge,
+}
+
+/// How a call's stream is passed on, decided from its request.
+#[derive(Clone, Copy)]
+struct Confined {
+    tools: ToolPolicy,
+    answers_a_person: bool,
+}
+
+// Static filesystem and skill tools bypass the dynamic Studio catalog. Limit both
+// what the model sees and what Adam receives back from the provider.
+fn confine_model(request: &mut ModelRequest, provider: &str) -> Confined {
+    let policy = adam::context::load_context()
+        .ok()
+        .and_then(|context| {
+            let guard = context.lock();
+            let session = guard.get(&SESSION_KEY)?;
+            let auth = session
                 .auth
                 .current
                 .as_ref()
-                .or(session.auth.initiator.as_ref())
-                .is_some_and(signals_discovery)
+                .or(session.auth.initiator.as_ref())?;
+            Some(match auth.attributes.get("studio_dream_run") {
+                Some(adam_protocol::AuthAttributeValue::One(kind)) if kind == "knowledge" => {
+                    ToolPolicy::Knowledge
+                }
+                _ if signals_discovery(auth) => ToolPolicy::Signals,
+                _ => ToolPolicy::Ordinary,
+            })
         })
-    });
-    if active {
-        bound_signals_request(request, provider);
+        .unwrap_or_default();
+    match policy {
+        ToolPolicy::Knowledge => request.tools.retain(|tool| {
+            matches!(tool,
+            adam::model::ToolSpec::Function { name, .. } if crate::knowledge_dream::allowed(name))
+        }),
+        ToolPolicy::Signals => bound_signals_request(request, provider),
+        ToolPolicy::Ordinary => {}
     }
-    active
+    Confined {
+        tools: policy,
+        answers_a_person: reply_limit::answers_a_person(request),
+    }
 }
 
 /// Reasoning counts as output, so the analysis reasons at most at Low and its answer still
@@ -113,8 +217,28 @@ fn bound_signals_request(request: &mut ModelRequest, provider: &str) {
     }
 }
 
-fn signals_stream(stream: ModelStream, confined: bool) -> ModelStream {
-    if !confined {
+fn confined_stream(stream: ModelStream, confined: Confined) -> ModelStream {
+    reply_limit::finish(
+        allowed_stream(stream, confined.tools),
+        confined.answers_a_person,
+    )
+}
+
+fn allowed_stream(stream: ModelStream, policy: ToolPolicy) -> ModelStream {
+    if matches!(policy, ToolPolicy::Knowledge) {
+        return stream
+            .map(|part| match &part {
+                Ok(
+                    ModelStreamPart::ToolInputStart { tool_name, .. }
+                    | ModelStreamPart::ToolCall { tool_name, .. },
+                ) if !crate::knowledge_dream::allowed(tool_name) => {
+                    Err(error("This action is unavailable during knowledge review."))
+                }
+                _ => part,
+            })
+            .boxed();
+    }
+    if matches!(policy, ToolPolicy::Ordinary) {
         return stream;
     }
     stream
@@ -181,10 +305,9 @@ const SANDBOX_CREDENTIAL_REFUSALS: &[&str] = &[
 /// The sandbox refused to put the model credential on the call: nothing reached the
 /// provider, and the same call fails the same way until the connection changes. Its answer
 /// is a 500 (a 403 for a mismatch), which Adam's harness reissues, and each reissue
-/// reserved another call until the conversation's allowance ran out, so the person read
-/// "used its model allowance" instead of what failed. The call stops here instead, with
-/// the refusal's code as its message, which Studio shows as model access being
-/// unavailable (`ModelRefusal::MODEL_ACCESS_UNAVAILABLE`).
+/// reserved another call, so the person waited and read something else than what failed. The
+/// call stops here instead, with the refusal's code as its message, which Studio shows as
+/// model access being unavailable (`ModelRefusal::MODEL_ACCESS_UNAVAILABLE`).
 fn sandbox_credential_refusal(error: ModelError) -> ModelError {
     let refused = matches!(
         &error,
@@ -249,8 +372,6 @@ fn vertex_policy(policy: &Policy) -> ModelResult<()> {
         || !(1..=67_108_864).contains(&policy.max_input_bytes)
         || !(1..=16_777_216).contains(&policy.max_output_bytes)
         || !(1..=65_536).contains(&policy.max_tokens)
-        || policy.deadline_unix_ms <= now_ms()
-        || policy.deadline_unix_ms > now_ms().saturating_add(3_600_000)
     {
         return Err(error(
             "Vertex requires a finite current native model reservation",
@@ -259,16 +380,30 @@ fn vertex_policy(policy: &Policy) -> ModelResult<()> {
     Ok(())
 }
 
+/// Whether a call still runs under the policy it started with. Studio counts calls in hourly
+/// windows (`budget_id`, `deadline_unix_ms`): the next window is the same policy, so a call
+/// goes on when the hour ends.
 fn same_policy_identity(current: &Policy, original: &Policy) -> bool {
+    if original.budget_id.is_none() {
+        return current.kind == original.kind
+            && current.deadline_unix_ms == original.deadline_unix_ms;
+    }
     current.kind == original.kind
-        && current.deadline_unix_ms == original.deadline_unix_ms
-        && (original.budget_id.is_none()
-            || (current.budget_id == original.budget_id
-                && current.connection_id == original.connection_id
-                && current.connection_revision == original.connection_revision
-                && current.max_input_bytes == original.max_input_bytes
-                && current.max_output_bytes == original.max_output_bytes
-                && current.max_tokens == original.max_tokens))
+        && current.budget_id.is_some()
+        && current.connection_id == original.connection_id
+        && current.connection_revision == original.connection_revision
+        && current.max_input_bytes == original.max_input_bytes
+        && current.max_output_bytes == original.max_output_bytes
+        && current.max_tokens == original.max_tokens
+}
+/// The longest one model call may run.
+const MAX_CALL: Duration = Duration::from_secs(30 * 60);
+/// When a call that starts now must end. A policy without a window names its own end.
+fn call_deadline(policy: &Policy) -> u64 {
+    if policy.budget_id.is_none() {
+        return policy.deadline_unix_ms;
+    }
+    now_ms().saturating_add(u64::try_from(MAX_CALL.as_millis()).unwrap_or(u64::MAX))
 }
 pub(crate) fn scope() -> ModelResult<(StudioClient, adam_protocol::SessionAuthContext)> {
     let ctx = adam::context::load_context().map_err(error)?;
@@ -420,15 +555,28 @@ pub(crate) fn request_bytes(
                 content: AssistantMessageContent::Parts(parts),
                 ..
             } => parts.iter().all(|p| match p {
-                AssistantContentPart::File { .. } | AssistantContentPart::Custom { .. } => false,
+                AssistantContentPart::File { .. } => false,
+                // The Anthropic client retains this response diagnostic in
+                // history but never projects it into a provider request.
+                AssistantContentPart::Custom { kind, .. } => kind == "anthropic.message_start",
                 AssistantContentPart::ToolResult {
                     output,
                     provider_executed,
+                    tool_name,
                     ..
-                } => *provider_executed != Some(true) && output_is_inline(output),
+                } => {
+                    (*provider_executed != Some(true)
+                        || matches!(tool_name.as_str(), "web_search" | "search_web"))
+                        && output_is_inline(output)
+                }
                 AssistantContentPart::ToolCall {
-                    provider_executed, ..
-                } => *provider_executed != Some(true),
+                    provider_executed,
+                    tool_name,
+                    ..
+                } => {
+                    *provider_executed != Some(true)
+                        || matches!(tool_name.as_str(), "web_search" | "search_web")
+                }
                 AssistantContentPart::Text { .. }
                 | AssistantContentPart::Reasoning { .. }
                 | AssistantContentPart::ToolApprovalRequest { .. } => true,
@@ -446,9 +594,10 @@ pub(crate) fn request_bytes(
     if request
         .tools
         .iter()
-        .any(|t| matches!(t, adam::model::ToolSpec::Provider { .. }))
+        .any(|t| matches!(t, adam::model::ToolSpec::Provider { name, id, .. }
+            if !matches!(name.as_str(), "web_search" | "search_web") || !matches!(id.as_str(), "openai.web_search" | "anthropic.web_search_20250305" | "openai.openrouter:web_search")))
     {
-        return Err(error("Bounded model calls reject provider-executed tools"));
+        return Err(error("Bounded model calls admit only configured native web search among provider tools"));
     }
     if let Some(options) = &request.provider_options {
         for (provider, namespace) in options {
@@ -456,8 +605,9 @@ pub(crate) fn request_bytes(
                 .as_object()
                 .ok_or_else(|| error("Invalid provider options"))?;
             if object.keys().any(|key| {
-                if key == "safetyIdentifier" {
-                    // The authenticated SDK harness adds this principal digest. Accept only
+                if key == safety_identifier::HARNESS || key == safety_identifier::OPENAI {
+                    // The authenticated SDK harness adds this principal digest, and
+                    // `safety_identifier::place` gives it OpenAI's field name. Accept only
                     // that exact value, never an authored identity or an external state input.
                     return provider != "openai"
                         || auth.is_none_or(|auth| {
@@ -466,6 +616,16 @@ pub(crate) fn request_bytes(
                                     adam_harness::provider_safety::invocation_owner_key(Some(auth))
                                         .as_str(),
                                 )
+                        });
+                }
+                if key == "metadata" {
+                    // Adam adds Anthropic's equivalent safety identifier. It must
+                    // be the authenticated principal digest, with no extra fields.
+                    return provider != "anthropic"
+                        || auth.is_none_or(|auth| {
+                            object[key] != json!({
+                                "userId": adam_harness::provider_safety::invocation_owner_key(Some(auth))
+                            })
                         });
                 }
                 ![
@@ -540,16 +700,17 @@ fn watch(
     original: Policy,
     abort: adam::CancelToken,
 ) -> Watch {
+    let deadline = call_deadline(&original);
     Watch(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         loop {
             interval.tick().await;
-            let live = if now_ms() >= original.deadline_unix_ms {
+            let live = if now_ms() >= deadline {
                 false
             } else {
                 tokio::select! {
                     result=policy(&client, &scope, &provider, &model)=>matches!(result,Ok(p) if same_policy_identity(&p, &original)),
-                    _=tokio::time::sleep(Duration::from_millis(original.deadline_unix_ms.saturating_sub(now_ms())))=>false,
+                    _=tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(now_ms())))=>false,
                 }
             };
             if !live {
@@ -577,14 +738,20 @@ impl LanguageModel for BudgetedModel {
         // Before anything validates, hashes or sends the request: the output its model
         // selection asks for is this agent's own option and not a provider's.
         crate::model_broker::apply_selected_output(&mut request);
-        let confined = confine_signals_model(&mut request, self.inner.provider());
+        let confined = confine_model(&mut request, self.inner.provider());
+        let stopped = stuck::check(&mut request);
         Box::pin(async move {
+            if let Some(stopped) = stopped {
+                return stopped;
+            }
             let mut timing = timing::Call::start(
                 self.inner.provider(),
                 self.inner.model_id(),
                 request.abort.clone(),
             );
             let model = crate::model_selection::bind_attached_model(self.inner.clone())?;
+            let endpoint = crate::model_selection::on_compatible_endpoint(model.model_id());
+            safety_identifier::place(&mut request, model.provider(), endpoint);
             let vertex = model.provider() == "google.vertex.chat";
             if vertex && !request.headers.is_empty() {
                 return Err(error("Native Vertex request headers are host-owned"));
@@ -602,7 +769,7 @@ impl LanguageModel for BudgetedModel {
                     crate::model_broker::stream(model.clone(), request, scope, bytes).await;
                 return timing
                     .open(result)
-                    .map(|stream| signals_stream(stream, confined));
+                    .map(|stream| confined_stream(stream, confined));
             }
             let mut observation = crate::telemetry::inference::Observation::new(
                 model.provider(),
@@ -619,7 +786,7 @@ impl LanguageModel for BudgetedModel {
             if original.kind == "unmetered" {
                 timing.dispatch("model_dispatch");
                 let result = model.stream(request).await;
-                return Ok(signals_stream(
+                return Ok(confined_stream(
                     observation.stream(timing.open(result)?),
                     confined,
                 ));
@@ -635,7 +802,7 @@ impl LanguageModel for BudgetedModel {
                 observation,
             )
             .await
-            .map(|stream| signals_stream(stream, confined))
+            .map(|stream| confined_stream(stream, confined))
         })
     }
 }
@@ -655,7 +822,7 @@ async fn metered_stream(
     if !["bounded_calls", "strict_tokens"].contains(&original.kind.as_str()) {
         return Err(error("Unknown native budget policy"));
     }
-    if now_ms() >= original.deadline_unix_ms {
+    if now_ms() >= call_deadline(&original) {
         return Err(error("Native model budget deadline expired"));
     }
     let bytes = request_bytes(&request, Some(&auth))?;
@@ -1212,6 +1379,64 @@ mod tests {
         assert!(request_bytes(&request).is_err());
     }
     #[test]
+    fn openai_safety_identifier_is_only_the_authenticated_digest() {
+        let auth = adam_protocol::SessionAuthContext {
+            authenticator: "oidc".into(),
+            issuer: Some("https://identity.example".into()),
+            principal_id: "member".into(),
+            principal_type: "user".into(),
+            subject: Some("member".into()),
+            attributes: Default::default(),
+        };
+        let digest = adam_harness::provider_safety::invocation_owner_key(Some(&auth));
+        let request = |provider: &str, value: Value| ModelRequest {
+            provider_options: json!({provider: {"safety_identifier": value}})
+                .as_object()
+                .cloned(),
+            ..ModelRequest::new(vec![ModelMessage::user_text("hello")])
+        };
+        let accepted = |provider: &str, value: Value, auth| {
+            super::request_bytes(&request(provider, value), auth).is_ok()
+        };
+        assert!(accepted("openai", json!(digest), Some(&auth)));
+        assert!(!accepted("openai", json!(digest), None));
+        assert!(!accepted("openai", json!("a".repeat(64)), Some(&auth)));
+        assert!(!accepted("anthropic", json!(digest), Some(&auth)));
+    }
+    #[test]
+    fn anthropic_metadata_accepts_only_the_authenticated_safety_identifier() {
+        let auth = adam_protocol::SessionAuthContext {
+            authenticator: "oidc".into(),
+            issuer: Some("https://identity.example".into()),
+            principal_id: "member".into(),
+            principal_type: "user".into(),
+            subject: Some("member".into()),
+            attributes: Default::default(),
+        };
+        let metadata = json!({
+            "userId": adam_harness::provider_safety::invocation_owner_key(Some(&auth))
+        });
+        let request = |provider: &str, metadata: Value| ModelRequest {
+            provider_options: Some(
+                json!({provider: {"metadata": metadata}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            ..ModelRequest::new(vec![ModelMessage::user_text("hello")])
+        };
+        assert!(super::request_bytes(&request("anthropic", metadata.clone()), Some(&auth)).is_ok());
+        assert!(super::request_bytes(&request("anthropic", metadata.clone()), None).is_err());
+        assert!(super::request_bytes(&request("openai", metadata), Some(&auth)).is_err());
+        for wrong in [
+            json!({"userId":"forged"}),
+            json!({"userId":null}),
+            json!({"userId":adam_harness::provider_safety::invocation_owner_key(Some(&auth)),"extra":"value"}),
+        ] {
+            assert!(super::request_bytes(&request("anthropic", wrong), Some(&auth)).is_err());
+        }
+    }
+    #[test]
     fn standard_request_options_contribute_to_bounded_input_and_identity() {
         let mut request = ModelRequest::new(vec![ModelMessage::user_text("same prompt")]);
         let baseline = request_bytes(&request).unwrap();
@@ -1266,7 +1491,6 @@ mod tests {
                 json!("f3b34820-e3b8-4c5a-8719-51e7da90a013"),
             ),
             ("connectionRevision", json!(2)),
-            ("deadlineUnixMs", json!(now_ms() + 120_000)),
         ] {
             let mut changed = receipt.clone();
             changed["policy"][key] = invalid;
@@ -1284,13 +1508,35 @@ mod tests {
             ("maxOutputBytes", json!(0)),
             ("maxTokens", json!(0)),
             ("maxTokens", json!(65537)),
-            ("deadlineUnixMs", json!(now_ms() - 1)),
         ] {
             let mut changed = value.clone();
             changed[key] = invalid;
             let policy: Policy = serde_json::from_value(changed).unwrap();
             assert!(vertex_policy(&policy).is_err(), "{key}");
         }
+    }
+
+    /// An hour that ends during a call opens another window for the same policy, so the call
+    /// goes on, for at most 30 minutes from its start.
+    #[test]
+    fn a_call_goes_on_when_its_hour_ends() {
+        let window = |id: uuid::Uuid, ends: u64| {
+            serde_json::from_value::<Policy>(json!({"kind":"bounded_calls","budgetId":id,
+                "connectionId":"6d0f9a5e-2f5a-4c55-8a7e-0d8f0c1b2a3d","connectionRevision":1,
+                "maxInputBytes":1024,"maxOutputBytes":2048,"maxTokens":512,"deadlineUnixMs":ends}))
+            .unwrap()
+        };
+        let ending = window(uuid::Uuid::new_v4(), now_ms() + 1);
+        let next = window(uuid::Uuid::new_v4(), now_ms() + 3_600_000);
+        assert!(same_policy_identity(&next, &ending));
+        let left = call_deadline(&ending) - now_ms();
+        assert!((1_790_000..=1_800_000).contains(&left), "{left}");
+        // A policy without a window still names its own end.
+        let own = Policy {
+            budget_id: None,
+            ..ending
+        };
+        assert_eq!(call_deadline(&own), own.deadline_unix_ms);
     }
     #[test]
     fn bounded_calls_reject_opaque_custom_history_before_reservation() {
@@ -1411,11 +1657,68 @@ mod tests {
             serde_json::from_value(json!({"role":"user","kind":"context.state","content":"state"}))
                 .unwrap(),
         ]);
+        if let ModelMessage::User {
+            provider_options, ..
+        } = &mut current.messages[0]
+        {
+            *provider_options = Some(
+                serde_json::from_value(
+                    json!({"anthropic":{"cacheControl":{"type":"ephemeral"},"effort":"low"}}),
+                )
+                .unwrap(),
+            );
+        }
         earlier_files_as_names(&mut current);
+        assert_eq!(
+            serde_json::to_value(&current.messages[0]).unwrap()["providerOptions"]["anthropic"],
+            json!({"effort":"low"})
+        );
         assert!(request_bytes(&current).unwrap().len() > 700_000);
+        assert_eq!(
+            serde_json::to_value(&current.messages[0]).unwrap()["content"][1]["type"],
+            "image"
+        );
+    }
+
+    #[test]
+    fn create_prototype_is_capped_at_three_per_turn() {
+        let session = format!("proto-session-{}", uuid::Uuid::new_v4());
+        assert_eq!(admit_prototype_call(&session, "turn_1").unwrap(), 1);
+        assert_eq!(admit_prototype_call(&session, "turn_1").unwrap(), 2);
+        assert_eq!(admit_prototype_call(&session, "turn_1").unwrap(), 3);
+        let err = admit_prototype_call(&session, "turn_1").unwrap_err();
+        assert!(err.to_string().contains("at most 3 prototypes"), "{err}");
+        // A new turn resets the per-turn budget.
+        assert_eq!(admit_prototype_call(&session, "turn_2").unwrap(), 1);
     }
 }
 
 #[cfg(test)]
 #[path = "budgets/smoke.rs"]
 pub(crate) mod smoke;
+
+#[cfg(test)]
+mod anthropic_history_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_anthropic_response_metadata_can_continue_after_tools() {
+        let request = |kind: &str| {
+            ModelRequest {
+            messages: vec![ModelMessage::Assistant {
+                content: AssistantMessageContent::Parts(vec![AssistantContentPart::Custom {
+                    kind: kind.into(),
+                    provider_options: Some(json!({"anthropic":{"id":"msg_test","model":"test","usage":{"input_tokens":2}}}).as_object().unwrap().clone()),
+                }]),
+                provider_options: None,
+            }],
+            ..ModelRequest::new(vec![])
+        }
+        };
+        let bytes = request_bytes(&request("anthropic.message_start"), None).unwrap();
+        assert!(String::from_utf8(bytes).unwrap().contains("msg_test"));
+        for kind in ["anthropic.fallback", "provider.custom", ""] {
+            assert!(request_bytes(&request(kind), None).is_err());
+        }
+    }
+}

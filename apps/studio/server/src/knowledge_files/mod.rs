@@ -1,10 +1,16 @@
 //! Filesystem OKF knowledge: the only store for documents, decisions and the graph.
 //! PostgreSQL stores only heads/receipts and exact S3 references, never file bytes.
 pub(crate) mod acceptance;
+#[cfg(test)]
+mod access_lock_smoke;
 mod amend;
 pub mod artifacts;
 #[cfg(test)]
 mod binding_repair_smoke;
+pub(crate) mod build;
+mod changes;
+#[cfg(test)]
+mod connections_smoke;
 pub(crate) mod context;
 mod create;
 pub(crate) mod decision_items;
@@ -13,12 +19,15 @@ mod drafts;
 pub(crate) mod graph;
 pub(crate) mod grep;
 pub(crate) mod guidance;
+pub(crate) mod lesson_index;
 mod lesson_topics;
 pub(crate) mod lesson_uses;
 #[cfg(test)]
 mod lesson_uses_smoke;
 mod lessons;
+pub(crate) mod maintenance;
 pub(crate) use decisions::{SameDecision, find_same_decision};
+pub use maintenance::run as run_maintenance;
 #[cfg(test)]
 mod lifecycle_smoke;
 mod normalize;
@@ -27,7 +36,10 @@ pub(crate) mod origin_threads;
 mod own;
 mod read_page;
 pub(crate) mod request_scope;
+#[cfg(test)]
+mod restored_smoke;
 mod retrieval;
+pub(crate) use retrieval::open_decisions;
 pub mod revision_lines;
 mod selection;
 pub(crate) mod storage;
@@ -129,6 +141,8 @@ fn proposed_files(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Read {
+    changes: Option<changes::Cursor>,
+    visible: Option<Vec<Uuid>>,
     revision: Option<Uuid>,
     /// Present for a paged read (`read_page`); absent, the whole revision in one reply.
     page: Option<read_page::Page>,
@@ -409,7 +423,10 @@ fn strip_decision(base: &[(Uuid, String, String, ObjectRef)], file: File) -> App
     if base.iter().any(|b| b.0 == file.id && b.2 == file.content) {
         return Ok(file);
     }
-    let mut file = normalize::file(file);
+    let mut file = normalize::file(File {
+        content: normalize::storable(file.content),
+        ..file
+    });
     // `validate` still reports content whose frontmatter is not YAML.
     let Ok((mut metadata, body)) = okf::split(&file.content) else {
         return Ok(file);
@@ -508,6 +525,25 @@ pub(crate) async fn readable_by_all(
     Ok(visible)
 }
 
+/// Whether `actor_id` may approve (decide) `doc_id` in `project_id`: checks both
+/// project-level `approve` and file-level `approve` (including governed document policies).
+pub(crate) async fn can_approve(
+    state: &AppState,
+    actor_id: Uuid,
+    org_id: Uuid,
+    project_id: Uuid,
+    doc_id: Uuid,
+) -> AppResult<bool> {
+    let authority = Authority {
+        actor_id,
+        org_id,
+        project_id,
+        grant: None,
+        native: None,
+    };
+    amend::may_approve(state, &authority, doc_id).await
+}
+
 /// Trusted identity supplied by either the existing grant boundary or native context.
 struct Authority<'a> {
     actor_id: Uuid,
@@ -516,6 +552,15 @@ struct Authority<'a> {
     grant: Option<&'a Grant>,
     native: Option<&'a crate::intelligence::ExecutionContext>,
 }
+impl Authority<'_> {
+    // Private activity metadata. The timeline removes connection IDs before rendering.
+    fn connection(&self) -> Option<Uuid> {
+        self.grant
+            .map(|grant| grant.id)
+            .or_else(|| self.native.and_then(|context| context.external_grant_id))
+    }
+}
+
 impl<'a> From<&'a Grant> for Authority<'a> {
     fn from(grant: &'a Grant) -> Self {
         Self {
@@ -539,7 +584,19 @@ async fn authorize(state: &AppState, authority: &Authority<'_>, action: &str) ->
     }
     if let Some(context) = authority.native {
         if let Some(id) = context.external_grant_id {
-            let grant = agent_access::active_grant(state, id, authority.project_id).await?;
+            let grant = if action == "read"
+                && let Some(conversation) = context.conversation_id
+            {
+                agent_access::active_grant_for_chat_link(
+                    state,
+                    id,
+                    authority.project_id,
+                    conversation,
+                )
+                .await?
+            } else {
+                agent_access::active_grant(state, id, authority.project_id).await?
+            };
             if grant.actor_id != authority.actor_id
                 || grant.project_id != authority.project_id
                 || grant.org_id != authority.org_id
@@ -547,11 +604,30 @@ async fn authorize(state: &AppState, authority: &Authority<'_>, action: &str) ->
                 return Err(AppError::Forbidden);
             }
         }
-        for member in &context.audience {
-            state
-                .authz
-                .check(*member, authority.org_id, authority.project_id, "read")
-                .await?;
+        let audience: Vec<Uuid> = context
+            .audience
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if audience.len() > 500 {
+            return Err(AppError::Forbidden);
+        }
+        if !audience.is_empty() {
+            let permitted: i64 = sqlx::query_scalar(
+                "SELECT count(DISTINCT actor.id) \
+                 FROM unnest($3::uuid[]) AS actor(id) \
+                 CROSS JOIN LATERAL authz_permitted_resources($1, actor.id, ARRAY[$2]::uuid[], 'read') AS r(id)",
+            )
+            .bind(authority.org_id)
+            .bind(authority.project_id)
+            .bind(&audience)
+            .fetch_one(&state.pool)
+            .await?;
+            if permitted != audience.len() as i64 {
+                return Err(AppError::Forbidden);
+            }
         }
     }
     state
@@ -569,6 +645,7 @@ fn empty_read(operation: &str) -> AppResult<Value> {
     Ok(match operation {
         "knowledge.search" => json!({"revision":null,"results":[]}),
         "knowledge.list" => json!({"revision":null,"documents":[]}),
+        "knowledge.lesson_index" => lesson_index::empty(),
         "knowledge.read" => json!({"revision":null,"files":[]}),
         "knowledge.accepted" => json!({"decisions":[]}),
         "vocabulary.glossary" | "vocabulary.terms" => json!({"revision":null,"terms":[]}),
@@ -588,19 +665,8 @@ async fn authorize_file(
     id: Uuid,
     action: &str,
 ) -> AppResult<()> {
-    let resource = sqlx::query("SELECT org_id,project_id,kind,data FROM resources WHERE id=$1")
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await?;
-    let Some(resource) = resource else {
+    if !governed_file(&state.pool, authority, id).await? {
         return Ok(());
-    };
-    if resource.get::<Uuid, _>("org_id") != authority.org_id
-        || resource.get::<Option<Uuid>, _>("project_id") != Some(authority.project_id)
-        || resource.get::<String, _>("kind") != "document"
-        || resource.get::<Value, _>("data")["format"] != "okf"
-    {
-        return Err(AppError::Forbidden);
     }
     state
         .authz
@@ -615,6 +681,48 @@ async fn authorize_file(
         }
     }
     Ok(())
+}
+
+/// [`authorize_file`] for a member's own authority, inside the transaction that then writes:
+/// it takes no connection of its own.
+async fn authorize_file_in(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    authority: &Authority<'_>,
+    id: Uuid,
+    action: &str,
+) -> AppResult<()> {
+    if !governed_file(&mut *conn, authority, id).await? {
+        return Ok(());
+    }
+    state
+        .authz
+        .check_in_tx(conn, authority.actor_id, authority.org_id, id, action)
+        .await
+}
+
+/// Whether file `id` has a document resource whose policy applies; refused when that resource
+/// belongs elsewhere.
+async fn governed_file(
+    db: impl sqlx::PgExecutor<'_>,
+    authority: &Authority<'_>,
+    id: Uuid,
+) -> AppResult<bool> {
+    let resource = sqlx::query("SELECT org_id,project_id,kind,data FROM resources WHERE id=$1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    let Some(resource) = resource else {
+        return Ok(false);
+    };
+    if resource.get::<Uuid, _>("org_id") != authority.org_id
+        || resource.get::<Option<Uuid>, _>("project_id") != Some(authority.project_id)
+        || resource.get::<String, _>("kind") != "document"
+        || resource.get::<Value, _>("data")["format"] != "okf"
+    {
+        return Err(AppError::Forbidden);
+    }
+    Ok(true)
 }
 
 async fn readable_files(
@@ -789,12 +897,11 @@ pub async fn execute_native(
             return Err(AppError::Forbidden);
         }
         let mut tx = state.pool.begin().await?;
-        crate::intelligence::knowledge::guard(
+        crate::intelligence::knowledge::guard_read(
             state,
             &mut tx,
             context,
             context.organization_id,
-            "read",
             true,
         )
         .await?;
@@ -832,6 +939,87 @@ pub async fn execute_native(
         }
         result => result,
     }
+}
+
+/// One knowledge hit returned by a single-project BM25 search inside `projects.search`.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectKnowledgeHit {
+    pub(crate) id: Uuid,
+    pub(crate) title: String,
+    pub(crate) doc_type: String,
+    pub(crate) standing: String,
+    pub(crate) path: String,
+    pub(crate) snippet: String,
+    pub(crate) rationale: Option<String>,
+    pub(crate) score: f64,
+    pub(crate) rank: usize,
+    pub(crate) revision: Uuid,
+}
+
+/// Runs a BM25 knowledge search on one project under a caller-verified per-project `state` and
+/// `context`. Returns an empty list when the project has no published knowledge head.
+pub(crate) async fn search_project_native_with_storage(
+    state: &AppState,
+    context: &crate::intelligence::ExecutionContext,
+    project_id: Uuid,
+    query: &str,
+    standing: Option<&str>,
+    types: &[String],
+    limit: usize,
+    storage: &Storage,
+) -> AppResult<Vec<ProjectKnowledgeHit>> {
+    let authority = Authority {
+        actor_id: context.actor_id,
+        org_id: context.organization_id,
+        project_id,
+        grant: None,
+        native: Some(context),
+    };
+    let graph = match retrieval::graph_at(state, &authority, None, storage).await {
+        Ok(graph) => graph,
+        Err(AppError::NotFound) if head(state, project_id).await?.is_none() => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
+    let hits = graph.search_current(query, standing, types, limit);
+    let mut results = Vec::with_capacity(hits.len());
+    for (rank, (id, score)) in hits.into_iter().enumerate() {
+        let summary = graph.summary(id);
+        results.push(ProjectKnowledgeHit {
+            id,
+            title: summary["title"].as_str().unwrap_or_default().to_owned(),
+            doc_type: summary["type"].as_str().unwrap_or_default().to_owned(),
+            standing: summary["standing"].as_str().unwrap_or_default().to_owned(),
+            path: summary["path"].as_str().unwrap_or_default().to_owned(),
+            snippet: graph.snippet(id, query),
+            rationale: graph.rationale(id).map(str::to_owned),
+            score: (score * 1000.0).round() / 1000.0,
+            rank,
+            revision: graph.revision,
+        });
+    }
+    Ok(results)
+}
+
+/// Reads one knowledge document in `project_id` under a caller-verified per-project `state`
+/// and `context`, reusing `knowledge.get` + provenance with an explicit [`Storage`]. `args` name
+/// it by `id` or `path`.
+pub(crate) async fn get_project_document_native_with_storage(
+    state: &AppState,
+    context: &crate::intelligence::ExecutionContext,
+    project_id: Uuid,
+    args: &Value,
+    storage: &Storage,
+) -> AppResult<Value> {
+    let authority = Authority {
+        actor_id: context.actor_id,
+        org_id: context.organization_id,
+        project_id,
+        grant: None,
+        native: Some(context),
+    };
+    execute_authorized(state, &authority, "knowledge.get", args, storage).await
 }
 
 /// Native history reads use the same project, file and audience authority as
@@ -952,6 +1140,27 @@ async fn execute_authorized(
                     .or(args["applicability"].as_str()),
             )
             .await?;
+            if let Some(expected) = args.get("referencesAt") {
+                if expected != &json!(head(state, grant.project_id).await?) {
+                    return Err(AppError::Conflict(
+                        "Knowledge changed. Search again.".into(),
+                    ));
+                }
+                let mut refs: Vec<Value> =
+                    serde_json::from_value(accepted).map_err(anyhow::Error::from)?;
+                let ids = refs
+                    .iter()
+                    .filter_map(|r| serde_json::from_value(r["fileId"].clone()).ok())
+                    .collect();
+                let visible = readable_files(state, grant, ids).await?;
+                refs.retain(|r| {
+                    serde_json::from_value::<Uuid>(r["fileId"].clone())
+                        .is_ok_and(|id| visible.contains(&id))
+                });
+                let more = refs.len() > 20;
+                refs.truncate(20);
+                return Ok(json!({"references":refs,"more":more}));
+            }
             let mut decisions = Vec::new();
             for reference in accepted.as_array().into_iter().flatten() {
                 let revision = serde_json::from_value(reference["revision"].clone())
@@ -967,13 +1176,22 @@ async fn execute_authorized(
             Ok(json!({"decisions":decisions}))
         }
         // Before the first publication there is no revision: an empty corpus, not an error.
-        "knowledge.search" | "knowledge.list" | "knowledge.context"
+        "knowledge.search" | "knowledge.list" | "knowledge.context" | "knowledge.lesson_index"
             if args["revision"].is_null() && head(state, grant.project_id).await?.is_none() =>
         {
             authorize(state, grant, "read").await?;
-            empty_read(operation)
+            let mut package = empty_read(operation)?;
+            if operation == "knowledge.context" {
+                package["verdictMode"] = json!(
+                    crate::source::changes::project_verdict_mode(state, grant.project_id).await?
+                );
+            }
+            Ok(package)
         }
-        "knowledge.search" | "knowledge.list" | "knowledge.neighbors" => {
+        "knowledge.search"
+        | "knowledge.list"
+        | "knowledge.neighbors"
+        | "knowledge.lesson_index" => {
             retrieval::execute(state, grant, operation, args, storage).await
         }
         "knowledge.get" => {
@@ -983,21 +1201,31 @@ async fn execute_authorized(
             with_discussion(state, grant.org_id, found).await
         }
         "knowledge.context" => {
-            let mut package = context::prepare(state, grant, args, storage).await?;
+            authorize(state, grant, "read").await?;
+            let Some(request) = args["request"].as_str() else {
+                return Err(invalid(
+                    "Provide the feature request text, an optional revision and optional seed document IDs.",
+                ));
+            };
+            if request.trim().is_empty() || request.len() > 8000 {
+                return Err(invalid("Provide a feature request up to 8000 characters."));
+            }
+            let overlap_fut = Box::pin(crate::workspace::overlap::check(
+                state,
+                grant.actor_id,
+                grant.org_id,
+                grant.project_id,
+                request,
+                None,
+            ));
+            let (package, overlap) =
+                tokio::join!(context::prepare(state, grant, args, storage), overlap_fut);
+            let mut package = package?;
             // The overlap check (decision 144ffc24): other threads on the same idea, judged by
             // meaning, which Chief names before it opens a thread.
-            if let Some(request) = args["request"].as_str() {
-                package["overlap"] = Box::pin(crate::workspace::overlap::check(
-                    state,
-                    grant.actor_id,
-                    grant.org_id,
-                    grant.project_id,
-                    request,
-                    None,
-                ))
-                .await
-                .json();
-            }
+            package["overlap"] = overlap.json();
+            package["verdictMode"] =
+                json!(crate::source::changes::project_verdict_mode(state, grant.project_id).await?);
             Ok(package)
         }
         // Line search for a delivery sandbox's `knowledge search` (`team.knowledge.search`);
@@ -1039,6 +1267,25 @@ async fn execute_authorized(
         "knowledge.read" => {
             let input: Read = serde_json::from_value(args.clone())
                 .map_err(|_| invalid("Invalid knowledge read."))?;
+            if let Some(ids) = input.visible {
+                if ids.len() > 200 {
+                    return Err(invalid("Check at most 200 documents at once."));
+                }
+                let visible = readable_files(state, grant, ids).await?;
+                let mut result = json!({"visible":visible});
+                if let Some(revision) = input.revision {
+                    let (_, base) =
+                        manifest_at(state, grant.project_id, Some(revision), storage).await?;
+                    for file in base.files.iter().filter(|file| visible.contains(&file.id)) {
+                        result["base"][file.id.to_string()] =
+                            json!([file.path, file.object.sha256()]);
+                    }
+                }
+                return Ok(result);
+            }
+            if let Some(cursor) = input.changes {
+                return changes::read(state, grant, storage, cursor, input.revision).await;
+            }
             match input.page {
                 Some(page) => read_page::read(state, grant, input.revision, page, storage).await,
                 None => read(state, grant, input.revision, storage).await,
@@ -1147,6 +1394,7 @@ async fn publish(
         })
         .collect();
     let mut files = Vec::with_capacity(proposed_set.len());
+    let mut dirty_ids = Vec::new();
     for file in proposed_set {
         // An unchanged file keeps its exact stored object version; only changed bytes upload.
         let unchanged = base
@@ -1156,6 +1404,7 @@ async fn publish(
         let object = match unchanged {
             Some(object) => object,
             None => {
+                dirty_ids.push(file.id);
                 let key = format!("projects/{}/files/{}", grant.project_id, file.id);
                 storage.put(&key, file.content.into_bytes()).await?
             }
@@ -1165,6 +1414,11 @@ async fn publish(
             path: file.path,
             object,
         });
+    }
+    for old in &base {
+        if !proposed.iter().any(|f| f.id == old.0) && !dirty_ids.contains(&old.0) {
+            dirty_ids.push(old.0);
+        }
     }
     let commit = Commit {
         project: grant.project_id,
@@ -1189,6 +1443,27 @@ async fn publish(
     )
     .await?;
     tx.commit().await?;
+    let base_pairs: Vec<(Uuid, &str)> = base
+        .iter()
+        .map(|(id, _, content, _)| (*id, content.as_str()))
+        .collect();
+    let proposed_pairs: Vec<(Uuid, &str)> = proposed
+        .iter()
+        .map(|file| (file.id, file.content.as_str()))
+        .collect();
+    crate::chat::alignment::on_files_published(
+        state,
+        grant.org_id,
+        grant.project_id,
+        grant.actor_id,
+        revision,
+        &base_pairs,
+        &proposed_pairs,
+    )
+    .await;
+    for file_id in dirty_ids {
+        crate::chat::unfurl::mark_dirty(&state.pool, "knowledge", file_id).await;
+    }
     Ok(publication_receipt(
         state,
         grant.project_id,
@@ -1218,16 +1493,19 @@ async fn with_discussion(state: &AppState, org: Uuid, mut found: Value) -> AppRe
         .await?
     );
     if found["document"]["standing"] == "proposed" {
-        let deciders: Vec<Uuid> = found["document"]["deciders"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|d| d.as_str().and_then(|d| Uuid::parse_str(d).ok()))
-            .collect();
+        let deciders: Vec<_> = decision_deciders(&found["document"]).collect();
         let thread = crate::thread_conversation::document_thread(&mut conn, id).await?;
         found["waitingOn"] = waiting_on(&mut conn, thread, &deciders, &found["discussion"]).await?;
     }
     Ok(found)
+}
+
+pub(crate) fn decision_deciders(document: &Value) -> impl Iterator<Item = Uuid> + '_ {
+    document["deciders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok()))
 }
 
 /// Who a proposal waits on: its named deciders, and the people asked to review it (shared with
@@ -1327,13 +1605,15 @@ async fn record_revisions(
             .bind(file.id.to_string())
             .fetch_one(&mut **tx)
             .await?;
-        let title = okf::parse(&file.content)
-            .map(|c| c.title)
-            .unwrap_or_default();
+        let concept = okf::parse(&file.content).map_err(invalid)?;
         let mut data = conversation::what_changed(previous.1, &file.content);
+        data["deciders"] = json!(concept.deciders);
+        if let Some(connection) = grant.connection() {
+            data["connection"] = json!(connection);
+        }
         data["from"] = json!(earlier + 1);
         data["to"] = json!(earlier + 2);
-        data["title"] = json!(title);
+        data["title"] = json!(concept.title);
         data["revision"] = json!(revision);
         data["documentId"] = json!(shown);
         data["previousRevision"] = json!(head);
@@ -1520,6 +1800,7 @@ async fn commit_head(
         .bind(revision)
         .execute(&mut **tx)
         .await?;
+    changes::index(tx, commit.project, revision, files).await?;
     artifacts::refresh(tx, commit.project, revision, files, titles).await
 }
 
@@ -1536,10 +1817,8 @@ pub(crate) async fn apply_system(
     storage: &Storage,
 ) -> AppResult<Uuid> {
     let mut tx = state.pool.begin().await?;
-    let revision = apply_system_tx(
-        state, &mut tx, project, actor, operation, None, upserts, storage,
-    )
-    .await?;
+    let revision =
+        apply_system_tx(&mut tx, project, actor, operation, None, upserts, storage).await?;
     tx.commit().await?;
     Ok(revision.0)
 }
@@ -1547,9 +1826,12 @@ pub(crate) async fn apply_system(
 /// As `apply_system`, inside the caller's transaction so receipts commit with the
 /// publication. `expected` refuses the change when the head moved since review.
 /// Returns the revision and whether it replays an earlier identical operation.
+///
+/// The transaction stays open while files are read from and written to storage. A caller that
+/// can say what it publishes before its transaction uses [`stage_system`] and
+/// [`commit_staged_tx`] instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_system_tx(
-    state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     project: Uuid,
     actor: Uuid,
@@ -1559,7 +1841,49 @@ pub(crate) async fn apply_system_tx(
     storage: &Storage,
 ) -> AppResult<(Uuid, bool)> {
     crate::integrations::operations::validate_operation(operation)?;
-    let fingerprint = digest(&serde_json::to_vec(&upserts).map_err(anyhow::Error::from)?);
+    let fingerprint = upserts_fingerprint(&upserts)?;
+    let (head, prior) = lock_head(tx, project, actor, operation, &fingerprint).await?;
+    if let Some(prior) = prior {
+        return Ok((prior, true));
+    }
+    if expected.is_some() && head != expected {
+        return Err(AppError::Conflict(
+            "Published knowledge changed; review the current revision first.".into(),
+        ));
+    }
+    // The caller holds a connection: the manifest is found on it, never on a second one.
+    let current = match head {
+        Some(head) => {
+            let reference = manifest_reference(&mut **tx, project, head)
+                .await?
+                .ok_or(AppError::NotFound)?;
+            let manifest = read_manifest(storage, project, head, reference).await?;
+            manifest_files(project, head, manifest, storage)
+                .await?
+                .files
+        }
+        None => Vec::new(),
+    };
+    let staged = stage_on(project, actor, operation, head, current, upserts, storage).await?;
+    staged.commit(tx).await?;
+    Ok((staged.revision, false))
+}
+
+fn upserts_fingerprint(upserts: &[(Uuid, String, String)]) -> AppResult<String> {
+    Ok(digest(
+        &serde_json::to_vec(upserts).map_err(anyhow::Error::from)?,
+    ))
+}
+
+/// Locks the project's head until the transaction ends. Returns it, and the revision an earlier
+/// identical operation published.
+async fn lock_head(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project: Uuid,
+    actor: Uuid,
+    operation: &str,
+    fingerprint: &str,
+) -> AppResult<(Option<Uuid>, Option<Uuid>)> {
     sqlx::query("INSERT INTO knowledge_file_heads(project_id) VALUES($1) ON CONFLICT DO NOTHING")
         .bind(project)
         .execute(&mut **tx)
@@ -1570,19 +1894,61 @@ pub(crate) async fn apply_system_tx(
     .bind(project)
     .fetch_one(&mut **tx)
     .await?;
-    if let Some(prior) = sqlx::query("SELECT revision,request_sha256 FROM knowledge_file_publications WHERE project_id=$1 AND actor_id=$2 AND operation_id=$3")
-        .bind(project).bind(actor).bind(operation).fetch_optional(&mut **tx).await?
+    let prior = sqlx::query("SELECT revision,request_sha256 FROM knowledge_file_publications WHERE project_id=$1 AND actor_id=$2 AND operation_id=$3")
+        .bind(project).bind(actor).bind(operation).fetch_optional(&mut **tx).await?;
+    if let Some(prior) = &prior
+        && prior.get::<String, _>("request_sha256") != fingerprint
     {
-        if prior.get::<String, _>("request_sha256") != fingerprint {
-            return Err(AppError::Conflict("Studio already used this request with different content. Reload the page and try again.".into()));
-        }
-        return Ok((prior.get("revision"), true));
+        return Err(AppError::Conflict("Studio already used this request with different content. Reload the page and try again.".into()));
     }
-    if expected.is_some() && head != expected {
-        return Err(AppError::Conflict(
-            "Published knowledge changed; review the current revision first.".into(),
-        ));
+    Ok((head, prior.map(|prior| prior.get("revision"))))
+}
+
+/// A system publication whose files and manifest are in storage, built on one exact head and
+/// not yet the project's head. Dropped without a commit, it publishes nothing.
+pub(crate) struct Staged {
+    commit: Commit,
+    revision: Uuid,
+    reference: Value,
+    files: Vec<ManifestFile>,
+    titles: std::collections::HashMap<Uuid, String>,
+}
+
+impl Staged {
+    /// Whether this is the publication of `upserts` on `head`.
+    pub(crate) fn is_for(
+        &self,
+        head: Option<Uuid>,
+        upserts: &[(Uuid, String, String)],
+    ) -> AppResult<bool> {
+        Ok(self.commit.head == head && self.commit.fingerprint == upserts_fingerprint(upserts)?)
     }
+
+    async fn commit(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> AppResult<()> {
+        commit_head(
+            tx,
+            &self.commit,
+            self.revision,
+            &self.reference,
+            &self.files,
+            &self.titles,
+        )
+        .await
+    }
+}
+
+/// Reads the project's files at `head` and writes `upserts` and the manifest that joins them to
+/// storage. Storage can be slow: call it before a transaction, then [`commit_staged_tx`] inside
+/// a short one.
+pub(crate) async fn stage_system(
+    state: &AppState,
+    project: Uuid,
+    actor: Uuid,
+    operation: &str,
+    head: Option<Uuid>,
+    upserts: Vec<(Uuid, String, String)>,
+    storage: &Storage,
+) -> AppResult<Staged> {
     let current = match head {
         Some(head) => {
             load_unchecked(state, project, Some(head), storage)
@@ -1591,6 +1957,25 @@ pub(crate) async fn apply_system_tx(
         }
         None => Vec::new(),
     };
+    stage_on(project, actor, operation, head, current, upserts, storage).await
+}
+
+/// [`stage_system`] for a caller that already read the project's files at `head`.
+async fn stage_on(
+    project: Uuid,
+    actor: Uuid,
+    operation: &str,
+    head: Option<Uuid>,
+    current: Vec<(Uuid, String, String, ObjectRef)>,
+    upserts: Vec<(Uuid, String, String)>,
+    storage: &Storage,
+) -> AppResult<Staged> {
+    crate::integrations::operations::validate_operation(operation)?;
+    let fingerprint = upserts_fingerprint(&upserts)?;
+    let upserts: Vec<(Uuid, String, String)> = upserts
+        .into_iter()
+        .map(|(id, path, content)| (id, path, normalize::storable(content)))
+        .collect();
     let mut all: Vec<File> = current
         .iter()
         .filter(|f| !upserts.iter().any(|u| u.0 == f.0))
@@ -1639,8 +2024,47 @@ pub(crate) async fn apply_system_tx(
         head,
     };
     let (revision, reference) = write_manifest(storage, &commit, &files).await?;
-    commit_head(tx, &commit, revision, &reference, &files, &titles).await?;
-    Ok((revision, false))
+    Ok(Staged {
+        commit,
+        revision,
+        reference,
+        files,
+        titles,
+    })
+}
+
+/// Makes `staged` the project's head inside the caller's transaction, without touching storage.
+/// Returns the revision and whether it replays an earlier identical operation, or `None` when
+/// the head moved since it was staged: nothing is published, and the caller stages it again.
+pub(crate) async fn commit_staged_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    staged: &Staged,
+) -> AppResult<Option<(Uuid, bool)>> {
+    let commit = &staged.commit;
+    let (head, prior) = lock_head(
+        tx,
+        commit.project,
+        commit.actor,
+        &commit.operation,
+        &commit.fingerprint,
+    )
+    .await?;
+    if let Some(prior) = prior {
+        return Ok(Some((prior, true)));
+    }
+    if head != commit.head {
+        return Ok(None);
+    }
+    staged.commit(tx).await?;
+    Ok(Some((staged.revision, false)))
+}
+
+/// How often a publication is loaded and staged again when the head keeps moving under it.
+pub(crate) const STAGE_ATTEMPTS: usize = 4;
+
+/// What a publication answers when the head moved under each of its [`STAGE_ATTEMPTS`].
+pub(crate) fn head_kept_moving() -> AppError {
+    AppError::Conflict("Published knowledge changed; review the current revision first.".into())
 }
 
 /// One exact published revision, typed for internal readers.
@@ -1699,6 +2123,16 @@ pub(crate) async fn load_unchecked(
     storage: &Storage,
 ) -> AppResult<Snapshot> {
     let (revision, manifest) = manifest_at(state, project, revision, storage).await?;
+    manifest_files(project, revision, manifest, storage).await
+}
+
+/// The files a published manifest names, from the cached graph or from storage.
+async fn manifest_files(
+    project: Uuid,
+    revision: Uuid,
+    manifest: Manifest,
+    storage: &Storage,
+) -> AppResult<Snapshot> {
     if let Some(graph) = graph::cached_graph(project, revision, storage.identity())
         && graph.nodes.len() == manifest.files.len()
         && manifest.files.iter().all(|file| {
@@ -1775,14 +2209,35 @@ async fn manifest_at(
         .flatten()
         .ok_or(AppError::NotFound)?,
     };
-    let reference: Value = sqlx::query_scalar(
+    let reference = manifest_reference(&state.pool, project, revision)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok((
+        revision,
+        read_manifest(storage, project, revision, reference).await?,
+    ))
+}
+
+async fn manifest_reference(
+    db: impl sqlx::PgExecutor<'_>,
+    project: Uuid,
+    revision: Uuid,
+) -> AppResult<Option<Value>> {
+    Ok(sqlx::query_scalar(
         "SELECT manifest_ref FROM knowledge_file_publications WHERE project_id=$1 AND revision=$2",
     )
     .bind(project)
     .bind(revision)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(AppError::NotFound)?;
+    .fetch_optional(db)
+    .await?)
+}
+
+async fn read_manifest(
+    storage: &Storage,
+    project: Uuid,
+    revision: Uuid,
+    reference: Value,
+) -> AppResult<Manifest> {
     let reference: ObjectRef = serde_json::from_value(reference).map_err(anyhow::Error::from)?;
     let manifest: Manifest =
         serde_json::from_slice(&storage.read(&reference).await?).map_err(anyhow::Error::from)?;
@@ -1794,7 +2249,43 @@ async fn manifest_at(
             "Published manifest identity mismatch.".into(),
         ));
     }
-    Ok((revision, manifest))
+    Ok(manifest)
+}
+
+pub(crate) async fn published_readable_candidates(
+    state: &AppState,
+    org: Uuid,
+    project: Uuid,
+    member: Uuid,
+    ids: Vec<Uuid>,
+) -> AppResult<Option<(Uuid, Vec<Uuid>)>> {
+    let visible = readable_by_all(state, org, project, &[member], ids).await?;
+    if visible.is_empty() {
+        return Ok(Some((Uuid::nil(), Vec::new())));
+    }
+    let Some(revision) = head(state, project).await? else {
+        return Ok(Some((Uuid::nil(), Vec::new())));
+    };
+    let reference = manifest_reference(&state.pool, project, revision).await?;
+    let load = async {
+        let reference = reference.ok_or(AppError::NotFound)?;
+        read_manifest(&Storage::configured()?, project, revision, reference).await
+    };
+    match load.await {
+        Ok(manifest) => {
+            let present = manifest
+                .files
+                .into_iter()
+                .map(|file| file.id)
+                .filter(|id| visible.contains(id))
+                .collect();
+            Ok(Some((revision, present)))
+        }
+        Err(error) => {
+            tracing::warn!(%project, %revision, %error, "review manifest could not be read");
+            Ok(None)
+        }
+    }
 }
 
 /// Public filesystem API uses the same opaque grant and live authority as System MCP.

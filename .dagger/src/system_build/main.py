@@ -3,7 +3,7 @@ import json
 from typing import Annotated
 import dagger
 from dagger import DefaultPath, dag, function, object_type
-from . import services, agent, environments
+from . import services, agent, environments, hosted_agent
 from .services import guarded
 
 RUST = "rust@sha256:620dbcd124499c59e2406d3741574b5c5838cf9eb9656f0c3a03948f79b02959"
@@ -157,17 +157,41 @@ class SystemBuild:
     async def test_agent(self, platform: str, source_inputs: dagger.Directory, source_identity: str,
                          source: Annotated[dagger.Directory, DefaultPath('/')], variables: str = '{}',
                          artifact_inputs: dagger.Directory | None = None) -> str:
-        entries = await agent.output(source, source_inputs, source_identity, platform, variables,
-                                     artifact_inputs).directory('/output').entries()
-        if not any(name.endswith('.tar.gz') for name in entries):
-            raise ValueError('Agent package is missing')
-        return json.dumps({'native_package_verified': True})
+        variants = [variables]
+        aws = hosted_agent.companion(platform, variables)
+        if aws:
+            variants.append(aws)
+        for variant in variants:
+            entries = await agent.output(source, source_inputs, source_identity, platform, variant,
+                                         artifact_inputs).directory('/output').entries()
+            if not any(name.endswith('.tar.gz') for name in entries):
+                raise ValueError('Agent package is missing')
+        return json.dumps({'native_package_verified': True, 'variants': len(variants)})
 
     @function
     def build_agent(self, platform: str, source_inputs: dagger.Directory, source_identity: str,
                     source: Annotated[dagger.Directory, DefaultPath('/')], variables: str = '{}',
                     artifact_inputs: dagger.Directory | None = None) -> dagger.Directory:
         return agent.release(source, source_inputs, source_identity, platform, variables, artifact_inputs)
+
+    @function
+    async def test_sandbox_agent(self, platform: str, source_inputs: dagger.Directory, source_identity: str,
+                                 source: Annotated[dagger.Directory, DefaultPath('/')], variables: str = '{}',
+                                 artifact_inputs: dagger.Directory | None = None) -> str:
+        entries = await self.build_sandbox_agent(platform, source_inputs, source_identity, source, variables,
+                                                 artifact_inputs).entries()
+        if sorted(entries) != ['agent.json', 'agent.tar.gz']:
+            raise ValueError('Mac sandbox agent bundle is incomplete')
+        return json.dumps({'sandbox_agent_bundle_verified': True, 'p384_studio_session_verified': True})
+
+    @function
+    def build_sandbox_agent(self, platform: str, source_inputs: dagger.Directory, source_identity: str,
+                            source: Annotated[dagger.Directory, DefaultPath('/')], variables: str = '{}',
+                            artifact_inputs: dagger.Directory | None = None) -> dagger.Directory:
+        # The bundle runs in a Mac installation's Linux arm64 sandboxes whatever the worker runs.
+        if platform != 'linux/arm64':
+            raise ValueError('The Mac sandbox agent is a linux/arm64 build')
+        return agent.sandbox_bundle(source, source_inputs, source_identity, variables, artifact_inputs)
 
     @function
     async def publish_agent(self, platform: str, artifacts: dagger.Directory, execution: str,

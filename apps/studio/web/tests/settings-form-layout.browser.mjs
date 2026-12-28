@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
+import { checkSettingsAlignment } from './settings-alignment.mjs';
 
 const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), server: { host: '127.0.0.1', port: 0 } });
 await server.listen();
@@ -25,6 +26,9 @@ await page.route('**/api/v1/identity/me/password', route => reply(route, { confi
 await page.route('**/api/v1/identity/me/password-policy', route => reply(route, { minLength: 8, hasUppercase: true, hasLowercase: true, hasNumber: true, hasSymbol: true }));
 await page.route('**/api/v1/identity/me/passkeys', route => reply(route, { passkeys: [] }));
 await page.route('**/api/v1/identity/me/totp', route => reply(route, { configured: false }));
+await page.route('**/api/v1/admin/secret-keys', route => reply(route, {
+  configured: true, currentKeyId: 'primary', problem: null, keys: [{ keyId: 'primary', current: true, present: true, secrets: 0 }],
+}));
 await page.route('**/api/v1/provider-library', route => reply(route, { canManageInstance: true, providers: [{ id: 'example', name: 'Example API', category: 'API', slot: 'model', methods: [{ id: 'key', name: 'API key', instruction: '', fields: [{ id: 'key', label: 'API key', secret: true, multiline: false, required: true, defaultValue: '' }] }] }] }));
 await page.route('**/api/v1/providers', route => reply(route, { canManageInstance: true, connections: [] }));
 await page.route('**/api/v1/admin/organizations/org-1', route => reply(route, {
@@ -77,15 +81,21 @@ try {
   await check('variables', 'Name', () => page.getByRole('button', { name: 'Add variable', exact: true }).click());
   await open('projects/project-1/source');
   await check('source', 'Repository name', async () => {
-    await page.getByRole('combobox', { name: 'Source provider settings', exact: true }).click();
-    await page.getByRole('option', { name: 'Built-in Git', exact: true }).click();
-    await page.locator('[role="option"]').filter({ hasText: /^Built-in Git$/ }).waitFor({ state: 'hidden' });
+    await page.getByRole('tab', { name: /^Built-in Git/ }).click();
     await page.getByRole('button', { name: 'Create repository', exact: true }).click();
   });
+  await open('secrets');
+  await checkSettingsAlignment(page, 'Encryption keys');
   await open('roles');
+  await checkSettingsAlignment(page, 'Custom roles');
   await check('roles', 'Name', () => page.getByRole('button', { name: 'Add custom role', exact: true }).click());
   await open('access');
   await check('access', 'Expires (optional)', () => page.getByRole('button', { name: 'Add access', exact: true }).click());
+  await page.setViewportSize({ width: 390, height: 844 });
+  await (await page.context().newCDPSession(page)).send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  await page.waitForFunction(() => matchMedia('(pointer: coarse)').matches);
+  const [panel, close] = await Promise.all([page.getByRole('dialog', { name: 'Settings', exact: true }).boundingBox(), page.getByRole('button', { name: 'Close settings', exact: true }).boundingBox()]);
+  assert.ok(close.y - panel.y < 24 && panel.x + panel.width - close.x - close.width < 24, 'On a touch screen Close settings keeps its place in the top right corner');
   assert.deepEqual(errors, []);
   console.log('Settings form rows, labels, and narrow layouts passed for identity, security, providers, variables, source, roles and access.');
 } finally {

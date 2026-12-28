@@ -14,7 +14,7 @@
 use super::decide;
 use crate::{
     AppState,
-    chat::{Install, Message, worker},
+    chat::{Install, Message, SharedFile, worker},
     error::{AppError, AppResult},
     knowledge_files::graph,
     thread_conversation::{self, Entry, Reason, Subject},
@@ -269,11 +269,7 @@ pub(crate) fn rank_suggestions(
 ) -> Vec<SuggestedTeammate> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for candidate in knowledge
-        .into_iter()
-        .chain(threads)
-        .chain(named)
-    {
+    for candidate in knowledge.into_iter().chain(threads).chain(named) {
         if excluded.contains(&candidate.member_id)
             || !readable.contains(&candidate.member_id)
             || !seen.insert(candidate.member_id)
@@ -404,29 +400,24 @@ pub(crate) async fn suggest_teammates(
 
     // (a) Authors/deciders of related accepted decisions/features in the same `applies_to` domain
     //     (filtered to documents readable by all active org members to prevent private title leaks).
-    let knowledge = knowledge_owner_suggestions(state, org, project, &all_ids, conversation_text, &names)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "offer_thread knowledge teammate suggestions skipped");
-            Vec::new()
-        });
+    let knowledge =
+        knowledge_owner_suggestions(state, org, project, &all_ids, conversation_text, &names)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "offer_thread knowledge teammate suggestions skipped");
+                Vec::new()
+            });
 
     // (b) Owners of recently finished (Done / Closed) related threads readable by all active
     //     org members (matching `ambient/retrieve.rs::thread_candidates` so restricted titles
     //     never leak onto a public Slack channel).
-    let threads = finished_thread_owner_suggestions(
-        state,
-        org,
-        project,
-        &all_ids,
-        conversation_text,
-        &names,
-    )
-    .await
-    .unwrap_or_else(|error| {
-        tracing::warn!(%error, "offer_thread finished-thread teammate suggestions skipped");
-        Vec::new()
-    });
+    let threads =
+        finished_thread_owner_suggestions(state, org, project, &all_ids, conversation_text, &names)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "offer_thread finished-thread teammate suggestions skipped");
+                Vec::new()
+            });
 
     // (c) Linked teammates explicitly named in the brainstorm who haven't spoken yet.
     let linked_members: Vec<(Uuid, String, Option<String>)> = member_rows
@@ -436,11 +427,7 @@ pub(crate) async fn suggest_teammates(
     let named = find_named_teammates(conversation_text, &linked_members);
 
     Ok(rank_suggestions(
-        knowledge,
-        threads,
-        named,
-        &excluded,
-        &readable,
+        knowledge, threads, named, &excluded, &readable,
     ))
 }
 
@@ -681,8 +668,15 @@ pub(crate) async fn post_offer(
         .collect::<Vec<_>>()
         .join("\n");
     let (title, brief) = distill_draft(raw_messages);
-    let suggestions =
-        suggest_teammates(state, org, project, install_id, &conversation_text, speakers).await?;
+    let suggestions = suggest_teammates(
+        state,
+        org,
+        project,
+        install_id,
+        &conversation_text,
+        speakers,
+    )
+    .await?;
     let offer_id = Uuid::new_v4();
     let inserted = sqlx::query(
         "INSERT INTO chat_thread_offers(id,install_id,org_id,project_id,decision_id,conversation_id,thread_id,title,brief,speakers,suggestions) \
@@ -724,11 +718,13 @@ pub(crate) async fn post_offer(
     };
     match post_result {
         Ok((_, message_ts)) => {
-            sqlx::query("UPDATE chat_thread_offers SET message_ts=$2, updated_at=now() WHERE id=$1")
-                .bind(offer_id)
-                .bind(&message_ts)
-                .execute(&state.pool)
-                .await?;
+            sqlx::query(
+                "UPDATE chat_thread_offers SET message_ts=$2, updated_at=now() WHERE id=$1",
+            )
+            .bind(offer_id)
+            .bind(&message_ts)
+            .execute(&state.pool)
+            .await?;
             let detail = json!({
                 "offerId": offer_id,
                 "messageTs": message_ts,
@@ -748,11 +744,14 @@ pub(crate) async fn post_offer(
             tracing::warn!(%install_id, %offer_id, %error, "ambient offer_thread post failed");
             // Remove the unposted row? Keep it dismissed? Removing allows retry only if desired,
             // but keeping fail-closed (one attempt per thread) matches ambient restraint.
-            sqlx::query("UPDATE chat_thread_offers SET state='dismissed', updated_at=now() WHERE id=$1")
-                .bind(offer_id)
-                .execute(&state.pool)
-                .await?;
-            let failure = json!({"failure": error.to_string().chars().take(500).collect::<String>()});
+            sqlx::query(
+                "UPDATE chat_thread_offers SET state='dismissed', updated_at=now() WHERE id=$1",
+            )
+            .bind(offer_id)
+            .execute(&state.pool)
+            .await?;
+            let failure =
+                json!({"failure": error.to_string().chars().take(500).collect::<String>()});
             sqlx::query(
                 "UPDATE chat_decisions SET posted=false, detail=detail||jsonb_build_object('post',$2::jsonb) WHERE id=$1",
             )
@@ -810,7 +809,10 @@ pub(crate) async fn handle_reaction_feedback(
     let Some(decision_id) = decision_id else {
         return Ok(false);
     };
-    let note = format!("offer_reaction:{}", reaction.trim().chars().take(64).collect::<String>());
+    let note = format!(
+        "offer_reaction:{}",
+        reaction.trim().chars().take(64).collect::<String>()
+    );
     record_calibration_label(pool, decision_id, "not_helpful", &note, None).await?;
     Ok(true)
 }
@@ -903,18 +905,24 @@ pub(crate) async fn handle_click(
         .unwrap_or_else(|| click.message_ts.clone());
     let title: String = row.get("title");
     let brief: String = row.get("brief");
-    let speakers: Vec<Speaker> =
-        serde_json::from_value(row.get("speakers")).unwrap_or_default();
+    let speakers: Vec<Speaker> = serde_json::from_value(row.get("speakers")).unwrap_or_default();
     let suggestions: Vec<SuggestedTeammate> =
         serde_json::from_value(row.get("suggestions")).unwrap_or_default();
     let current_state: String = row.get("state");
     let existing_thread: Option<Uuid> = row.get("hamster_thread_id");
     let acted_event_id: Option<String> = row.get("acted_event_id");
+    let looped_in: Vec<SuggestedTeammate> =
+        serde_json::from_value(row.get("looped_in")).unwrap_or_default();
     let workspace_id: String = row.get("workspace_id");
 
     // 1. Permission check: clicking user must be a linked Hamster member (unlinked users get an
     //    ephemeral link-account prompt via `active_link`) and able to start a thread in the project.
-    let Some(active) = worker::active_link(state, install, &message, None, false).await? else {
+    //    The prompt goes in the card's thread, not under the card itself.
+    let in_thread = Message {
+        thread: slack_thread_id.clone(),
+        ..message.clone()
+    };
+    let Some(active) = worker::active_link(state, install, &in_thread, None, false).await? else {
         return Ok(true);
     };
     if state
@@ -934,8 +942,47 @@ pub(crate) async fn handle_click(
         return Ok(true);
     }
 
-    // 2. Idempotency check if already settled.
+    // 2. Idempotency check if already settled: best-effort refresh the card so stale Start/Dismiss
+    //    buttons are replaced with the settled state even if the original card update failed.
     if current_state != "open" {
+        if current_state == "started" {
+            if let Some(tid) = existing_thread {
+                let thread_url = crate::system_mcp::links::thread(
+                    state.config.origin().trim_end_matches('/'),
+                    &tid.to_string(),
+                );
+                let looped_names: Vec<String> = looped_in.iter().map(|t| t.name.clone()).collect();
+                let blocks = crate::chat::slack::offer_card_started_blocks(
+                    &title,
+                    &thread_url,
+                    &looped_names,
+                );
+                if let Err(error) = crate::chat::slack::api::update_blocks(
+                    &install.token,
+                    &conversation_id,
+                    &card_ts,
+                    &format!("Started {PRODUCT_NAME} thread: {title}"),
+                    blocks,
+                )
+                .await
+                {
+                    tracing::warn!(offer_id = %click.offer_id, %error, "could not refresh started offer card");
+                }
+            }
+        } else {
+            let blocks = crate::chat::slack::offer_card_dismissed_blocks(&title);
+            if let Err(error) = crate::chat::slack::api::update_blocks(
+                &install.token,
+                &conversation_id,
+                &card_ts,
+                "Thread offer dismissed.",
+                blocks,
+            )
+            .await
+            {
+                tracing::warn!(offer_id = %click.offer_id, %error, "could not refresh dismissed offer card");
+            }
+        }
         if acted_event_id.as_deref() == Some(event_id) {
             return Ok(true);
         }
@@ -997,6 +1044,7 @@ pub(crate) async fn handle_click(
 
     // 4. Atomically claim the open offer AND create the thread inside one transaction so
     //    row-level locking prevents double creation while rolling back cleanly on failure.
+    let external = crate::chat::audience::conversation_is_external(install, &conversation_id).await;
     let slack_link = slack_thread_permalink(&workspace_id, &conversation_id, &slack_thread_id);
     let idea = format!("{brief}\n\nSlack thread: {slack_link}");
     let mut tx = state.pool.begin().await?;
@@ -1058,8 +1106,14 @@ pub(crate) async fn handle_click(
         .bind(speaker.member_id)
         .execute(&mut *tx)
         .await?;
-        thread_conversation::subscribe(&mut tx, org_id, thread_id, &[speaker.member_id], Reason::Added)
-            .await?;
+        thread_conversation::subscribe(
+            &mut tx,
+            org_id,
+            thread_id,
+            &[speaker.member_id],
+            Reason::Added,
+        )
+        .await?;
     }
 
     // If Start & loop in was clicked, add each readable suggested teammate via `participant_added`
@@ -1072,7 +1126,13 @@ pub(crate) async fn handle_click(
             }
             let can_read = state
                 .authz
-                .filter_actors_in_tx(&mut tx, org_id, thread_id, vec![suggestion.member_id], "read")
+                .filter_actors_in_tx(
+                    &mut tx,
+                    org_id,
+                    thread_id,
+                    vec![suggestion.member_id],
+                    "read",
+                )
                 .await?;
             if can_read.is_empty() {
                 continue;
@@ -1128,8 +1188,8 @@ pub(crate) async fn handle_click(
     // its live status card and review-worthy activity post there, and replies come back as
     // comments (`origin_mirror`, `worker::origin_comment`). The first origin of a Slack thread stays.
     sqlx::query(
-        "INSERT INTO intelligence_channel_threads(org_id,connection_id,provider_workspace,thread_key,resource_id,initiating_actor_id,audience,last_notice,origin_channel,origin_thread) \
-         SELECT $1,$2,$3,$4 || ':' || $5,t.id,$7,ARRAY[$7]::uuid[],t.phase || ':' || t.revision,$4,$5 \
+        "INSERT INTO intelligence_channel_threads(org_id,connection_id,provider_workspace,thread_key,resource_id,initiating_actor_id,audience,last_notice,origin_channel,origin_thread,external) \
+         SELECT $1,$2,$3,$4 || ':' || $5,t.id,$7,ARRAY[$7]::uuid[],t.phase || ':' || t.revision,$4,$5,$8 \
          FROM workspace_threads t WHERE t.id=$6 ON CONFLICT DO NOTHING",
     )
     .bind(org_id)
@@ -1139,6 +1199,7 @@ pub(crate) async fn handle_click(
     .bind(&slack_thread_id)
     .bind(thread_id)
     .bind(active.actor_id)
+    .bind(external)
     .execute(&mut *tx)
     .await?;
 
@@ -1151,13 +1212,22 @@ pub(crate) async fn handle_click(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    if let Err(error) = crate::chat::thread_list::ensure_origin_feed(
+    ingest_offer_files(
         state,
-        install.id,
-        active.actor_id,
+        install,
+        &active,
+        org_id,
         project_id,
+        click.offer_id,
+        &conversation_id,
+        &slack_thread_id,
+        thread_id,
+        &message,
     )
-    .await
+    .await;
+    if let Err(error) =
+        crate::chat::thread_list::ensure_origin_feed(state, install.id, active.actor_id, project_id)
+            .await
     {
         tracing::warn!(%error, offer_id = %click.offer_id, "origin conversation feed not started yet");
     }
@@ -1208,13 +1278,222 @@ pub(crate) async fn handle_click(
     Ok(true)
 }
 
+/// Deduplicates Slack file metadata persisted across ambient messages, preserving chronological
+/// order and skipping malformed or empty file ids.
+pub(crate) fn collect_deduped_files(rows: &[Value]) -> Vec<SharedFile> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let Ok(files) = serde_json::from_value::<Vec<SharedFile>>(row.clone()) else {
+            continue;
+        };
+        for file in files {
+            let valid_id = (1..=32).contains(&file.id.len())
+                && file.id.bytes().all(|byte| byte.is_ascii_alphanumeric());
+            if !valid_id || !seen.insert(file.id.clone()) {
+                continue;
+            }
+            out.push(file);
+        }
+    }
+    out
+}
+
+/// Reads and deduplicates all Slack files persisted on ambient messages for this offer's Slack
+/// thread, strictly scoped to `(install_id, conversation_id, thread_id)`.
+async fn load_ambient_files(
+    pool: &PgPool,
+    install_id: Uuid,
+    conversation_id: &str,
+    thread_id: &str,
+) -> AppResult<Vec<SharedFile>> {
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT files FROM chat_ambient_messages \
+         WHERE install_id=$1 AND conversation_id=$2 AND thread_id=$3 \
+         ORDER BY message_id ASC, event_id ASC",
+    )
+    .bind(install_id)
+    .bind(conversation_id)
+    .bind(thread_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(collect_deduped_files(&rows))
+}
+
+/// Ingests Slack files captured on ambient messages for `offer_id` into project media and attaches
+/// them to the newly created Hamster `thread_id`. Degrades gracefully on any individual file
+/// failure (non-image, oversized, expired, missing scope, or network error) so offer clicks and
+/// thread creation never fail.
+#[allow(clippy::too_many_arguments)]
+async fn ingest_offer_files(
+    state: &AppState,
+    install: &Install,
+    active: &worker::ActiveLink,
+    org_id: Uuid,
+    project_id: Uuid,
+    offer_id: Uuid,
+    conversation_id: &str,
+    slack_thread_id: &str,
+    thread_id: Uuid,
+    click_message: &Message,
+) {
+    if active.org_id != org_id {
+        tracing::warn!(
+            %offer_id,
+            install_id = %install.id,
+            "ambient offer file ingestion skipped: actor org mismatch"
+        );
+        return;
+    }
+    let files =
+        match load_ambient_files(&state.pool, install.id, conversation_id, slack_thread_id).await {
+            Ok(files) if !files.is_empty() => files,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(
+                    %offer_id,
+                    install_id = %install.id,
+                    %error,
+                    "could not load ambient Slack files for offer"
+                );
+                return;
+            }
+        };
+    let grant =
+        match worker::grant_for_project(state, install, click_message, active, project_id).await {
+            Ok(Some(grant)) if grant.org_id == org_id && grant.project_id == project_id => grant,
+            Ok(Some(_)) => {
+                tracing::warn!(
+                    %offer_id,
+                    install_id = %install.id,
+                    "ambient offer file ingestion skipped: grant scope mismatch"
+                );
+                return;
+            }
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(
+                    %offer_id,
+                    install_id = %install.id,
+                    %error,
+                    "could not resolve project grant for ambient Slack file ingestion"
+                );
+                return;
+            }
+        };
+
+    let mut media_ids: Vec<Uuid> = Vec::new();
+    let mut fallback_links = String::new();
+    let event_key = format!("offer-files-{offer_id}");
+    for file in files {
+        let single = Message {
+            user: click_message.user.clone(),
+            conversation: conversation_id.to_owned(),
+            thread: slack_thread_id.to_owned(),
+            in_thread: true,
+            text: String::new(),
+            direct: false,
+            mention: false,
+            mentions_other: false,
+            files: vec![file.clone()],
+        };
+        match worker::ingest_slack_files(state, install, &grant, project_id, &single, &event_key)
+            .await
+        {
+            Ok(ingested) => {
+                if let Some(note) = ingested.note_only {
+                    tracing::warn!(
+                        %offer_id,
+                        install_id = %install.id,
+                        file_id = %file.id,
+                        reason = note,
+                        "ambient offer Slack file skipped"
+                    );
+                    if note == crate::chat::slack::files::NOTE_UNREADABLE
+                        || note == crate::chat::slack::files::NOTE_SCOPE
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                for id in ingested.media_ids {
+                    if media_ids.len() >= crate::media::MAX_MESSAGE_MEDIA {
+                        break;
+                    }
+                    if !media_ids.contains(&id) {
+                        media_ids.push(id);
+                    }
+                }
+                let link_text = ingested.text.trim();
+                if !link_text.is_empty() {
+                    if !fallback_links.is_empty() {
+                        fallback_links.push('\n');
+                    }
+                    fallback_links.push_str(link_text);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %offer_id,
+                    install_id = %install.id,
+                    file_id = %file.id,
+                    %error,
+                    "ambient offer Slack file ingestion failed; skipping file"
+                );
+            }
+        }
+    }
+
+    if media_ids.is_empty() && fallback_links.is_empty() {
+        return;
+    }
+    match worker::attach_slack_media_to_thread(
+        state,
+        install,
+        &grant,
+        thread_id,
+        &event_key,
+        &fallback_links,
+        &media_ids,
+    )
+    .await
+    {
+        Ok(true) => {
+            tracing::info!(
+                %offer_id,
+                %thread_id,
+                media_count = media_ids.len(),
+                has_fallback_links = !fallback_links.is_empty(),
+                "attached ambient Slack files to created thread"
+            );
+        }
+        Ok(false) => {
+            tracing::warn!(
+                %offer_id,
+                %thread_id,
+                "could not attach ambient Slack files: actor cannot comment on thread"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                %offer_id,
+                %thread_id,
+                %error,
+                "could not attach ambient Slack files to created thread"
+            );
+        }
+    }
+}
+
 /// Builds a Slack thread archive link from workspace, channel, and thread timestamp.
 fn slack_thread_permalink(workspace_id: &str, channel_id: &str, thread_ts: &str) -> String {
     let ts_digits = thread_ts.replace('.', "");
     if workspace_id.is_empty() {
         format!("https://slack.com/archives/{channel_id}/p{ts_digits}")
     } else {
-        format!("https://app.slack.com/client/{workspace_id}/{channel_id}/thread/{channel_id}-{thread_ts}")
+        format!(
+            "https://app.slack.com/client/{workspace_id}/{channel_id}/thread/{channel_id}-{thread_ts}"
+        )
     }
 }
 
@@ -1230,7 +1509,10 @@ mod tests {
         assert!(meets_local_prefilter(3, rich));
         assert!(!meets_local_prefilter(1, rich));
         assert!(!meets_local_prefilter(0, rich));
-        assert!(!meets_local_prefilter(2, "sounds good let us ship it tomorrow"));
+        assert!(!meets_local_prefilter(
+            2,
+            "sounds good let us ship it tomorrow"
+        ));
     }
 
     #[test]
@@ -1426,8 +1708,7 @@ mod tests {
         let mock_slack = Router::new().route(
             "/{method}",
             post(
-                move |axum::extract::Path(method): axum::extract::Path<String>,
-                      body: String| {
+                move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
                     let rec = rec.clone();
                     async move {
                         let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| {
@@ -1511,8 +1792,8 @@ mod tests {
                     provider: crate::chat::Provider::Slack,
                     app_user_id: "UBOT".into(),
                     token: "xoxb-test".into(),
-                    project_id: Some(project),
                     app_version: 9,
+                    managed: true,
                 };
 
                 // Helper to insert a decision + open offer row.
@@ -1833,6 +2114,579 @@ mod tests {
                     "threads unreadable by any org member must not leak to public channels: {restricted_sugs:?}"
                 );
 
+                Ok(())
+            }
+        })
+        .await;
+
+        server.abort();
+        unsafe {
+            match prev_slack {
+                Some(v) => std::env::set_var("STUDIO_SLACK_API_URL", v),
+                None => std::env::remove_var("STUDIO_SLACK_API_URL"),
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn collect_deduped_files_preserves_order_deduplicates_and_filters_invalid_ids() {
+        let rows = vec![
+            json!([
+                {"id": "F01", "name": "first.png"},
+                {"id": "", "name": "empty.png"},
+                {"id": "bad id", "name": "bad.png"},
+                {"id": "F02", "name": "second.png"}
+            ]),
+            json!([
+                {"id": "F01", "name": "first-again.png"},
+                {"id": "F03", "name": "third.png"}
+            ]),
+            json!("not-an-array"),
+            json!([]),
+        ];
+        let deduped = collect_deduped_files(&rows);
+        assert_eq!(
+            deduped,
+            vec![
+                SharedFile {
+                    id: "F01".into(),
+                    name: "first.png".into(),
+                },
+                SharedFile {
+                    id: "F02".into(),
+                    name: "second.png".into(),
+                },
+                SharedFile {
+                    id: "F03".into(),
+                    name: "third.png".into(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+    async fn postgres_offer_click_ingests_deduped_ambient_slack_files_and_degrades_gracefully()
+    -> anyhow::Result<()> {
+        use axum::{
+            Json, Router,
+            body::Bytes,
+            extract::Path,
+            http::StatusCode,
+            routing::{get, post, put},
+        };
+        use std::sync::{Arc, Mutex};
+
+        let png1 = crate::media::tests::png(64, 64);
+        let png2 = crate::media::tests::png(48, 48);
+        let pdf_bytes = b"%PDF-1.4\n%fake-pdf".to_vec();
+
+        let requested_files: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let s3_objects: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let req_clone = requested_files.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let base_url = format!("http://{addr}");
+
+        let base_for_info = base_url.clone();
+        let png1_dl = png1.clone();
+        let png2_dl = png2.clone();
+        let pdf_dl = pdf_bytes.clone();
+        let s3_put = s3_objects.clone();
+        let s3_get = s3_objects.clone();
+        let mock_slack = Router::new()
+            .route(
+                "/test-bucket/{*key}",
+                put(move |Path(key): Path<String>, body: Bytes| {
+                    let s3 = s3_put.clone();
+                    async move {
+                        s3.lock().unwrap().insert(key, body.to_vec());
+                        (
+                            StatusCode::OK,
+                            [("etag", "\"mock-etag\""), ("x-amz-version-id", "v1")],
+                        )
+                    }
+                })
+                .get(move |Path(key): Path<String>| {
+                    let s3 = s3_get.clone();
+                    async move {
+                        match s3.lock().unwrap().get(&key).cloned() {
+                            Some(bytes) => Ok((
+                                StatusCode::OK,
+                                [("etag", "\"mock-etag\""), ("x-amz-version-id", "v1")],
+                                bytes,
+                            )),
+                            None => Err(StatusCode::NOT_FOUND),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/files.info",
+                post(move |body: String| {
+                    let req_clone = req_clone.clone();
+                    let base = base_for_info.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| {
+                            let map: serde_json::Map<String, Value> =
+                                url::form_urlencoded::parse(body.as_bytes())
+                                    .map(|(k, v)| (k.into_owned(), json!(v.into_owned())))
+                                    .collect();
+                            Value::Object(map)
+                        });
+                        let file_id = parsed["file"].as_str().unwrap_or_default().to_owned();
+                        req_clone.lock().unwrap().push(file_id.clone());
+                        match file_id.as_str() {
+                            "FGOOD1" => Json(json!({
+                                "ok": true,
+                                "file": {
+                                    "id": "FGOOD1",
+                                    "name": "architecture.png",
+                                    "permalink": "https://team.slack.com/files/U1/FGOOD1/architecture.png",
+                                    "url_private_download": format!("{base}/download/FGOOD1")
+                                }
+                            })),
+                            "FGOOD2" => Json(json!({
+                                "ok": true,
+                                "file": {
+                                    "id": "FGOOD2",
+                                    "name": "mockup.png",
+                                    "permalink": "https://team.slack.com/files/U2/FGOOD2/mockup.png",
+                                    "url_private_download": format!("{base}/download/FGOOD2")
+                                }
+                            })),
+                            "FPDF1" => Json(json!({
+                                "ok": true,
+                                "file": {
+                                    "id": "FPDF1",
+                                    "name": "spec.pdf",
+                                    "permalink": "https://team.slack.com/files/U1/FPDF1/spec.pdf",
+                                    "url_private_download": format!("{base}/download/FPDF1")
+                                }
+                            })),
+                            "FEXPIRED" => Json(json!({
+                                "ok": false,
+                                "error": "file_not_found"
+                            })),
+                            _ => Json(json!({"ok": false, "error": "file_not_found"})),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/download/{id}",
+                get(move |Path(id): Path<String>| {
+                    let png1_dl = png1_dl.clone();
+                    let png2_dl = png2_dl.clone();
+                    let pdf_dl = pdf_dl.clone();
+                    async move {
+                        match id.as_str() {
+                            "FGOOD1" => (StatusCode::OK, png1_dl),
+                            "FGOOD2" => (StatusCode::OK, png2_dl),
+                            "FPDF1" => (StatusCode::OK, pdf_dl),
+                            _ => (StatusCode::NOT_FOUND, Vec::new()),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/{method}",
+                post(|| async { Json(json!({"ok": true, "channel": "C1", "ts": "999.1"})) }),
+            );
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_slack).await;
+        });
+        let prev_slack = std::env::var("STUDIO_SLACK_API_URL").ok();
+        let prev_s3_ep = std::env::var("SYSTEM_KNOWLEDGE_S3_ENDPOINT").ok();
+        let prev_s3_bucket = std::env::var("SYSTEM_KNOWLEDGE_S3_BUCKET").ok();
+        let prev_s3_key = std::env::var("SYSTEM_KNOWLEDGE_S3_ACCESS_KEY").ok();
+        let prev_s3_sec = std::env::var("SYSTEM_KNOWLEDGE_S3_SECRET_KEY").ok();
+        unsafe {
+            std::env::set_var("STUDIO_SLACK_API_URL", &base_url);
+            std::env::set_var("SYSTEM_KNOWLEDGE_S3_ENDPOINT", &base_url);
+            std::env::set_var("SYSTEM_KNOWLEDGE_S3_BUCKET", "test-bucket");
+            std::env::set_var("SYSTEM_KNOWLEDGE_S3_ACCESS_KEY", "test-key");
+            std::env::set_var("SYSTEM_KNOWLEDGE_S3_SECRET_KEY", "test-secret");
+        }
+
+        let result = studio_db::test_util::isolated("offer_ambient_files", |pool| {
+            let requested_files = requested_files.clone();
+            async move {
+                use crate::system_mcp::events::tests as events;
+
+                let state = events::state_for(pool.clone()).await?;
+                let alice_grant = events::member(&state, "Alice Chan").await?;
+                let org = alice_grant.org_id;
+                let project = alice_grant.project_id;
+                let alice = alice_grant.actor_id;
+
+                let install_id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO chat_installs(id,org_id,project_id,provider,workspace_id,workspace_name,app_user_id,token_reference,app_version,dm_prompts_enabled) \
+                     VALUES($1,$2,$3,'slack','T1','Team','UBOT','token-ref',9,true)",
+                )
+                .bind(install_id)
+                .bind(org)
+                .bind(project)
+                .execute(&pool)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO chat_links(id,install_id,external_user_id,actor_id,connection_id) \
+                     VALUES($1,$2,'UALICE',$3,$4)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(install_id)
+                .bind(alice)
+                .bind(alice_grant.id)
+                .execute(&pool)
+                .await?;
+
+                // Persist ambient messages via ambient::keep_for_test:
+                // 1) Text + FGOOD1 + FPDF1 + FEXPIRED
+                let msg1 = Message {
+                    user: "UALICE".into(),
+                    conversation: "C1".into(),
+                    thread: "50.1".into(),
+                    in_thread: false,
+                    text: "Here is the architecture diagram and spec for our new queue".into(),
+                    direct: false,
+                    mention: false,
+                    mentions_other: false,
+                    files: vec![
+                        SharedFile { id: "FGOOD1".into(), name: "architecture.png".into() },
+                        SharedFile { id: "FPDF1".into(), name: "spec.pdf".into() },
+                        SharedFile { id: "FEXPIRED".into(), name: "expired.png".into() },
+                    ],
+                };
+                super::super::keep_for_test(&pool, install_id, "ev-f1", &msg1, "50.1").await?;
+
+                // 2) Image-only file_share in the same thread with duplicate FGOOD1 + new FGOOD2
+                let msg2 = Message {
+                    user: "UBOB".into(),
+                    conversation: "C1".into(),
+                    thread: "50.1".into(),
+                    in_thread: true,
+                    text: String::new(),
+                    direct: false,
+                    mention: false,
+                    mentions_other: false,
+                    files: vec![
+                        SharedFile { id: "FGOOD1".into(), name: "architecture.png".into() },
+                        SharedFile { id: "FGOOD2".into(), name: "mockup.png".into() },
+                    ],
+                };
+                super::super::keep_for_test(&pool, install_id, "ev-f2", &msg2, "50.2").await?;
+
+                // 3) File in a DIFFERENT Slack thread (must NOT be ingested into this offer's thread)
+                let msg_other = Message {
+                    user: "UALICE".into(),
+                    conversation: "C1".into(),
+                    thread: "99.9".into(),
+                    in_thread: true,
+                    text: String::new(),
+                    direct: false,
+                    mention: false,
+                    mentions_other: false,
+                    files: vec![SharedFile { id: "FOTHER".into(), name: "other.png".into() }],
+                };
+                super::super::keep_for_test(&pool, install_id, "ev-f3", &msg_other, "99.9").await?;
+
+                // Verify files column persisted on chat_ambient_messages (including image-only row)
+                let stored_files: Value = sqlx::query_scalar(
+                    "SELECT files FROM chat_ambient_messages WHERE install_id=$1 AND event_id='ev-f2'",
+                )
+                .bind(install_id)
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(stored_files.as_array().map(Vec::len), Some(2));
+
+                // Seed decision + open offer for thread 50.1
+                let dec_id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO chat_decisions(id,install_id,conversation_id,thread_id,last_event_id,kind,outcome,should_engage,suggested_mode,posted,project_id) \
+                     VALUES($1,$2,'C1','50.1','ev-f2','ambient_engagement','decided',true,'offer_thread',true,$3)",
+                )
+                .bind(dec_id)
+                .bind(install_id)
+                .bind(project)
+                .execute(&pool)
+                .await?;
+                let offer_id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO chat_thread_offers(id,install_id,org_id,project_id,decision_id,conversation_id,thread_id,message_ts,title,brief,speakers,suggestions) \
+                     VALUES($1,$2,$3,$4,$5,'C1','50.1','card-50.1','New queue architecture','Captured from Slack brainstorm.','[]','[]')",
+                )
+                .bind(offer_id)
+                .bind(install_id)
+                .bind(org)
+                .bind(project)
+                .bind(dec_id)
+                .execute(&pool)
+                .await?;
+
+                let install = Install {
+                    id: install_id,
+                    provider: crate::chat::Provider::Slack,
+                    app_user_id: "UBOT".into(),
+                    token: "xoxb-test-secret".into(),
+                    app_version: 9,
+                    managed: true,
+                };
+
+                handle_click(
+                    &state,
+                    &install,
+                    OfferClick {
+                        user: "UALICE".into(),
+                        conversation: "C1".into(),
+                        message_ts: "card-50.1".into(),
+                        offer_id,
+                        action: OfferAction::StartOnly,
+                    },
+                    "act-start-with-files",
+                )
+                .await?;
+
+                // Thread created and offer marked started
+                let (st, tid): (String, Option<Uuid>) = sqlx::query_as(
+                    "SELECT state, hamster_thread_id FROM chat_thread_offers WHERE id=$1",
+                )
+                .bind(offer_id)
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(st, "started");
+                let tid = tid.expect("thread created despite expired/non-image files");
+
+                // Dedupe + thread isolation verified on Slack files.info calls
+                let asked = requested_files.lock().unwrap().clone();
+                assert_eq!(asked, vec!["FGOOD1", "FPDF1", "FEXPIRED", "FGOOD2"]);
+
+                // Both valid PNGs are stored as ready media and attached to the created thread
+                let attached: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT m.caption, m.media_type FROM media_attachments a \
+                     JOIN media m ON m.id = a.media_id \
+                     WHERE a.target_kind='thread' AND a.target_id=$1 AND a.removed_at IS NULL AND m.state='ready' \
+                     ORDER BY m.caption",
+                )
+                .bind(tid.to_string())
+                .fetch_all(&pool)
+                .await?;
+                assert_eq!(
+                    attached,
+                    vec![
+                        ("architecture.png".to_owned(), "image/png".to_owned()),
+                        ("mockup.png".to_owned(), "image/png".to_owned()),
+                    ]
+                );
+
+                // Non-image PDF degraded gracefully to a Slack permalink on the via=slack comment
+                let comment_row: (Option<String>, Value) = sqlx::query_as(
+                    "SELECT body, data FROM thread_activity WHERE thread_id=$1 AND kind='comment' LIMIT 1",
+                )
+                .bind(tid)
+                .fetch_one(&pool)
+                .await?;
+                assert!(
+                    comment_row
+                        .0
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("https://team.slack.com/files/U1/FPDF1/spec.pdf")
+                );
+                assert_eq!(comment_row.1["via"], "slack");
+                assert_eq!(comment_row.1["mediaIds"].as_array().map(Vec::len), Some(2));
+
+                Ok(())
+            }
+        })
+        .await;
+
+        server.abort();
+        unsafe {
+            match prev_slack {
+                Some(v) => std::env::set_var("STUDIO_SLACK_API_URL", v),
+                None => std::env::remove_var("STUDIO_SLACK_API_URL"),
+            }
+            match prev_s3_ep {
+                Some(v) => std::env::set_var("SYSTEM_KNOWLEDGE_S3_ENDPOINT", v),
+                None => std::env::remove_var("SYSTEM_KNOWLEDGE_S3_ENDPOINT"),
+            }
+            match prev_s3_bucket {
+                Some(v) => std::env::set_var("SYSTEM_KNOWLEDGE_S3_BUCKET", v),
+                None => std::env::remove_var("SYSTEM_KNOWLEDGE_S3_BUCKET"),
+            }
+            match prev_s3_key {
+                Some(v) => std::env::set_var("SYSTEM_KNOWLEDGE_S3_ACCESS_KEY", v),
+                None => std::env::remove_var("SYSTEM_KNOWLEDGE_S3_ACCESS_KEY"),
+            }
+            match prev_s3_sec {
+                Some(v) => std::env::set_var("SYSTEM_KNOWLEDGE_S3_SECRET_KEY", v),
+                None => std::env::remove_var("SYSTEM_KNOWLEDGE_S3_SECRET_KEY"),
+            }
+        }
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn postgres_offer_settled_reclick_rerenders_stale_card_and_tells_user()
+    -> anyhow::Result<()> {
+        use axum::{Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let c_upd = calls.clone();
+        let c_eph = calls.clone();
+        let router = Router::new()
+            .route(
+                "/chat.update",
+                post(move |body: String| {
+                    let calls = c_upd.clone();
+                    async move {
+                        calls.lock().unwrap().push(("chat.update".into(), body));
+                        r#"{"ok":true,"channel":"C1","ts":"card-1"}"#
+                    }
+                }),
+            )
+            .route(
+                "/chat.postEphemeral",
+                post(move |body: String| {
+                    let calls = c_eph.clone();
+                    async move {
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push(("chat.postEphemeral".into(), body));
+                        r#"{"ok":true,"message_ts":"2.1"}"#
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let prev_slack = std::env::var("STUDIO_SLACK_API_URL").ok();
+        unsafe {
+            std::env::set_var("STUDIO_SLACK_API_URL", format!("http://{addr}"));
+        }
+
+        let result = studio_db::test_util::isolated("offer_settled_reclick", |pool| {
+            let calls = calls.clone();
+            async move {
+                use crate::system_mcp::events::tests as events;
+
+                let state = events::state_for(pool.clone()).await?;
+                let alice_grant = events::member(&state, "Alice Chan").await?;
+                let org = alice_grant.org_id;
+                let project = alice_grant.project_id;
+                let actor = alice_grant.actor_id;
+                let install_id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO chat_installs(id,org_id,project_id,provider,workspace_id,workspace_name,app_user_id,token_reference,app_version,dm_prompts_enabled) \
+                     VALUES($1,$2,$3,'slack','T_OFFER','Offer Team','UBOT','ref',9,true)",
+                )
+                .bind(install_id)
+                .bind(org)
+                .bind(project)
+                .execute(&pool)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO chat_links(id,install_id,external_user_id,actor_id,connection_id) \
+                     VALUES($1,$2,'UALICE',$3,$4)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(install_id)
+                .bind(actor)
+                .bind(alice_grant.id)
+                .execute(&pool)
+                .await?;
+
+                let dec_id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO chat_decisions(id,install_id,conversation_id,thread_id,last_event_id,kind,outcome,should_engage,suggested_mode,posted,project_id) \
+                     VALUES($1,$2,'C1','60.1','ev-1','ambient_engagement','decided',true,'offer_thread',true,$3)",
+                )
+                .bind(dec_id)
+                .bind(install_id)
+                .bind(project)
+                .execute(&pool)
+                .await?;
+
+                let mut tx = pool.begin().await?;
+                let started_thread_id = workspace::create_thread_in_tx(
+                    &state,
+                    &mut tx,
+                    actor,
+                    CreateThread {
+                        org_id: org,
+                        project_id: Some(project),
+                        idea: "Queue redesign".into(),
+                        operation_id: format!("test-offer-reclick-{}", Uuid::new_v4()),
+                        attachment_ids: Vec::new(),
+                    },
+                    None,
+                    Some("Queue redesign"),
+                )
+                .await?;
+                tx.commit().await?;
+                let started_offer_id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO chat_thread_offers(id,install_id,org_id,project_id,decision_id,conversation_id,thread_id,message_ts,title,brief,speakers,suggestions,state,hamster_thread_id,acted_event_id,looped_in) \
+                     VALUES($1,$2,$3,$4,$5,'C1','60.1','card-60.1','Queue redesign','Brief','[]','[]','started',$6,'ev-first','[]')",
+                )
+                .bind(started_offer_id)
+                .bind(install_id)
+                .bind(org)
+                .bind(project)
+                .bind(dec_id)
+                .bind(started_thread_id)
+                .execute(&pool)
+                .await?;
+
+                let install = Install {
+                    id: install_id,
+                    provider: crate::chat::Provider::Slack,
+                    app_user_id: "UBOT".into(),
+                    token: "xoxb-test-secret".into(),
+                    app_version: 9,
+                    managed: true,
+                };
+
+                handle_click(
+                    &state,
+                    &install,
+                    OfferClick {
+                        user: "UALICE".into(),
+                        conversation: "C1".into(),
+                        message_ts: "card-60.1".into(),
+                        offer_id: started_offer_id,
+                        action: OfferAction::StartOnly,
+                    },
+                    "ev-second-reclick",
+                )
+                .await?;
+
+                let recorded = calls.lock().unwrap().clone();
+                assert!(
+                    recorded.iter().any(|(m, b)| {
+                        m == "chat.update"
+                            && (b.contains("Queue+redesign") || b.contains("Queue redesign"))
+                            && !b.contains("offer%3A")
+                            && !b.contains("offer:")
+                    }),
+                    "settled re-click must re-render started card without Start/Dismiss buttons: {recorded:?}"
+                );
+                assert!(
+                    recorded.iter().any(|(m, b)| {
+                        m == "chat.postEphemeral"
+                            && (b.contains("already+started") || b.contains("already started"))
+                    }),
+                    "settled re-click must also tell user: {recorded:?}"
+                );
                 Ok(())
             }
         })

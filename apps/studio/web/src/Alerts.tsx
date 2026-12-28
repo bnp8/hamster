@@ -1,7 +1,11 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bell } from 'lucide-react';
+import { useAuth } from './auth/AuthBoundary';
+import { settingsQueryKey } from './workspace-query-keys.mjs';
 import { Choice, Field, formClass, reloadWarning } from './admin/AdminControls';
+import { SignalTime } from './SignalList';
 import { Button } from './components/ui/button';
 import { Input } from './components/ui/input';
 import { Checkbox } from './components/ui/checkbox';
@@ -17,7 +21,7 @@ import { SettingsStatus, SettingsActions, SettingsRow } from './components/Setti
 import { failedReadOutcome, isTransientError, userMessage } from './api-errors.mjs';
 import { runAction } from './run-action';
 import { AlertDestinations } from './AlertDestinations';
-import { loadAlerts, saveAlert, removeAlert, type AlertInput, type AlertRule, type AlertSettings } from './alert-settings';
+import { loadAlerts, saveAlert, removeAlert, signalName, type AlertInput, type AlertRule, type AlertSettings } from './alert-settings';
 
 function inputFor(rule: AlertRule): AlertInput {
   const { name, projectId, agentId, destinationId, environment, service, kind, message, statusCode, threshold, windowSeconds, durationSeconds, enabled } = rule;
@@ -33,9 +37,9 @@ function condition(rule: AlertRule) {
   return `${source} above ${rule.threshold} in ${minutes(rule.windowSeconds)}${duration}`;
 }
 function delivery(rule: AlertRule) {
-  if (rule.deliveryPending) return 'Delivery pending';
+  if (rule.deliveryPending) return `Delivery pending${rule.lastDeliveryError ? ` · last problem: ${rule.lastDeliveryError}` : ''}`;
   if (rule.lastDeliveryError) return rule.lastDeliveryError;
-  if (rule.lastDeliveryAt) return `Last delivered ${new Date(rule.lastDeliveryAt).toLocaleString()}`;
+  if (rule.lastDeliveryAt) return <>Last delivered <SignalTime value={rule.lastDeliveryAt} /></>;
   return 'No notifications yet';
 }
 
@@ -49,49 +53,86 @@ export function Alerts({ onOpenAgents, projectId, initial, onCreated, showDestin
   /** The containing list page owns its header action placement. Settings keeps its panel add action. */
   actionTarget?: HTMLElement | null;
 }) {
-  const [data, setData] = useState<AlertSettings | null>(null);
+  const { session } = useAuth();
+  const userId = session.user.id;
+  const queryClient = useQueryClient();
+  const alertsKey = useMemo(() => settingsQueryKey('', '', userId, 'alerts'), [userId]);
   const [form, setForm] = useState<{ id?: string; input: AlertInput; contextual?: boolean } | null>(() => initial ? { input: initial, contextual: true } : null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [loadError, setLoadError] = useState('');
-  const [refused, setRefused] = useState(false);
+  const [refusal, setRefusal] = useState('');
   const [retryable, setRetryable] = useState(false);
   const [formError, setFormError] = useState('');
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(false);
-  const mounted = useRef(false);
+  const mounted = useRef(true);
   const mutating = useRef(false);
-  const generation = useRef(0);
-  const shown = useRef(false);
 
-  async function refresh(signal?: AbortSignal, started = false) {
-    const current = ++generation.current;
-    try {
-      const next = await loadAlerts(signal);
-      if (mounted.current && current === generation.current && !signal?.aborted) {
-        setData(next); shown.current = true; setLoadError(''); setRefused(false);
-      }
-    } catch (failure) {
-      if (!mounted.current || signal?.aborted || current !== generation.current) return;
-      const outcome = failedReadOutcome(failure, { shown: shown.current, started });
+  function readFailed(failure: unknown, started: boolean) {
+    if (!mounted.current) return;
+    const shown = queryClient.getQueryData(alertsKey) != null;
+    const outcome = failedReadOutcome(failure, { shown, started });
+    if (outcome === 'refused') {
+      queryClient.setQueryData(alertsKey, null);
+      setRefusal(userMessage(failure));
+      setLoadError('');
+      setRetryable(false);
+      setForm(null);
+    } else if (outcome === 'in-place') {
+      setLoadError(userMessage(failure));
       setRetryable(isTransientError(failure));
-      if (outcome === 'refused') { setRefused(true); setData(null); shown.current = false; setForm(null); setLoadError(userMessage(failure)); }
-      else if (outcome === 'in-place') setLoadError(userMessage(failure));
-      else if (outcome === 'toast') reloadWarning('alerts', 'alerts:reload', failure);
+    } else if (outcome === 'toast') {
+      reloadWarning('alerts', 'alerts:reload', failure);
+    }
+  }
+
+  const alertsQuery = useQuery<AlertSettings | null>({
+    queryKey: alertsKey,
+    staleTime: 30_000,
+    retry: false,
+    refetchInterval: busy ? false : 15_000,
+    refetchIntervalInBackground: false,
+    queryFn: async ({ signal }) => {
+      try {
+        const next = await loadAlerts(signal);
+        if (mounted.current && !signal.aborted) {
+          setLoadError('');
+          setRefusal('');
+          setRetryable(false);
+        }
+        return next;
+      } catch (failure) {
+        if (mounted.current && !signal.aborted) {
+          readFailed(failure, false);
+        }
+        throw failure;
+      }
+    },
+  });
+  const data = alertsQuery.data ?? null;
+  const refused = !!refusal;
+  const displayedLoadError = refusal || loadError;
+
+  async function refresh(started = false) {
+    try {
+      await alertsQuery.refetch({ throwOnError: true });
+    } catch (failure) {
+      if (mounted.current) readFailed(failure, started);
     }
   }
   useEffect(() => {
     mounted.current = true;
-    const controller = new AbortController();
-    void refresh(controller.signal);
-    const timer = window.setInterval(() => {
-      if (!document.hidden && !mutating.current) void refresh(controller.signal);
-    }, 15000);
-    return () => { mounted.current = false; ++generation.current; controller.abort(); window.clearInterval(timer); };
+    return () => { mounted.current = false; };
   }, []);
+  useEffect(() => {
+    setLoadError('');
+    setRefusal('');
+    setRetryable(false);
+  }, [alertsKey]);
 
   async function act(work: () => Promise<void>, formAction = false) {
     if (mutating.current) return;
-    mutating.current = true; ++generation.current;
+    mutating.current = true;
     setBusy(true); setFormError(''); setActionError('');
     try {
       await runAction(work, {
@@ -113,7 +154,7 @@ export function Alerts({ onOpenAgents, projectId, initial, onCreated, showDestin
   };
 
   function accepted(rule: AlertRule) {
-    setData(current => current && { ...current, items: [...current.items.filter(item => item.id !== rule.id), rule] });
+    queryClient.setQueryData<AlertSettings | null>(alertsKey, current => current && { ...current, items: [...current.items.filter(item => item.id !== rule.id), rule] });
   }
   function begin(rule?: AlertRule) {
     setDeleting(null); setFormError(''); setActionError('');
@@ -128,11 +169,11 @@ export function Alerts({ onOpenAgents, projectId, initial, onCreated, showDestin
   const page = actionTarget !== undefined;
   const addAction = <PanelAddAction label="Add alert" open={form !== null} disabled={busy || !visible?.projects.length}
     onToggle={() => { if (form) { setForm(null); setFormError(''); } else begin(); }} />;
-  return <section className={page ? 'flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto' : 'grid gap-4'} aria-label="Alerts" aria-busy={busy || (!data && !loadError)}>
+  return <section className={page ? 'flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto' : 'grid gap-5'} aria-label="Alerts" aria-busy={busy || (!data && !displayedLoadError)}>
     {actionTarget && createPortal(<PageAddAction label="Add alert" disabled={busy || !!form || !visible?.projects.length} onClick={() => begin()} />, actionTarget)}
     {showHeading && <PanelContentHeader title="Alerts" actions={!page && !refused ? addAction : undefined} />}
-    {loadError && <div role="alert" className="grid gap-2 text-sm text-destructive"><p>{loadError}</p>{!refused && retryable && <Button variant="secondary" size="sm" className="justify-self-start" onClick={() => void refresh(undefined, true)}>Try again</Button>}</div>}
-    {!data && !loadError && <LoadingPulse label="Loading alerts…" />}
+    {displayedLoadError && <div role="alert" className="grid gap-2 text-sm text-destructive"><p>{displayedLoadError}</p>{!refused && retryable && <Button variant="secondary" size="sm" className="justify-self-start" onClick={() => { setLoadError(''); void refresh(true); }}>Try again</Button>}</div>}
+    {!data && !displayedLoadError && <LoadingPulse label="Loading alerts…" />}
     {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
     {visible && <>
       {!page && !showHeading && addAction}
@@ -142,7 +183,7 @@ export function Alerts({ onOpenAgents, projectId, initial, onCreated, showDestin
         onSave={(input, operationId) => void act(async () => {
           const saved = await saveAlert(input, form.id, operationId);
           if (!mounted.current) return;
-          accepted(saved); setForm(null); onCreated?.(); await refresh(undefined, true);
+          accepted(saved); setForm(null); onCreated?.(); await refresh(true);
         }, true)} />}
       {!form && !visible.items.length && (page
         ? <EmptyList message={visible.projects.length ? 'No alerts configured' : 'No projects available for alerts'} />
@@ -156,7 +197,7 @@ export function Alerts({ onOpenAgents, projectId, initial, onCreated, showDestin
           actions={<>
             <Button variant="secondary" size="sm" disabled={busy} onClick={() => void act(async () => {
               const saved = await saveAlert({ ...inputFor(rule), enabled: !rule.enabled }, rule.id);
-              if (mounted.current) { accepted(saved); await refresh(undefined, true); }
+              if (mounted.current) { accepted(saved); await refresh(true); }
             })}>{rule.enabled ? 'Pause' : 'Enable'}</Button>
             <Button variant="secondary" size="sm" disabled={busy} onClick={() => begin(rule)}>Edit</Button>
             <Button variant="secondary" size="sm" disabled={busy} aria-expanded={deleting === rule.id} onClick={() => { setForm(null); setDeleting(deleting === rule.id ? null : rule.id); setActionError(''); }}>Delete</Button>
@@ -164,17 +205,17 @@ export function Alerts({ onOpenAgents, projectId, initial, onCreated, showDestin
           panel={deleting === rule.id && <ConfirmInline label={`Delete ${rule.name}`} message={`Delete ${rule.name}? Future notifications for this alert will stop.`}
             confirmLabel="Delete" busy={busy} onCancel={() => setDeleting(null)} onConfirm={() => void act(async () => {
               await removeAlert(rule.id);
-              if (mounted.current) { setData(current => current && { ...current, items: current.items.filter(item => item.id !== rule.id) }); setDeleting(null); await refresh(undefined, true); }
+              if (mounted.current) { queryClient.setQueryData<AlertSettings | null>(alertsKey, current => current && { ...current, items: current.items.filter(item => item.id !== rule.id) }); setDeleting(null); await refresh(true); }
             })} />}>
           <div className="grid gap-1 text-sm break-words">
             <p>{condition(rule)}</p>
             <p>Send to <strong className="font-medium">{agent?.label ?? destination?.name ?? 'Destination unavailable'}</strong></p>
             <p className="text-muted-foreground">{delivery(rule)}</p>
-            {rule.lastEvaluatedAt && <p className="text-muted-foreground">Last checked {new Date(rule.lastEvaluatedAt).toLocaleString()}{rule.lastValue !== null ? ` · Count ${rule.lastValue}` : ''}</p>}
+            {rule.lastEvaluatedAt && <p className="text-muted-foreground">Last checked <SignalTime value={rule.lastEvaluatedAt} />{rule.lastValue !== null ? ` · Count ${rule.lastValue}` : ''}</p>}
           </div>
         </DetailRow>;
       })}</DividedList>}
-      {showDestinations && <AlertDestinations destinations={visible.destinations} alerts={visible.items} onEditAlert={begin} onChanged={() => refresh(undefined, true)} />}
+      {showDestinations && <AlertDestinations destinations={visible.destinations} alerts={visible.items} onEditAlert={begin} onChanged={() => refresh(true)} />}
     </>}
   </section>;
 }
@@ -199,21 +240,25 @@ function AlertForm({ initial, contextual = false, data, busy, error, onSave, onO
     <Field label="Name"><Input required autoFocus maxLength={120} value={input.name} disabled={busy} onChange={event => update({ ...input, name: event.target.value })} /></Field>
     {contextual && !editingCondition && <div className="grid gap-2">
       <p>{data.projects.find(project => project.id === input.projectId)?.name} · {input.service} · {input.environment}</p>
-      <p>{input.kind === 'http_status_count' ? `HTTP ${input.statusCode} response count` : `Log message “${input.message}”`}</p>
+      <p>{input.kind === 'http_status_count' ? `HTTP ${input.statusCode} count` : `Log message “${input.message}”`}</p>
       <Button type="button" variant="link" className="justify-self-start p-0" onClick={() => setEditingCondition(true)}>Edit condition</Button>
     </div>}
     {editingCondition && <>
       <Choice label="Project" value={input.projectId} disabled={busy} items={data.projects} onValueChange={projectId => update({ ...input, projectId,
         agentId: data.agents.find(agent => agent.projectIds.includes(projectId))?.id ?? null, destinationId: null,
       })} />
-      <Field label="Environment"><Input required maxLength={128} pattern="[A-Za-z0-9][A-Za-z0-9._:-]*" value={input.environment} disabled={busy} onChange={event => update({ ...input, environment: event.target.value })} /></Field>
-      <Field label="Service"><Input required maxLength={128} pattern="[A-Za-z0-9][A-Za-z0-9._:-]*" value={input.service} disabled={busy} onChange={event => update({ ...input, service: event.target.value })} /></Field>
-      <Choice label="Condition" value={input.kind} disabled={busy} items={[{ id: 'log_count', name: 'Log message count' }, { id: 'http_status_count', name: 'HTTP response count' }]}
-        onValueChange={kind => update({ ...input, kind: kind as AlertInput['kind'], message: kind === 'log_count' ? '' : undefined, statusCode: kind === 'http_status_count' ? 500 : undefined })} />
+      <Field label="Environment"><Input required {...signalName} value={input.environment} disabled={busy} onChange={event => update({ ...input, environment: event.target.value })} /></Field>
+      <Field label="Service"><Input required {...signalName} value={input.service} disabled={busy} onChange={event => update({ ...input, service: event.target.value })} /></Field>
+      <div className="grid gap-1">
+        <Choice label="Condition" value={input.kind} disabled={busy} items={[{ id: 'log_count', name: 'Log message count' }, { id: 'http_status_count', name: 'HTTP status count' }]}
+          onValueChange={kind => update({ ...input, kind: kind as AlertInput['kind'], message: kind === 'log_count' ? '' : undefined, statusCode: kind === 'http_status_count' ? 500 : undefined })} />
+        {input.kind === 'http_status_count' && <p className="text-sm text-muted-foreground">Includes calls this service makes.</p>}
+      </div>
       {input.kind === 'log_count'
         ? <Field label="Exact message"><Input required maxLength={2048} value={input.message ?? ''} disabled={busy} onChange={event => update({ ...input, message: event.target.value })} /></Field>
         : <Field label="HTTP status"><Input required type="number" min={100} max={599} step={1} value={input.statusCode ?? ''} disabled={busy} onChange={event => update({ ...input, statusCode: event.target.valueAsNumber })} /></Field>}
     </>}
+    {data.projects.find(project => project.id === input.projectId)?.platform && <p className="text-sm text-muted-foreground">Alert rules in this project count platform records only. Failures of added applications open incidents.</p>}
     <Field label="Count above"><Input required type="number" min={0} step={1} value={Number.isFinite(input.threshold) ? input.threshold : ''} disabled={busy} onChange={event => update({ ...input, threshold: event.target.valueAsNumber })} /></Field>
     <Field label="Lookback (minutes)"><Input required type="number" min={1} max={1440} step={1} value={Number.isFinite(input.windowSeconds) ? input.windowSeconds / 60 : ''} disabled={busy} onChange={event => update({ ...input, windowSeconds: event.target.valueAsNumber * 60 })} /></Field>
     <Field label="Sustained for (minutes)"><Input required type="number" min={0} max={1440} step={1} value={Number.isFinite(input.durationSeconds) ? input.durationSeconds / 60 : ''} disabled={busy} onChange={event => update({ ...input, durationSeconds: event.target.valueAsNumber * 60 })} /></Field>

@@ -69,11 +69,9 @@ pub(super) async fn current_policy_review(
     if !eligible(conn, context, conversation, request).await? {
         return Ok(false);
     }
-    let current: i64 =
-        sqlx::query_scalar("SELECT auth_revision FROM organizations WHERE id=$1 FOR SHARE")
-            .bind(context.organization_id)
-            .fetch_one(&mut *conn)
-            .await?;
+    let current = crate::authz::share_organization(conn, context.organization_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
     Ok(current == context.policy_revision)
 }
 
@@ -124,40 +122,59 @@ pub(super) async fn rebind_initial_review(
 }
 
 /// Retain the version actually observed by this conversation; fresh access still applies.
-pub(super) async fn capture(
+pub(in crate::intelligence) async fn capture(
     state: &AppState,
     conn: &mut PgConnection,
     context: &ExecutionContext,
     conversation: &conversations::Conversation,
     request: &Value,
-) -> AppResult<Value> {
+) -> AppResult<snapshots::CapturedSnapshot> {
     if !eligible(conn, context, conversation, request).await? {
         if request["kind"] == "session-limit" {
             return Err(AppError::Forbidden);
         }
-        return capture_source_snapshot(state, conn, context, request).await;
+        return snapshots::capture_source_snapshot_checked(state, conn, context, request).await;
     }
     let rows=sqlx::query("SELECT source_id,source_version FROM intelligence_context_sources WHERE org_id=$1 AND conversation_id=$2")
         .bind(context.organization_id).bind(conversation.id).fetch_all(&mut *conn).await?;
-    if rows.len() > 250 {
-        return Err(AppError::Invalid(
-            "Narrow the continuation source context.".into(),
-        ));
+    let sources: Vec<Uuid> = rows.iter().map(|row| row.get("source_id")).collect();
+    if rows
+        .iter()
+        .any(|row| row.get::<i64, _>("source_version") <= 0)
+        || !snapshots::SourceScope::new()
+            .valid_sources(state, conn, context, &sources)
+            .await?
+    {
+        return Err(AppError::Forbidden);
     }
-    let mut snapshot = vec![];
-    for row in rows {
-        let source: Uuid = row.get("source_id");
-        let version: i64 = row.get("source_version");
-        if version <= 0 || !knowledge::valid_source(state, conn, context, source).await? {
-            return Err(AppError::Forbidden);
-        }
-        snapshot.push(json!({"sourceId":source,"sourceVersion":version}));
-    }
-    Ok(json!(snapshot))
+    let snapshot: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({"sourceId":row.get::<Uuid,_>("source_id"),
+                "sourceVersion":row.get::<i64,_>("source_version")})
+        })
+        .collect();
+    Ok(snapshots::CapturedSnapshot::Current(json!(snapshot)))
 }
 
-/// Only a canonical ordinary Chief token-limit request uses permission-only source closure.
-pub(super) async fn valid(
+/// A question Chief asked with `ask_question` in its own session, not routed to a teammate. It
+/// returns the person's answer and approves no artifact or grant, so a source it read that
+/// changed since does not end it; losing access to one still does.
+pub(in crate::intelligence) fn ordinary_question(
+    conversation: &conversations::Conversation,
+    request: &Value,
+) -> bool {
+    request["kind"] == "question"
+        && request["action"]["kind"] == "tool-call"
+        && request["action"]["toolName"] == "ask_question"
+        && !crate::intelligence::outreach::names_route(request)
+        && conversation.application_id == "system-agent"
+        && conversation.native_external_grant.is_none()
+}
+
+/// Only a canonical ordinary Chief token-limit request and an ordinary question
+/// ([`ordinary_question`]) use permission-only source closure.
+pub(in crate::intelligence) async fn valid(
     state: &AppState,
     conn: &mut PgConnection,
     context: &ExecutionContext,
@@ -165,15 +182,18 @@ pub(super) async fn valid(
     request: &Value,
     snapshot: &Value,
 ) -> AppResult<bool> {
-    if !eligible(conn, context, conversation, request).await? {
+    if !ordinary_question(conversation, request)
+        && !eligible(conn, context, conversation, request).await?
+    {
         if request["kind"] == "session-limit" {
             return Ok(false);
         }
         return snapshot_valid(state, conn, context, snapshot).await;
     }
-    let Some(entries) = snapshot.as_array().filter(|entries| entries.len() <= 250) else {
+    let Some(entries) = snapshot.as_array() else {
         return Ok(false);
     };
+    let mut ids = Vec::with_capacity(entries.len());
     for entry in entries {
         let Some(id) = entry["sourceId"].as_str().and_then(|id| id.parse().ok()) else {
             return Ok(false);
@@ -181,10 +201,12 @@ pub(super) async fn valid(
         if !entry["sourceVersion"]
             .as_i64()
             .is_some_and(|version| version > 0)
-            || !knowledge::valid_source(state, conn, context, id).await?
         {
             return Ok(false);
         }
+        ids.push(id);
     }
-    Ok(true)
+    snapshots::SourceScope::new()
+        .valid_sources(state, conn, context, &ids)
+        .await
 }

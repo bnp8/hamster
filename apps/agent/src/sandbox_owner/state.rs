@@ -19,6 +19,8 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promotion: Option<Promotion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_rotation: Option<super::proof_rotation::Intent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_deletion: Option<PendingDeletion>,
     pub name: String,
     pub port: u16,
@@ -70,6 +72,13 @@ pub struct Record {
     /// workspace image revision, in Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_behind_since: Option<u64>,
+    /// Generation whose transcripts Studio copied before accepting its loss for an
+    /// image update. Recovery can resume after an owner restart without a live route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_transcripts_generation: Option<i64>,
+    /// A short wait for Studio to finish starting before retrying the same copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_transcript_retry: Option<TranscriptRetry>,
     /// An image update of this workspace whose copy kept failing was given up: the
     /// workspace keeps serving on its current image while this hold lasts
     /// (`Owner::give_up_image_update`).
@@ -83,12 +92,40 @@ pub struct Record {
     /// installed one, in Unix seconds (`Owner::upgrade_quiet_workspace`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_behind_since: Option<u64>,
+    /// This workspace is moving to another agent: the owner ended its generation for one,
+    /// or delivered one that has not served yet. An agent that does not start must not
+    /// cost the workspace its files, so only a sandbox or disk the cluster lost is
+    /// replaced meanwhile (`Owner::replaceable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_update: bool,
+    /// This owner created the sandbox empty and has not begun to boot an agent in it, so
+    /// it holds nobody's files. Cleared before the first boot file is uploaded; a record
+    /// of an earlier owner never says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub never_started: bool,
+    /// The empty workspaces that took over here within a day of each other
+    /// (`workspace/takeover.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeovers: Option<super::workspace::takeover::Takeovers>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaced: Vec<Value>,
+    /// The sandbox whose files a move copied into this one, and compared
+    /// (`Owner::commit_promotion`). None for a sandbox that started empty; a move by an
+    /// earlier owner left only `workspaceTransferred`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_from: Option<String>,
+    /// The sandbox was started again after the provider said that the volume behind its
+    /// disk was gone, so nobody knows what is on it. Cleared once Studio was told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_unsure: bool,
     /// The sandbox's work asked for Docker and the sandbox could not copy itself to a
     /// Docker-capable one, so its replacement starts on Docker (`Owner::move_by_replacement`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub docker_wanted: bool,
+    /// Moves of this thread that ended because no machine took their target
+    /// (`Owner::end_waiting_move`), at most one of each kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub move_holds: Vec<MoveHold>,
     /// Access's start image report for a sandbox, kept until Studio accepts
     /// the activation that carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +154,10 @@ pub struct PendingDeletion {
     pub sandbox_id: String,
     pub request_id: String,
     pub acknowledged: bool,
+    /// The whole thread ends with it (`delivery/stopping.rs`), so nothing replaces the sandbox.
+    /// An owner from before this field deletes and replaces it, as for any other deletion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retires: bool,
 }
 
 /// The image one sandbox started from, as sandbox access reported it.
@@ -178,8 +219,10 @@ pub struct Promotion {
     /// (hosted p55f, 30 Nov 2026). An image update gives up at `SOURCE_NOT_READY_LIMIT`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unready_sources: u32,
-    /// The target that waits for a node and since when, in Unix seconds
-    /// (`Owner::bound_capacity_wait`). Saved, so an owner restart cannot extend the wait.
+    /// Since when the move waits for a node, in Unix seconds, and the target that waited
+    /// last (`Owner::bound_capacity_wait`). Saved, so an owner restart cannot extend the
+    /// wait. A target that never started passes it to the next one. A thread's move ends
+    /// after `docker_move::MOVE_WAIT` of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_wait: Option<CapacityWait>,
 }
@@ -188,7 +231,8 @@ fn is_zero(count: &u32) -> bool {
     *count == 0
 }
 
-/// A move target that waits for a node, by identity, and since when in Unix seconds.
+/// A move's wait for a node: the target that waited last, by identity, and since when the
+/// move waits, in Unix seconds.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CapacityWait {
@@ -223,6 +267,16 @@ impl Promotion {
     }
 }
 
+/// One workspace generation's copy request and its retry times in Unix seconds.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptRetry {
+    pub generation: i64,
+    pub operation_id: String,
+    pub retry_at: u64,
+    pub deadline: u64,
+}
+
 /// The installed workspace image revision an update failed to reach, and when the
 /// owner held it, in Unix seconds.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -233,6 +287,17 @@ pub struct ImageHold {
     /// How long the hold lasts, in seconds; none is the full hold (`workspace/image.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds: Option<u64>,
+}
+
+/// A kind of move that no machine was free for, and when the owner ended it, in Unix
+/// seconds. The same kind is not tried again for `docker_move::MOVE_HOLD`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveHold {
+    /// A move to a larger size; otherwise the move to Docker.
+    #[serde(default)]
+    pub step_up: bool,
+    pub since: u64,
 }
 
 /// Original create inputs for one uncommitted physical target, without credentials.

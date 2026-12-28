@@ -11,19 +11,20 @@ export type MemberAccess = {
 };
 export type Member = Named & { email?: string | null; active: boolean; kind: string; access?: MemberAccess };
 export type Unit = Named & { parent_id?: string | null };
-export type Project = Named & { unit_id?: string | null; repositoryName?: string | null; executionConfigured?: boolean };
+export type Project = Named & { version?: number; unit_id?: string | null; repositoryName?: string | null; executionConfigured?: boolean; archived?: boolean };
 export type Group = Named & { members?: Member[] };
 export type Role = Named & { actions: string[]; builtin: boolean };
 export type AccessRole = Role & { canGrant: boolean };
 export type Resource = Named & { kind: string; parentId?: string | null; projectId?: string | null; private?: boolean; context?: string | null };
-export type Activity = { id: number; action: string; created_at: string; actorName?: string | null; targetName?: string | null; detail?: Record<string, unknown> };
+export type Activity = { id: number; action: string; created_at: string; actorName?: string | null; targetName?: string | null; detail?: Record<string, unknown>; operation?: string | null; setting?: string | null; succeeded?: boolean | null };
 export type AdminData = { units: Unit[]; projects: Project[]; groups: Group[]; roles: Role[]; tiers?: Tier[]; members: Member[]; memberCount?: number; resources: Resource[]; actions: string[]; audit: Activity[]; repositories?: Named[]; repositoriesUnavailable?: boolean };
 export type AccessData = Pick<AdminData, 'projects' | 'members' | 'groups' | 'resources'> & { roles: AccessRole[]; tiers?: Tier[] };
-export type ProjectAccessOptions = { project: Named; members: Pick<Member, 'id' | 'name' | 'active' | 'kind'>[]; groups: Named[]; roles: AccessRole[]; tiers?: Tier[] };
+export type ProjectAccessOptions = { project: Named; members: Pick<Member, 'id' | 'name' | 'active' | 'kind'>[]; groups: Named[]; roles: AccessRole[]; tiers?: Tier[]; resources?: Resource[] };
 export type Grant = { id: string; resource_id: string; subject_type: string; subject_id: string; roleName: string; subjectName?: string; scopeName?: string; effect: string; actions: string[]; depth: number; delegable: boolean; canRevoke: boolean; expires_at?: string | null };
 export type Access = { resource: Resource & { private: boolean }; grants: Grant[]; effectiveActions: string[]; canChangeInheritance: boolean };
-/** Buttons pass `toastId`; forms pass `onFormError` so rejected and uncertain changes stay with their fields. */
-export type Mutate = (path: string, body: unknown, options?: { method?: string; toastId?: string; onFormError?: (message: string) => void }) => Promise<boolean>;
+/** Buttons pass `toastId`; forms pass `onFormError` so rejected and uncertain changes stay with their fields.
+ * `onConflict` hears that the change was refused because someone else changed the same thing first. */
+export type Mutate = (path: string, body: unknown, options?: { method?: string; toastId?: string; onFormError?: (message: string) => void; onConflict?: () => void }) => Promise<boolean>;
 export type PageProps = { data: AdminData; base: string; busy: boolean; mutate: Mutate };
 export type AccessPageProps = Omit<PageProps, 'data'> & { data: AccessData; canManageOrganization?: boolean };
 export const pageTitles: Record<OrganizationPage, string> = { people: 'People', units: 'Business units', projects: 'Projects', groups: 'Groups', roles: 'Roles', access: 'Access', activity: 'Activity' };
@@ -34,8 +35,6 @@ export const personLabel = (person: Member) => person.email ? `${person.name} ·
 export const permissions = (actions: string[]) => [...new Set(actions)].map(action => actionLabels[action] || action.replaceAll('_', ' ')).join(', ');
 /** Actions only the Admin role holds; a custom role cannot include them. */
 export const adminOnlyActions = ['manage_access', 'manage_org', 'delegate'];
-/** The account site's role as People names it. */
-export const accountSiteLabels: Record<string, string> = { admin: 'Admin', member: 'Member' };
 /** The tier the account site's role gives: admin is Admin, member is Contributor. */
 export const accountSiteTier: Record<string, number> = { admin: 3, member: 2 };
 /** What each default role allows, in the words People and Roles use. */

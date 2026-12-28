@@ -118,6 +118,7 @@ pub(crate) struct ServerState {
     input_frames: Arc<AtomicUsize>,
     pub(crate) header_hold: Arc<std::sync::Mutex<Option<HeaderHold>>>,
     pub(crate) admin_calls: Arc<std::sync::Mutex<Vec<String>>>,
+    pub(crate) stop_pending: Arc<AtomicBool>,
     pub(crate) retain_sandbox_on_delete: Arc<AtomicBool>,
     pub(crate) sandbox_list_delay: Arc<std::sync::Mutex<Option<Duration>>>,
     initial_policy: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
@@ -205,7 +206,7 @@ pub(crate) struct ServerState {
     #[allow(dead_code)]
     pub(crate) stable_placeholder_unsupported: Arc<AtomicBool>,
 }
-pub(crate) struct Fixture {
+pub struct Fixture {
     pub(crate) app: App,
     pub(crate) _dir: tempfile::TempDir,
     server: tokio::task::JoinHandle<()>,
@@ -310,7 +311,7 @@ pub(crate) async fn fixture() -> Fixture {
     );
     let state = ServerState {
         key: Arc::new(
-            jsonwebtoken::EncodingKey::from_ed_pem(
+            jsonwebtoken::EncodingKey::from_ec_pem(
                 &std::fs::read(&key).expect("valid test fixture"),
             )
             .expect("valid test fixture"),
@@ -331,6 +332,7 @@ pub(crate) async fn fixture() -> Fixture {
         lookups: Default::default(),
         calls: Arc::new(AtomicUsize::new(0)),
         jwk: serde_json::from_value(jwk).expect("test fixture succeeds"),
+        stop_pending: Default::default(),
         sandboxes: Default::default(),
         sandbox_pages: Default::default(),
         workspaces: Default::default(),
@@ -370,7 +372,7 @@ pub(crate) async fn fixture() -> Fixture {
             Json(json!({"access_token":mint(&s,subject),"token_type":"Bearer"}))
         }))
         .route("/introspect", post(|State(s):State<ServerState>, axum::Form(form):axum::Form<std::collections::HashMap<String,String>>| async move {
-            let mut v=jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);v.set_audience(&["openshell"]);v.set_issuer(&[&s.issuer]);
+            let mut v=jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES384);v.set_audience(&["openshell"]);v.set_issuer(&[&s.issuer]);
             let token=jsonwebtoken::decode::<Value>(&form["token"],&jsonwebtoken::DecodingKey::from_jwk(&s.jwk).expect("valid test fixture"),&v).expect("valid test fixture");
             Json(json!({"active":true,"sub":token.claims["sub"]}))
         }))
@@ -507,6 +509,7 @@ pub(crate) async fn fixture() -> Fixture {
         studio_endpoint_template: format!("{base}/tenant/{{tenant}}/internal/sandbox/authorize"),
         google_audience: base,
         local_provisioner_token_file: None,
+        provisioner_token_file: None,
         provisioner_emails: ["manager@example.iam.gserviceaccount.com".into()].into(),
         state_dir: dir.path().join("state"),
         service_identity_file,
@@ -517,6 +520,7 @@ pub(crate) async fn fixture() -> Fixture {
         authorization_recheck_seconds: 1,
         github_app: None,
         github: None,
+        github_api_override: None,
     };
     config.validate().expect("test fixture succeeds");
     let ca = std::fs::read(cert).expect("test fixture succeeds");
@@ -563,6 +567,7 @@ pub(crate) async fn fixture() -> Fixture {
         github_apps: Default::default(),
         device_flows: Default::default(),
         drain: Default::default(),
+        provider_credentials: Default::default(),
     };
     Fixture {
         app,
@@ -575,7 +580,7 @@ pub(crate) async fn fixture() -> Fixture {
 }
 
 /// Register a Studio using the fixture's existing issuer and gateway binding.
-pub(crate) fn register(fixture: &Fixture, tenant: &str) {
+pub fn register(fixture: &Fixture, tenant: &str) {
     let store = &fixture.app.store;
     let issuer = fixture.app.config.issuer.clone();
     let ca = store
@@ -641,7 +646,7 @@ pub(crate) fn mint(state: &ServerState, subject: &str) -> String {
 
 /// Whether `token` is one of the fixture issuer's tokens and is past its expiry.
 fn expired(state: &ServerState, token: &str) -> bool {
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES384);
     validation.set_audience(&["openshell"]);
     validation.validate_exp = false;
     let now = std::time::SystemTime::now()
@@ -658,7 +663,7 @@ fn expired(state: &ServerState, token: &str) -> bool {
 
 /// A token of the fixture issuer that lives `lifetime` seconds.
 pub(crate) fn mint_for(state: &ServerState, subject: &str, lifetime: u64) -> String {
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES384);
     header.kid = Some("test".into());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -699,7 +704,7 @@ async fn upstream(
         "ListSandboxTemplates",
     ]
     .contains(&method.as_str())
-        || (method == "DeleteSandbox" && authenticated.0);
+        || (matches!(method.as_str(), "DeleteSandbox" | "StopSandbox") && authenticated.0);
     let no_bearer = !request.headers().contains_key("authorization");
     // Access looks up an abandoned create with its operator identity, without a bearer,
     // and enrollment ensures the fixed provider profiles the same way.
@@ -727,7 +732,7 @@ async fn upstream(
         let header = request.headers()["authorization"]
             .to_str()
             .expect("test authorization");
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES384);
         validation.set_audience(&["openshell"]);
         jsonwebtoken::decode::<Value>(
             header.strip_prefix("Bearer ").expect("bearer"),
@@ -1012,6 +1017,37 @@ async fn upstream(
                     0,
                 )
             }
+            "StopSandbox" => {
+                let request = v::StopSandboxRequest::decode(&body[5..]).expect("stop");
+                let mut all = state.sandboxes.lock().await;
+                let workspace = selected_workspace(request.workspace_scope);
+                let key = format!("{}/{workspace}", gateway.0);
+                let selected = if all.contains_key(&key) {
+                    &key
+                } else {
+                    &workspace
+                };
+                let sandbox = all
+                    .get_mut(selected)
+                    .expect("workspace")
+                    .iter_mut()
+                    .find(|s| s.metadata.as_ref().is_some_and(|m| m.name == request.name))
+                    .expect("sandbox");
+                let status = sandbox.status.as_mut().expect("status");
+                status.phase = if state.stop_pending.load(Ordering::SeqCst) {
+                    v::SandboxPhase::Stopping
+                } else {
+                    v::SandboxPhase::Stopped
+                } as i32;
+                grpc(
+                    v::SandboxResponse {
+                        sandbox: Some(sandbox.clone()),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                    0,
+                )
+            }
             "ListSandboxes" => {
                 let request = v::ListSandboxesRequest::decode(&body[5..]).expect("list sandboxes");
                 let delay = *state.sandbox_list_delay.lock().expect("sandbox list delay");
@@ -1027,11 +1063,11 @@ async fn upstream(
                 if let Some(page) = page {
                     return grpc(page.encode_to_vec(), 0);
                 }
-                let sandboxes = state
-                    .sandboxes
-                    .lock()
-                    .await
-                    .get(&selected_workspace(request.workspace_scope))
+                let workspace = selected_workspace(request.workspace_scope);
+                let all = state.sandboxes.lock().await;
+                let sandboxes = all
+                    .get(&format!("{}/{workspace}", gateway.0))
+                    .or_else(|| all.get(&workspace))
                     .cloned()
                     .unwrap_or_default();
                 grpc(
@@ -1527,7 +1563,12 @@ async fn upstream(
                                 (
                                     credential.clone(),
                                     v::ProviderCredentialValue {
-                                        value: "synthetic-credential".into(),
+                                        value: provider
+                                            .credentials
+                                            .get(credential)
+                                            .filter(|value| !value.is_empty())
+                                            .cloned()
+                                            .unwrap_or_else(|| "synthetic-credential".into()),
                                         expiration_time: provider
                                             .credential_expiration_times
                                             .get(credential)
@@ -2326,7 +2367,7 @@ async fn unread_exec_responses_do_not_block_another_upstream_response() {
             .header("content-type", "application/grpc")
             .header("authorization", format!("Bearer {}", f.token))
             .body(Body::empty())
-            .unwrap()
+            .expect("upstream request")
     };
     let mut exports = Vec::new();
     for _ in 0..3 {
@@ -2335,18 +2376,23 @@ async fn unread_exec_responses_do_not_block_another_upstream_response() {
                 .upstream
                 .request(request("ExecSandboxInteractive"))
                 .await
-                .unwrap(),
+                .expect("gateway request"),
         );
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let response = f.app.upstream.request(request("Health")).await.unwrap();
+    let response = f
+        .app
+        .upstream
+        .request(request("Health"))
+        .await
+        .expect("health response");
     let result = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect()).await;
     drop(exports);
     assert!(
         result.is_ok(),
         "unread exec streams consumed the shared connection window"
     );
-    assert!(result.unwrap().is_ok());
+    assert!(result.expect("request deadline").is_ok());
 }
 
 #[tokio::test]

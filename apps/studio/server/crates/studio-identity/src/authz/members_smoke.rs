@@ -27,6 +27,8 @@ async fn postgres_member_listing_matches_and_is_fast() -> anyhow::Result<()> {
     let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
     let authz = Authorization::new(pool.clone()).await?;
     let mut tx = pool.begin().await?;
+    // As on the connections of Studio's own pools.
+    sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
     let f = Fixture::seed(&authz, &mut tx).await?;
     let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_grants WHERE org_id=$1")
         .bind(f.org)
@@ -96,7 +98,7 @@ async fn old_directory(
     f: &Fixture,
 ) -> anyhow::Result<(Vec<Uuid>, Duration)> {
     let start = Instant::now();
-    let ids = sqlx::query_scalar("SELECT r.id FROM resources r WHERE r.org_id=$1 AND (authz_permission_valid($1,$2,r.id,'read',false,ARRAY[]::uuid[]) OR authz_permission_valid($1,$2,r.id,'manage_access',false,ARRAY[]::uuid[])) ORDER BY r.id")
+    let ids = sqlx::query_scalar("SELECT r.id FROM resources r WHERE r.org_id=$1 AND r.kind IN ('organization','business_unit','project') AND (authz_permission_valid($1,$2,r.id,'read',false,ARRAY[]::uuid[]) OR authz_permission_valid($1,$2,r.id,'manage_access',false,ARRAY[]::uuid[])) ORDER BY r.id")
         .bind(f.org).bind(f.owner).fetch_all(&mut *conn).await?;
     Ok((ids, start.elapsed()))
 }

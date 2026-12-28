@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { agentDeliveryError, agentFailureReason, agentResponseError, turnFailure } from "./agent-delivery.mjs";
+import { agentDeliveryError, agentFailureReason, agentResponseError, askAdministrator, failureParts, latestTurnFailure, namedModel, turnFailure } from "./agent-delivery.mjs";
 import refusals from "./model-refusals.json" with { type: "json" };
 import turnFailures from "./turn-failures.json" with { type: "json" };
 
@@ -9,6 +9,16 @@ const { upstream: UPSTREAM } = JSON.parse(readFileSync(new URL("../tests/fixture
 const line = ({ reason, next }) => `${reason} ${next}`;
 const MODEL_FAILED = line(turnFailures.failures.model_call_failed);
 const OTHER_FAILED = line(turnFailures.unknown);
+
+test("a stopped workflow offers the saved conversation without exposing the usage handoff", () => {
+  const event = { type: "session.failed", data: { code: "WORKFLOW_EXECUTION_FAILED",
+    message: "The prior Session usage handoff could not be verified.",
+    details: { errorId: "9de8bf72-f777-4167-803b-000aaf8cf7ff" } } };
+  const shown = agentFailureReason(event);
+  console.log(`restart failure replay: ${shown}`);
+  assert.equal(shown, "Hamster's conversation stopped unexpectedly. Send a message to continue from the saved conversation. (Error 9de8bf72-f777-4167-803b-000aaf8cf7ff)");
+  assert.equal(turnFailure(event).retryable, true);
+});
 
 test("every coded refusal reads as its own sentence in Chief and in a thread, whatever the message says", () => {
   for (const [code, sentence] of Object.entries(refusals.sentences)) {
@@ -35,6 +45,148 @@ test("a model call that did not start says Studio failed, that sending again wil
   assert.deepEqual(read, { code: "model_call_not_started", ...turnFailures.failures.model_call_not_started, retryable: false, errorId: "err_7c1" });
   assert.equal(agentResponseError([failure, { type: "session.waiting" }]), `${line(turnFailures.failures.model_call_not_started)} (Error err_7c1)`);
   assert.doesNotMatch(agentFailureReason(failure), /broker|selected model/);
+});
+
+// Studio did not admit an outside agent's message, or has no model for the thread: the turn fails
+// with the sentence as its message.
+test("a refusal before the model choice reads why and whether to try again", () => {
+  for (const [code, retryable] of [["outside_agent_not_allowed", false], ["outside_agent_check_failed", true], ["thread_has_no_model", false]]) {
+    const message = refusals.sentences[code];
+    const failure = { type: "turn.failed", data: { code: "MODEL_SELECTION_FAILED", message,
+      failure: { success: false, code: "model_choice_failed", reason: "The model could not be chosen.", effect: "none", retryable: true, next: "Send a message to continue." } } };
+    assert.equal(agentFailureReason(failure), message);
+    assert.equal(turnFailure(failure).code, code);
+    assert.equal(turnFailure(failure).retryable, retryable);
+  }
+});
+
+// The model choice and the agent's own files come before every model call, so the turn may
+// already have done work: the reader continues and does not send the message again.
+test("a step that could not be prepared says what failed and that the work before it stands", () => {
+  for (const [code, reason] of [
+    ["model_choice_failed", "Hamster could not choose the model for this conversation."],
+    ["sandbox_files_not_written", "Hamster could not write its working files to its sandbox."],
+  ]) {
+    const failure = { type: "turn.failed", data: { code: "MODEL_CALL_FAILED", message: UPSTREAM,
+      failure: { success: false, code, reason: "The agent's sentence.", effect: "none", retryable: true, next: "The agent's next step." } } };
+    assert.equal(agentFailureReason(failure), `${reason} The work before it stands. Send a message to continue.`);
+    assert.equal(turnFailure(failure).retryable, true);
+  }
+});
+
+// The model refused nothing: the conversation, or what Hamster sends with every message, does not
+// fit its context. The reader learns whether a new conversation helps, or only another model does.
+test("a conversation that does not fit says what helps", () => {
+  for (const [code, sentence] of [
+    ["conversation_too_long", "This conversation does not fit in the model's context. Start a new conversation with a short message, or choose a model with a larger context in Settings."],
+    ["model_context_too_small", "This model's context is too small for Hamster. Choose a model with a larger context in Settings."],
+    ["model_request_refused", "The model refused this request. Start a new conversation, or select another model."],
+  ]) {
+    const failure = { type: "turn.failed", data: { code: "COMPACTION_FAILED", message: UPSTREAM,
+      failure: { success: false, code, reason: "The agent's sentence.", effect: "none", retryable: false, next: "The agent's next step." } } };
+    assert.equal(agentFailureReason(failure), sentence);
+    assert.equal(turnFailure(failure).retryable, false);
+  }
+});
+
+test("a conversation that does not fit links to the model choice, or names an administrator", () => {
+  for (const [code, link, asks] of [
+    ["conversation_too_long", "choose a model with a larger context in Settings",
+      "This conversation does not fit in the model's context. Start a new conversation with a short message, or ask an administrator to choose a model with a larger context."],
+    ["model_context_too_small", "Choose a model with a larger context in Settings",
+      "This model's context is too small for Hamster. Ask an administrator to choose a model with a larger context."],
+  ]) {
+    const sentence = line(turnFailures.failures[code]);
+    const parts = failureParts(sentence, "#settings/instance-inference?tab=models");
+    assert.deepEqual(parts.filter(part => part.href), [{ text: link, href: "#settings/instance-inference?tab=models" }]);
+    assert.equal(parts.map(part => part.text).join(""), sentence);
+    assert.equal(askAdministrator(sentence), asks);
+    assert.deepEqual(failureParts(asks), [{ text: asks }]);
+  }
+  // A rate limit's own choice always serves the person, so its sentence never changes.
+  const limited = refusals.sentences.model_provider_rate_limited;
+  assert.equal(askAdministrator(limited), limited);
+});
+
+// Foundry, 17 December 2026 (error 20384375-…): OpenRouter rate limited particle-1 until the
+// agent's wait was used up. The agent now names the reason, so the reader learns the provider is
+// rate limiting and that sending again later can help, not that Hamster failed.
+test("a rate-limited call says the provider is rate limiting and can be retried", () => {
+  const failure = { type: "turn.failed", data: { code: "MODEL_CALL_FAILED", message: UPSTREAM,
+    details: { errorId: "20384375-17d9-4942-819e-a9d0dd8b9db8", personFacingReason: "model_provider_rate_limited", retryable: false },
+    failure: { success: false, code: "model_access_refused", reason: "The model call was refused.", effect: "none", retryable: false, next: "Send a message." } } };
+  const read = turnFailure(failure);
+  assert.equal(read.code, "model_provider_rate_limited");
+  assert.equal(read.retryable, true);
+  assert.equal(agentFailureReason(failure),
+    "The model provider is rate limiting the selected model, so the model was not asked. Try again in a few minutes, or choose another model in Settings. (Error 20384375-17d9-4942-819e-a9d0dd8b9db8)");
+  assert.doesNotMatch(agentFailureReason(failure), /people who run|could not start/);
+  // With the turn's events, the sentence names the model the turn asked, as a reply shows it.
+  const step = (turnId, modelId) => ({ type: "step.started", data: { turnId, stepIndex: 0, modelId } });
+  const inTurn = { ...failure, data: { ...failure.data, turnId: "turn_1" } };
+  assert.equal(agentResponseError([{ type: "turn.started", data: { turnId: "turn_1" } }, step("turn_1", "openrouter/particle-ai/particle-1"), inTurn]),
+    "The model provider is rate limiting particle-ai/particle-1, so the model was not asked. Try again in a few minutes, or choose another model in Settings. (Error 20384375-17d9-4942-819e-a9d0dd8b9db8)");
+  for (const events of [[step("turn_0", "openrouter/other/model"), inTurn], [step("turn_1", "openrouter/<b>x</b>"), inTurn], [step("turn_1", "dynamic"), inTurn]])
+    assert.match(agentResponseError(events), /rate limiting the selected model,/);
+});
+
+// Rolling deploy: a Studio before agent-harness level 7 does not know the agent's reason, and
+// reads the harness's own refusal code: a refused call and to send again, never an empty line.
+test("a reason this Studio does not know yet reads as the harness refusal", () => {
+  const failure = { type: "turn.failed", data: { code: "MODEL_CALL_FAILED", message: UPSTREAM,
+    details: { personFacingReason: "a_reason_this_studio_does_not_know", retryable: false },
+    failure: { success: false, code: "model_access_refused", reason: "The model call was refused.", effect: "none", retryable: false, next: "Send a message to continue." } } };
+  assert.equal(agentFailureReason(failure), line(turnFailures.failures.model_access_refused));
+  assert.doesNotMatch(agentFailureReason(failure), /people who run/);
+});
+
+test("a rate limit names the model by the display name Settings shows, without the provider's part", () => {
+  const events = [
+    { type: "step.started", data: { turnId: "turn_1", stepIndex: 0, modelId: "bedrock/us.anthropic.claude-sonnet-4-6" } },
+    { type: "turn.failed", data: { turnId: "turn_1", code: "MODEL_CALL_FAILED", details: { personFacingReason: "model_provider_rate_limited" } } },
+  ];
+  const failure = latestTurnFailure(events);
+  assert.equal(failure.model, "bedrock/us.anthropic.claude-sonnet-4-6");
+  assert.match(failure.reason, /rate limiting us\.anthropic\.claude-sonnet-4-6,/);
+  assert.equal(namedModel(failure.reason, failure.model, "Anthropic: Claude Sonnet 4.6"),
+    "The model provider is rate limiting Claude Sonnet 4.6, so the model was not asked. Try again in a few minutes, or choose another model in Settings.");
+  for (const odd of [null, "", "Anthropic: ", "<b>x</b>", "x".repeat(81)])
+    assert.equal(namedModel(failure.reason, failure.model, odd), failure.reason, String(odd));
+  // An administrator's link opens the instance's model choice.
+  assert.deepEqual(failureParts(failure.reason, "#settings/instance-inference?tab=models")[1],
+    { text: "choose another model in Settings", href: "#settings/instance-inference?tab=models" });
+});
+
+test("a team share that is full says the team is making too many calls, with no Settings step", () => {
+  const failure = { type: "turn.failed", data: { code: "MODEL_CALL_FAILED", message: UPSTREAM,
+    details: { personFacingReason: "team_model_calls_full", retryable: false } } };
+  assert.equal(agentFailureReason(failure),
+    "I can't run this right now: too many questions are running at once in your team. Try again in a few minutes.");
+  assert.equal(turnFailure(failure).retryable, true);
+  assert.deepEqual(failureParts(agentFailureReason(failure)), [{ text: agentFailureReason(failure) }]);
+});
+
+test("a rate limit's Settings step is a link to the model choice; other sentences have none", () => {
+  const sentence = `${refusals.sentences.model_provider_rate_limited} (Error e1)`;
+  const parts = failureParts(sentence);
+  assert.deepEqual(parts.map(part => part.href), [undefined, "#settings/personal-inference?tab=models", undefined]);
+  assert.equal(parts.map(part => part.text).join(""), sentence);
+  assert.equal(parts[1].text, "choose another model in Settings");
+  for (const other of Object.entries(refusals.sentences).filter(([code]) => !["model_provider_rate_limited", "thread_has_no_model"].includes(code)))
+    assert.equal(failureParts(other[1]).length, 1, other[0]);
+});
+
+test("a thread without a model links both Settings pages and sends a member to an admin", () => {
+  const failure = { type: "turn.failed", data: { code: "MODEL_CALL_FAILED", message: refusals.sentences.thread_has_no_model } };
+  const sentence = agentFailureReason(failure);
+  assert.equal(sentence, refusals.sentences.thread_has_no_model);
+  assert.deepEqual(failureParts(sentence), [
+    { text: "This thread has no AI model to use. Check your keys in " },
+    { text: "Settings → Personal → Inference → Connections", href: "#settings/personal-inference?tab=connections" },
+    { text: ", or ask an admin to change the Default model in " },
+    { text: "Settings → Instance → Inference → Models", href: "#settings/instance-inference?tab=models" },
+    { text: "." },
+  ]);
 });
 
 test("a code Studio does not know yet reads with the envelope's own fixed sentences", () => {
@@ -116,4 +268,18 @@ test("history never renders unrecognized reasons or untrusted rejection text", (
   const event = {type:"delivery.rejected",data:{deliveryIds:["alice:operation-1"],reason:"secret foreign text",message:"secret"}};
   assert.equal(agentDeliveryError([event], "alice"), "");
   assert.equal(agentDeliveryError([{type:"message.received",data:{deliveryIds:["alice:operation-1"]}}], "alice"), "");
+});
+
+test("an unconfirmed operation requires reconciliation instead of another Slack answer", () => {
+  for (const data of [
+    { code: "SESSION_EFFECT_OUTCOME_UNKNOWN" },
+    { code: "session_effect_outcome_unknown" },
+    { code: "SESSION_FAILED", failure: { code: "session_effect_outcome_unknown", retryable: true } },
+  ]) {
+    const event = { type: "session.failed", data: { ...data, message: UPSTREAM, details: { errorId: "interrupted-operation" } } };
+    assert.equal(turnFailure(event).retryable, false);
+    assert.equal(agentResponseError([{ type: "turn.failed", data: { code: "MODEL_CALL_FAILED" } }, event]), agentFailureReason(event));
+    assert.equal(agentFailureReason(event), `${line(turnFailures.failures.session_effect_outcome_unknown)} (Error interrupted-operation)`);
+    assert.doesNotMatch(agentFailureReason(event), /Send a message|usage handoff|UPSTREAM/);
+  }
 });

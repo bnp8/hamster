@@ -309,3 +309,32 @@ with `scripts/package-sandbox-access.py` as `sandbox-access-darwin-arm64.tar.gz`
 (`bin/system-sandbox-access` and `LICENSE`, the Mac `local-sandbox-access`
 payload). The Mac developer-preview publisher makes that archive the component's
 point, so a merged fix reaches Mac installs without a hand-made release.
+
+## Mac sandbox agent
+
+`sandbox-agent-darwin.json` is the Releases recipe of the Mac `sandbox-agent`
+component: the Linux agent a Mac owner delivers into its team workspace and
+thread sandboxes. Enroll it with `platform: "linux/arm64"`, the local Linux
+agent's execution settings (`local`, `process`, and the same local model) and
+only arm64 artifact inputs. A Mac workspace has no hosted Vertex service account
+or Bedrock broker. The required `p384-session` check verifies the embedded model
+settings and runs the packaged agent's session proof. Its `source_paths`
+and `sdk` source input are the agent recipe's, so a merged agent change builds it
+too. `build-sandbox-agent` builds the Agent package and keeps only its
+`sandbox/agent.json` and `sandbox/agent.tar.gz`; that directory is the
+`--upstream-source` of `scripts/native-local-darwin-build.py sandbox-agent`, whose
+build report the Mac developer-preview publisher takes like any other component.
+
+## Hosted agent for AWS
+
+The Linux AMD64 hosted Studio and OpenShell recipe retains a second
+`agent-bedrock.oci.tar` alongside the Vertex image. Each package compiles its
+own sandbox definitions and model settings from the same admitted source,
+SDK and artifact inputs. The Bedrock model pin lives in `hosted_agent.py`.
+The existing native archive remains the Vertex package.
+
+Publication pushes the Bedrock image first. The Vertex image carries its
+immutable digest in `com.tryhamster.hosted.bedrock`. Both images identify the
+same source and managed build. The AWS channel publisher follows this binding,
+checks the Bedrock deployment and sandbox identities, and signs the resulting
+Kubernetes target. No tag lookup is needed to select the AWS package.

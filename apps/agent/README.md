@@ -20,7 +20,7 @@ select the execution profile independently of user and connector identity.
 OpenRouter (`openrouter`) and Tuara (`tuara`) use separate native Chat
 Completions providers and preserve the exact model ID. OpenRouter defaults to
 `openai/gpt-oss-120b`; Tuara retains `google/gemini-4-argon`. In OpenShell,
-connect them through **Settings → Providers**. Choose a recipe from the Provider
+connect them through **Settings → Personal → Inference** (or **Settings → Instance → Inference**). Choose a recipe from the Provider
 Library, then **Just me** or **Entire instance**. The gateway owns the credentials;
 the sandbox receives only provider references. The same connection flow covers
 Claude, Codex and Cursor subscriptions, API keys, and cloud credentials. See the
@@ -63,6 +63,60 @@ clean source. The package includes its executable, authored and frozen compiler
 snapshots, exact SDK/source/platform identities and a hash-verifying launcher.
 See [native packaging](docs/native-package.md) for qualification, private runtime
 state and owning application revision requirements.
+
+## Repair a failed task requirement
+
+During an enforced delivery, the worker sends a confirmed failure of a mandatory
+requirement back to the same coding session. The session receives the requirement,
+the failure condition and a summary of behavior to preserve from the approved scope.
+For older snapshots without that text, it receives requirement numbers.
+A matching failure counts even if only part of the evidence was collected.
+The worker sends the collection status and exit code when available. It keeps
+check output and notes out of repair requests. The session can rerun the check.
+Ordinary checks and contract repairs share two attempts. The worker checks the
+revised code against the original frozen scope before it can finish.
+
+If Verdict needs more evidence to decide, the worker repeats the check once
+on the same revision. A tool failure or an untrusted result stops delivery. An unclear
+requirement goes back to a person for a decision. A changed requirement needs a
+new approved version. Report-only results and review-time rechecks cannot start
+a coding session. Screenshots still follow the existing evidence workflow.
+
+## Compare behavior during review
+
+When a reviewer selects an accepted decision, Studio reads its pinned and current text. It drafts requirements and suggests possible existing checks. Sending the draft asks Chief to confirm coverage. It grants no approval. Chief reviews the conditions and proposes a separate contract revision for uncovered intent. The implementer cannot approve a weaker requirement.
+
+Projects with a decision table can add scoped model checks through a compatible Verdict runner. Keep application checks alongside them. A counterexample describes an input that violates a rule in the table. Reproduce it against the application before attributing a production failure. An unreachable output requires investigation. A new contract version needs its own approval and freeze.
+
+An approved check can share one comparison with reviewers. If two trusted, deterministic builds read JSON on standard input, give Verdict a normal public example and let it generate variations. Run the builds in a disposable environment. The check must establish that the builds match the base and reviewed commits. The runner supplies `VERDICT_REVIEW_OUTPUT` and `HAMSTER_VERDICT`. For example, before the required check runs, use the following optional step.
+
+```sh
+if [ -n "${VERDICT_REVIEW_OUTPUT:-}" ]; then
+  result=0
+  "$HAMSTER_VERDICT" discover "$old" "$new" --seed example.json \
+    --revisions "$base" "$head" --attach >/dev/null || result=$?
+  if [ "$result" != 0 ]; then
+    echo "The behavior comparison is incomplete or unavailable." >&2
+  fi
+fi
+```
+
+Omit `--seed` for common inputs. The report contains public inputs and outputs. Reviewers can choose either result or supply another one. Only a confirmed request asks Chief to propose a contract revision. The existing contract stays frozen.
+
+Use the following alternative for a custom observation program. The managed runner supplies a temporary destination in `HAMSTER_BEHAVIOR_REPORT`. Use one writer per managed run. Give the same trusted probe the exact base and head commit IDs. The probe must look up each revision, run the same safe inputs and return deterministic observations. It must never include credentials or private data. For example, a check that has already obtained the two revision IDs can use this step before it checks the required outcome.
+
+```sh
+if [ -n "${HAMSTER_BEHAVIOR_REPORT:-}" ]; then
+  result=0
+  "$HAMSTER_VERDICT" compare "$base" "$head" --probe ./compare-public-cases --json > "$HAMSTER_BEHAVIOR_REPORT" || result=$?
+  case "$result" in
+    0|2) ;; # Include unresolved inputs when comparison is partial.
+    *) echo "No behavior comparison is available." >&2 ;;
+  esac
+fi
+```
+
+The check must decide success separately. A changed value alone does not establish failure. Studio keeps the decision and the comparison separate. The report is optional and limited to 64 KiB within the existing evidence budget. Studio displays observations only when both revisions match. An unavailable comparison says nothing about whether behavior changed. The runner supplies the same executable it used to run the checks in `HAMSTER_VERDICT`. No probe runs automatically on an untrusted checkout.
 
 ## Runtime roles
 
@@ -182,3 +236,50 @@ cancellation acknowledgement.
 Predecessor compute cleanup and owner-reported failed-start details take effect only
 when the tenant's owner runs a build containing the fix; an owner on an older build
 is unaffected.
+
+
+## Rotate a running sandbox's proof key
+
+Install the matching Studio and owner release before invoking this maintenance
+command. Stop the ordinary owner process, retaining its runtime directory and
+all sandbox disks. The command takes the same exclusive runtime lock and uses
+the same private owner OIDC identity and normal owner configuration arguments:
+
+```sh
+system-agent minion-owner rotate-proof \
+  --subject workspace:<project-uuid> \
+  --expected-binding <current-binding-uuid> \
+  --expected-generation <current-generation> \
+  --sandbox-id <current-sandbox-id> \
+  --request-id <new-operation-uuid> \
+  <normal-owner-configuration-arguments>
+```
+
+For a delivery thread, `--subject` is its UUID without `workspace:`. Keep the
+request UUID and all arguments for retries. Studio revokes the exact old binding
+and assigns that request UUID to the next generation's binding; a different
+current binding, generation or disk is refused. The owner immediately stops and
+starts the same sandbox, installs P384 directional proofs, verifies the served
+binding and publishes readiness. It never waits for quiet, restores an older
+checkpoint over the disk, or allocates a replacement sandbox. Shared encryption
+roots and durable principals remain unchanged.
+
+After success, restart the ordinary owner with its original configuration. On
+failure or interruption, rerun the exact command before restarting normal
+reconciliation: the persisted maintenance intent fences that generation until
+completed. The result contains only operation, binding, generation and sandbox
+identifiers. The command needs both the new Studio lifecycle implementation and
+the new owner executable; an image rollout or an owner restart alone does not
+rotate an existing guest generation.
+
+If another owner or administrator advanced the generation before this request
+committed, invoke `abandon-proof` with the same request and owner arguments.
+It clears only a locally prepared intent, and only after authenticated Studio
+status proves a later generation superseded it. A current request, an unchanged
+generation, or an unavailable server retains the intent; retry `rotate-proof`
+instead. This prevents a delayed original request from committing after abandon.
+
+This command does not scan stopped tenants. A normal suspended wake creates fresh
+P384 keys, but an old `starting` generation can still be adopted by the existing
+owner reconciliation. Inventory and explicitly rotate those bindings before
+resuming such a tenant; restarting its owner alone is insufficient.

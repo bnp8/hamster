@@ -30,19 +30,23 @@ type ChatComposerProps = {
   submitLabel?: string;
   disabled?: boolean;
   submitDisabled?: boolean;
+  /** The person begins to write: at the field's first focus, or its first edit, once per draft. */
+  onWriting?: () => void;
   /**
-   * Turns the send button into a stop button whose `confirmation` opens in a popover above it.
-   * The caller offers it for an empty draft and keeps it while its confirmation is open. A person's
-   * edit (typing, paste, drop, a file added) closes the confirmation, so a field they write in sits
-   * beside Send; text the caller puts back (a refused message) leaves it open.
-   * Enter never sends or stops while it is present.
+   * Turns the send button into a stop button. With `confirmation`, it opens a popover above the
+   * composer (callers typically offer confirmation for an empty draft, and a person's edit closes
+   * the confirmation while text the caller puts back leaves it open). With `onStop`, the stop
+   * button stops at once and may remain visible even while the person types a follow-up draft.
+   * Enter never sends or stops while `stopAction` is present.
    */
-  stopAction?: {
-    disabled?: boolean;
-    confirming: boolean;
-    onConfirmingChange: (confirming: boolean) => void;
-    confirmation: ReactNode;
-  };
+  stopAction?:
+    | {
+        disabled?: boolean;
+        confirming: boolean;
+        onConfirmingChange: (confirming: boolean) => void;
+        confirmation: ReactNode;
+      }
+    | { disabled?: boolean; onStop: () => void };
   textareaRef?: Ref<HTMLTextAreaElement>;
   textareaProps?: Omit<
     TextareaHTMLAttributes<HTMLTextAreaElement>,
@@ -53,6 +57,8 @@ type ChatComposerProps = {
   suggestions?: ReactNode;
   error?: string;
   recoveryAction?: { label: string; onSelect: () => void };
+  /** Retry and discard controls for a failed durable send whose draft is locked read-only. */
+  retryActions?: { onRetry: () => void; onDiscard: () => void };
   /** Compact controls (e.g. a project picker) placed beside `+`; on narrow screens they drop under the text. */
   controls?: ReactNode;
   /** Files picked from `+` → Upload files, pasted, or dropped on the composer. */
@@ -71,12 +77,15 @@ type ChatComposerProps = {
 };
 
 /** The composer pill (shadcn InputGroup): `+` and controls at the start, send at the end, each a 32px circle on the
- * last line of a growing draft; the stroke steps one notch on focus, with no ring. Under the thread's status tab its
- * top corners are square, so tab and pill read as one outline. `chat-composer-bar` is a test hook. */
+ * last line of a growing draft; the stroke steps one notch on focus, with no ring. Under the thread's status tab it takes
+ * the tab's radius, with square top corners where it meets the tab, so tab and pill read as one outline. It dims only
+ * while the text field is disabled, not for the empty draft's disabled send. `chat-composer-bar` is a test hook. */
 const BAR = cn(
-  "chat-composer-bar h-auto min-h-11 items-end gap-2 rounded-3xl border-border bg-surface-control p-1.5 dark:bg-surface-control",
+  "chat-composer-bar h-auto min-h-11 items-end gap-2 rounded-3xl border-border bg-surface-control p-2 dark:bg-surface-control",
   "has-[[data-slot=input-group-control]:focus-visible]:border-stroke-hover has-[[data-slot=input-group-control]:focus-visible]:ring-0",
-  "in-[.thread-activity-tab+.chat-composer]:rounded-t-none",
+  "has-disabled:bg-surface-control has-disabled:opacity-100 dark:has-disabled:bg-surface-control has-[[data-slot=input-group-control]:disabled]:opacity-50",
+  "in-[.thread-activity-tab+.chat-composer]:rounded-t-none in-[.thread-activity-tab+.chat-composer]:rounded-b-lg",
+  "[.thread-activity-tab+.chat-composer>.composer-attachments~&]:rounded-t-lg",
 );
 
 export function ChatComposer({
@@ -86,6 +95,7 @@ export function ChatComposer({
   submitLabel = "Send message",
   disabled = false,
   submitDisabled = false,
+  onWriting,
   stopAction,
   textareaRef,
   textareaProps,
@@ -94,6 +104,7 @@ export function ChatComposer({
   suggestions,
   error,
   recoveryAction,
+  retryActions,
   controls,
   onFiles,
   accept = ATTACHMENT_ACCEPT,
@@ -106,6 +117,14 @@ export function ChatComposer({
   const [dragging, setDragging] = useState(false);
   const ready = canSubmitEmpty || !!value.trim();
   const input = useRef<HTMLTextAreaElement>(null);
+  // `resting`: the field keeps the focus without being written in (after a send, or when the
+  // window comes back), so the next edit begins the writing and the focus alone does not.
+  const writing = useRef<"no" | "yes" | "resting">("no");
+  const beginWriting = () => {
+    if (writing.current === "yes") return;
+    writing.current = "yes";
+    onWriting?.();
+  };
   const focusAfterSubmit = useRef(false);
   const focusFrame = useRef<number | undefined>(undefined);
   const submitButton = useRef<HTMLButtonElement>(null);
@@ -216,11 +235,12 @@ export function ChatComposer({
   );
   const hasFiles = (transfer: DataTransfer | null) => !!transfer && Array.from(transfer.types).includes("Files");
   /** A person's edit while the stop confirmation is open closes it; nothing is sent or stopped. */
-  const edited = () => { if (stopAction?.confirming) stopAction.onConfirmingChange(false); };
+  const confirmStop = stopAction && "confirmation" in stopAction ? stopAction : undefined;
+  const edited = () => { if (confirmStop?.confirming) confirmStop.onConfirmingChange(false); };
   return (
     <form
       ref={form}
-      className={cn("chat-composer relative mt-4 [.thread-activity-tab+&]:mt-0", dragging && "chat-composer-dragging")}
+      className={cn("chat-composer @container/composer relative mt-4 [.thread-activity-tab+&]:mt-0", dragging && "chat-composer-dragging")}
       onSubmit={(event) => {
         event.preventDefault();
         // The one place that decides it: while Stop shows, nothing submits (Enter included), so Enter never stops work.
@@ -228,6 +248,7 @@ export function ChatComposer({
           focusAfterSubmit.current = true;
           if (focusFrame.current !== undefined) cancelAnimationFrame(focusFrame.current);
           focusFrame.current = requestAnimationFrame(restoreInputFocus);
+          writing.current = "resting";
           onSubmit();
         }
       }}
@@ -274,13 +295,13 @@ export function ChatComposer({
       )}
       {attachments}
       <InputGroup className={cn(BAR, dragging && "outline-2 outline-offset-2 outline-dashed outline-stroke-strong")}>
-        {(addMenu || controls) && <InputGroupAddon align="inline-start" className="chat-composer-controls ml-0 max-w-1/2 min-w-0 shrink-0 self-end p-0">
+        {(addMenu || controls) && <InputGroupAddon align="inline-start" className="chat-composer-controls ml-0 max-w-1/2 has-[>button]:ml-0 min-w-0 shrink-0 self-end p-0">
           {addMenu}
           {controls}
         </InputGroupAddon>}
         <InputGroupTextarea
           rows={1}
-          className="min-h-0 px-1.5 py-1.5 text-sm leading-5 pointer-coarse:text-base [&:first-child]:pl-3"
+          className="min-h-0 px-0 py-1.5 text-sm leading-5 placeholder:whitespace-nowrap placeholder-shown:mask-r-from-[calc(100%-1.25rem)] pointer-coarse:text-base [&:first-child]:pl-3"
           maxLength={TEXT_LIMIT_BYTES}
           {...textareaProps}
           disabled={disabled || textareaProps?.disabled}
@@ -288,7 +309,17 @@ export function ChatComposer({
           value={value}
           aria-label={label}
           aria-describedby={fieldError.describedBy(textareaProps?.["aria-describedby"], hint ? hintId : null)}
+          onFocus={(event) => {
+            if (writing.current === "no") beginWriting();
+            textareaProps?.onFocus?.(event);
+          }}
+          onBlur={(event) => {
+            // A window that goes to the back leaves the field the page's active element.
+            writing.current = document.activeElement === event.currentTarget ? "resting" : "no";
+            textareaProps?.onBlur?.(event);
+          }}
           onChange={(event) => {
+            beginWriting();
             edited();
             textareaProps?.onChange?.(event);
           }}
@@ -318,19 +349,21 @@ export function ChatComposer({
             }
           }}
         />
-        <InputGroupAddon align="inline-end" className="mr-0 self-end p-0">
+        <InputGroupAddon align="inline-end" className="mr-0 self-end p-0 has-[>button]:mr-0">
         <FieldSubmit
           ref={submitButton}
           label={stopAction ? "Stop work" : submitLabel}
           disabled={stopAction ? stopAction.disabled : disabled || submitDisabled || !!recoveryAction || !ready}
-          stop={stopAction && { expanded: stopAction.confirming, onSelect: () => stopAction.onConfirmingChange(true) }}
+          stop={stopAction && (confirmStop
+            ? { expanded: confirmStop.confirming, onSelect: () => confirmStop.onConfirmingChange(true) }
+            : { onSelect: () => { if ("onStop" in stopAction) stopAction.onStop(); } })}
         />
         </InputGroupAddon>
-        {stopAction && (
+        {confirmStop && (
           // Placed against the whole bar, end-aligned at the stop button's corner, so the text field is never covered.
           <ConfirmPopover button={submitButton} anchor={() => submitButton.current?.closest("[data-slot=input-group]") ?? null} popupRef={liftAboveConfirmation}
-            open={stopAction.confirming} onOpenChange={stopAction.onConfirmingChange} label="Stop work" side="top" align="end">
-            {stopAction.confirmation}
+            open={confirmStop.confirming} onOpenChange={confirmStop.onConfirmingChange} label="Stop work" side="top" align="end">
+            {confirmStop.confirmation}
           </ConfirmPopover>
         )}
       </InputGroup>
@@ -344,6 +377,16 @@ export function ChatComposer({
         <Button type="button" variant="secondary" size="sm" className="mt-3" disabled={disabled} onClick={recoveryAction.onSelect}>
           {recoveryAction.label}
         </Button>
+      )}
+      {!recoveryAction && retryActions && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <Button type="button" variant="secondary" size="sm" disabled={disabled || submitDisabled} onClick={retryActions.onRetry}>
+            Retry
+          </Button>
+          <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={retryActions.onDiscard}>
+            Discard
+          </Button>
+        </div>
       )}
     </form>
   );

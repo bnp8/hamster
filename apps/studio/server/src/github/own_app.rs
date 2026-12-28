@@ -120,13 +120,17 @@ async fn in_use(github: &GitHub) -> AppResult<Option<Arc<GitHubApp>>> {
     }
 }
 
+fn management_available(github: &GitHub, app: Option<&GitHubApp>) -> bool {
+    github.access().is_some() && app.is_some_and(|app| app.own().is_some())
+}
+
 /// `app`, and whether this Studio can take its own App instead: it learns its
 /// App from a sandbox access that says whether the App is the tenant's own. A
 /// sandbox access older than tenant Apps never says, and a Studio whose App is
 /// in its own settings has no one to ask: `own` is null.
 fn status(github: &GitHub, app: Option<&GitHubApp>) -> Value {
     json!({
-        "available": github.access().is_some() && app.is_some_and(|app| app.own().is_some()),
+        "available": management_available(github, app),
         "app": app.map(|app| json!({"slug": app.slug, "own": app.own()})),
         "callbackUrl": format!("{}/api/v1/github/callback", github.origin()),
     })
@@ -162,13 +166,19 @@ async fn page(
     github: &GitHub,
     app: Option<&GitHubApp>,
 ) -> AppResult<Json<Value>> {
-    // Only a sandbox access that can hold the tenant's own App is asked for
-    // its links: where no change of App is offered, Studio's rows are shown.
+    let counted = page_connections(state, github, app).await?;
+    Ok(answer(github, app, counted))
+}
+
+async fn page_connections(
+    state: &AppState,
+    github: &GitHub,
+    app: Option<&GitHubApp>,
+) -> AppResult<(i64, usize)> {
     let access = github
         .access()
-        .filter(|_| app.is_some_and(|app| app.own().is_some()));
-    let counted = connected(&state.pool, access).await?;
-    Ok(answer(github, app, counted))
+        .filter(|_| management_available(github, app));
+    connected(&state.pool, access).await
 }
 
 /// [`status`] of `app` with the installations and members `counted`.
@@ -274,6 +284,7 @@ async fn disconnect_all(
         }
         tokens::unbind_member(state, member).await?;
     }
+    super::cache::invalidate_all();
     Ok(remains)
 }
 
@@ -335,6 +346,7 @@ async fn change(
             Err(error)
         }
     }?;
+    super::cache::invalidate_all();
     Ok((app, counted))
 }
 

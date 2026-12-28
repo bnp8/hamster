@@ -46,6 +46,7 @@ fn pr_body_includes_description_links_evidence_and_notice() {
         change_url,
         thread_url,
         2,
+        SyncMode::MirrorOnly,
     );
     assert!(body.contains("Adds actionable error diagnostics"));
     assert!(body.contains("---"));
@@ -56,14 +57,28 @@ fn pr_body_includes_description_links_evidence_and_notice() {
     assert!(!body.contains("Studio"));
     assert!(!body.contains("Supabuild"));
 
-    let no_desc = pr_body(None, change_url, thread_url, 0);
+    let no_desc = pr_body(None, change_url, thread_url, 0, SyncMode::MirrorOnly);
     assert!(!no_desc.contains("---"));
     assert!(!no_desc.contains("Evidence:"));
 
     let huge = "a".repeat(DESCRIPTION_BODY_MAX + 50);
-    let truncated = pr_body(Some(&huge), change_url, thread_url, 1);
+    let truncated = pr_body(Some(&huge), change_url, thread_url, 1, SyncMode::MirrorOnly);
     assert!(truncated.contains('…'));
     assert!(truncated.contains("Evidence: 1 item attached"));
+}
+
+#[test]
+fn the_body_matches_the_sync_mode() {
+    let change_url = "https://foundry.example/#releases?project=p&change=submission%3A1";
+    let thread_url = "https://foundry.example/#thread=t";
+    let mirror = pr_body(None, change_url, thread_url, 0, SyncMode::MirrorOnly);
+    assert!(mirror.contains("Do not merge it here."));
+    assert!(!mirror.contains("skips review"));
+
+    let two_way = pr_body(None, change_url, thread_url, 0, SyncMode::TwoWay);
+    assert!(two_way.contains("You can merge here or in"));
+    assert!(two_way.contains("skips review"));
+    assert!(!two_way.contains("Do not merge it here."));
 }
 
 #[cfg(unix)]
@@ -158,7 +173,10 @@ mod db_tests {
             use tokio::io::AsyncWriteExt;
             let _ = stdin.write_all(&body).await;
         }
-        let out = child.wait_with_output().await.expect("wait git-http-backend");
+        let out = child
+            .wait_with_output()
+            .await
+            .expect("wait git-http-backend");
         let raw = out.stdout;
         let split = raw
             .windows(4)
@@ -409,8 +427,8 @@ mod db_tests {
                 let body = alice_pr["body"].as_str().unwrap();
                 assert!(body.contains("Alice feature summary."), "{body}");
                 assert!(body.contains("Evidence: 1 item attached"), "{body}");
-                assert!(body.contains(&format!("submission%3A{alice_sub}")), "{body}");
-                assert!(body.contains(&format!("#thread={thread_id}")), "{body}");
+                assert!(body.contains(&format!("/projects/{}/changes/submission:{alice_sub}", admin.project_id)), "{body}");
+                assert!(body.contains(&format!("/threads/{thread_id}")), "{body}");
                 assert!(body.contains("Do not merge it here."), "{body}");
                 let bob_pr = h.pulls.iter().find(|p| p["title"] == "Wave 1 Thread").expect("bob PR fell back to thread title");
                 assert_ne!(alice_pr["head"]["ref"], bob_pr["head"]["ref"]);

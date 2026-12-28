@@ -13,24 +13,26 @@ export type FilterPillProps = {
   pluralLabel: string;
   ariaLabel: string;
   multiple?: boolean;
+  disabled?: boolean;
 };
 const all = "__all__";
 
-export function FilterPill({ values, options, onChange, singularLabel, pluralLabel, ariaLabel, multiple = true }: FilterPillProps) {
+export function FilterPill({ values, options, onChange, singularLabel, pluralLabel, ariaLabel, multiple = true, disabled }: FilterPillProps) {
   const allLabel = `All ${pluralLabel.toLowerCase()}`;
+  const chosen = options.find(option => option.value === values[0])?.label;
   const summary = values.length === 0 ? (multiple ? allLabel : singularLabel) : values.length === 1
-    ? options.find(option => option.value === values[0])?.label ?? singularLabel
+    ? chosen ? `${singularLabel}: ${chosen}` : singularLabel
     : `${values.length} ${pluralLabel.toLowerCase()}`;
   const label = (value: string) => value === all ? allLabel : options.find(option => option.value === value)?.label ?? value;
   const items = [...(multiple ? [{ value: all, label: allLabel }] : []), ...options];
-  return <Select.Root multiple={multiple} items={items}
+  return <Select.Root multiple={multiple} disabled={disabled} items={items}
     value={multiple ? (values.length ? values : [all]) : values[0] ?? null}
     onValueChange={next => {
       if (!multiple) { if (typeof next === "string") onChange([next]); return; }
       const selected = Array.isArray(next) ? next : [];
       onChange(values.length && selected.includes(all) ? [] : selected.filter(value => value !== all));
     }}>
-    <Select.Trigger aria-label={ariaLabel} className="filter-pill-trigger" render={<Button variant="outline" size="sm" />}>
+    <Select.Trigger aria-label={ariaLabel} title={summary} className="filter-pill-trigger" render={<Button variant={values.length ? "secondary" : "outline"} size="sm" />}>
       <span className="filter-pill-summary">{summary}</span><ChevronDown size={14} aria-hidden="true" />
     </Select.Trigger>
     <Select.Portal><Select.Positioner alignItemWithTrigger={false} align="start" sideOffset={4} collisionPadding={16} className="filter-pill-positioner">

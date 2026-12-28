@@ -3,7 +3,7 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use std::{os::unix::fs::PermissionsExt, sync::Arc};
 use studio::{AppState, authz::Authorization, config::Config};
 use uuid::Uuid;
@@ -13,10 +13,18 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve() -> anyhow::Result<()> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("studio=info")),
+    // As `studio serve`: the error layer captures warnings and errors for telemetry.
+    use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer().with_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("studio=info")),
+            ),
+        )
+        .with(
+            studio::platform_telemetry::ErrorLayer
+                .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
         )
         .try_init();
     studio::sandbox_access::require()?;
@@ -64,16 +72,25 @@ async fn serve() -> anyhow::Result<()> {
     // The same pool limits and long-transaction watcher as `studio serve`.
     let connect =
         studio::db_watch::connect_options(&url)?.options([("search_path", schema.as_str())]);
-    let pool = PgPoolOptions::new()
-        .max_connections(16)
-        .acquire_timeout(studio::db_watch::ACQUIRE_TIMEOUT)
-        .test_before_acquire(false)
-        .before_acquire(|conn, _| Box::pin(studio::db_watch::outside_transaction(conn)))
+    let pool = studio::db_watch::pool_options(16)
         .connect_with(connect.clone())
         .await?;
     studio_core::db_pool::register(&pool);
-    studio::db_watch::start(connect, pool.clone());
-    studio_db::migrate(&pool).await?;
+    let background = studio::db_watch::pool_options(
+        studio::db_watch::PoolConfig::default().background_max_connections,
+    )
+    .connect_with(connect.clone())
+    .await?;
+    studio::db_watch::start(connect.clone(), pool.clone());
+    let startup = studio::db_watch::startup_pool_options()
+        .connect_with(connect)
+        .await?;
+    studio_db::migrate(&startup).await?;
+    startup.close().await;
+    // The same start step as `studio` serve: earlier Slack `/hamster project` choices.
+    if let Err(error) = studio::chat::command::carry_over_dm_projects(&pool).await {
+        eprintln!("Carrying earlier Slack /hamster project choices pending: {error}");
+    }
     studio::variables::start_app_secrets(&pool);
     // Defaults retain the original fixture ports; a new candidate selects its own.
     let bind = std::env::var("SYSTEM_TEAM_BIND").unwrap_or_else(|_| "127.0.0.1:18790".into());
@@ -218,12 +235,30 @@ async fn serve() -> anyhow::Result<()> {
             }
         }
     });
-    // As `studio serve`: private memory dreaming runs on its own loop.
-    let dreaming = tokio::spawn(studio::intelligence::memory::dreaming::run(state.clone()));
+    let background_state = AppState {
+        authz: Arc::new(state.authz.on_pool(background.clone())),
+        pool: background.clone(),
+        config: state.config.clone(),
+    };
+    let knowledge = tokio::spawn(studio::knowledge_files::run_maintenance(
+        background_state.clone(),
+        state.clone(),
+    ));
+    // As `studio serve`: memory and vocabulary dreaming claim work on the background pool, so a
+    // step that needs more than that pool has shows here too.
+    let dreaming = tokio::spawn(studio::intelligence::memory::dreaming::run(
+        background_state,
+        state.clone(),
+    ));
     // As `studio serve`: MCP Events reach subscribers and Studio-configured webhooks.
     tokio::spawn(studio::system_mcp::events::run(state.clone()));
+    // As `studio serve`: Studio's own OTLP export, when the OTEL_* variables configure it.
+    studio::telemetry::start_own_export();
     // Merged changes the local Releases host published or deployed, told on their threads.
     tokio::spawn(studio::telemetry::watch_releases(state.clone()));
+    // As `studio serve`: applications added from Slack, told of their first batch.
+    tokio::spawn(studio::telemetry::watch_setups(state.clone()));
+    tokio::spawn(studio::managed_releases::thread_holds::run(state.clone()));
     // As `studio serve`: media nobody attached, and the stored files of deleted media.
     tokio::spawn(studio::media::run(state.clone()));
     // As `studio serve`: provider revocations still waiting on a sandbox to detach.
@@ -234,6 +269,10 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(studio::github::run_device_codes(state.clone()));
     // As `studio serve`: chat apps' events become asks, and answers go back to the chat.
     let _chat_worker = studio::chat::worker::start(state.clone());
+    // As `studio serve`: incidents of projects with the hand-off on are analyzed.
+    let _signals_discovery = studio::signal_discovery::start(state.clone())?;
+    // As `studio serve`: production incidents notify the people chosen in Settings → Telemetry.
+    let _incident_notices = studio::signal_discovery::incident_reader::start(state.clone());
     // As `studio serve`: project snapshot rebuild triggers.
     tokio::spawn(studio::dependency_preparations::run(state.clone()));
     // Product vocabulary: scan project code when it moves, as the Studio server does.
@@ -320,6 +359,8 @@ async fn serve() -> anyhow::Result<()> {
     }
     worker.abort();
     dreaming.abort();
+    knowledge.abort();
+    background.close().await;
     workspace_sweep.abort();
     status_facts.abort();
     pool.close().await;

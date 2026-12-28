@@ -4,7 +4,8 @@ use crate::{
     AppState,
     error::{AppError, AppResult},
 };
-use chrono::{DateTime, Utc};
+#[cfg(test)]
+use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use uuid::Uuid;
@@ -71,7 +72,7 @@ async fn selected(
     connections::ensure_platform(
         conn,
         &cfg.admission.tenant,
-        PROVIDER,
+        super::Wire::Vertex,
         Some(cfg.binding.value()?),
         org,
     )

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { PageContent } from './components/PageContent';
 import { PageHeader } from './components/PageHeader';
 import { SettingsNote, SettingsSection } from './components/SettingsSection';
@@ -6,34 +6,11 @@ import { Button } from './components/ui/button';
 import { Providers, type ProvidersHeader } from './Providers';
 import { Models } from './Models';
 import { loadModelSettings, type ModelSettings } from './model-settings';
-import { LATER, chiefModelChosen, needsModelChoice, skipModelChoice, skippedModelChoice, usableModelConnection } from './first-model.mjs';
-
-/**
- * Whether to ask this administrator for Chief’s model: Chief has no model yet, even with a
- * connected provider, and they have not skipped the step. Answers `undefined` until model settings load, and
- * `false` when they cannot load, so a failed read never blocks Studio.
- */
-export function useFirstModelChoice(userId: string, canManageInstance: boolean) {
-  const [needed, setNeeded] = useState<boolean>();
-  const checkModel = useMemo(() => canManageInstance && !skippedModelChoice(userId), [userId, canManageInstance]);
-  useEffect(() => {
-    if (!checkModel) { setNeeded(undefined); return; }
-    const controller = new AbortController();
-    const deadline = setTimeout(() => {
-      controller.abort();
-      setNeeded(false);
-    }, 15_000);
-    loadModelSettings(controller.signal)
-      .then(settings => { if (!controller.signal.aborted) setNeeded(needsModelChoice(settings)); })
-      .catch(() => { if (!controller.signal.aborted) setNeeded(false); })
-      .finally(() => clearTimeout(deadline));
-    return () => { clearTimeout(deadline); controller.abort(); };
-  }, [userId, checkModel]);
-  return { needed: checkModel ? needed : false, finish: () => setNeeded(false) };
-}
+import { LATER, chiefModelChosen, skipModelChoice, usableModelConnection } from './first-model.mjs';
+export { useFirstModelChoice, useMissingChiefModel } from './useFirstModelChoice';
 
 // The first-run page names the jobs by what they do, not by their Settings names.
-const stepRoleNames = { discovery: 'Chief', delivery: 'Delivery (coding work)' } as const;
+const stepRoleNames = { discovery: 'Chief' } as const;
 
 /** First-run step: connect a model and choose the one Chief uses, or skip with the way back. */
 export function FirstModel({ userId, onDone }: { userId: string; onDone: () => void }) {
@@ -58,8 +35,7 @@ export function FirstModel({ userId, onDone }: { userId: string; onDone: () => v
 
   return <PageContent width="standard">
     <PageHeader title="Choose Chief’s model" />
-    {/* One left edge: headings, sentences and group labels line up with the cards. */}
-    <div className="grid gap-10 [&_[data-slot=settings-note]]:px-0 [&_[data-slot=settings-section-heading]]:px-0">
+    <div className="grid gap-10">
       <SettingsSection variant="step" label="1. Connect a provider" actions={!providerView && header?.actions}
         description="Use an API key, a Claude or ChatGPT subscription, or a local model. Studio checks a key with its provider before it saves it.">
         {/* Inside a step, the provider view's own title reads below the step heading, at body size. */}
@@ -67,7 +43,7 @@ export function FirstModel({ userId, onDone }: { userId: string; onDone: () => v
         <Providers scope="instance" embedded onHeaderChange={setHeader} />
       </SettingsSection>
       <SettingsSection variant="step" label="2. Pick Chief’s model"
-        description={connected ? 'Default is the model for Chief and for delivery (coding work) unless you choose another one below.' : 'Connect a provider first, then pick a model from it here.'}>
+        description={connected ? 'Default is the model for Chief and for delivery unless you choose another one below.' : 'Connect a provider first, then pick a model from it here.'}>
         {connected && <Models scope="instance" embedded onOpenProviders={() => undefined} onSaved={setSettings} roleNames={stepRoleNames} />}
       </SettingsSection>
       <div className="grid gap-2">

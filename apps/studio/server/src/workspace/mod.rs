@@ -9,25 +9,38 @@ pub(crate) mod join_smoke;
 pub(crate) mod lifecycle;
 #[cfg(test)]
 mod lifecycle_smoke;
+mod open_changes;
 pub(crate) mod overlap;
 #[cfg(test)]
 mod overlap_smoke;
+pub(crate) use open_changes::open_changes;
+pub(crate) mod scope;
+#[cfg(test)]
+mod scope_smoke;
 pub(crate) use commands::comment_operation;
 pub use commands::{Command, execute as execute_command};
+pub(crate) use commands::{by_person, from_agent};
 mod list;
 #[cfg(test)]
 mod list_smoke;
 #[cfg(test)]
 mod message_stored_smoke;
+#[cfg(test)]
+mod open_page_smoke;
 mod projection;
 #[cfg(test)]
 mod projection_perf_smoke;
 mod reviews;
+#[cfg(test)]
+mod stored_reply_smoke;
 pub use titles::end_cut_titles_at_a_word;
 mod titles;
 #[cfg(test)]
 mod undelivered_message_smoke;
 mod visibility;
+mod wake;
+#[cfg(test)]
+mod wake_smoke;
 
 use crate::{
     AppState,
@@ -42,13 +55,18 @@ use axum::{
     routing::{get, post},
 };
 pub(crate) use list::summaries_in_tx;
+pub(crate) use list::thread_titles;
 pub use list::{MAX_PAGE, list_matching_page, list_thread_page, list_threads};
-pub(crate) use projection::{OPEN, open_questions, thread_attention};
+pub(crate) use projection::{OPEN, open_questions, state_key, thread_attention, thread_origin};
 pub use projection::{project_thread, record_backend_state};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
 use uuid::Uuid;
 pub(crate) use visibility::source_access;
 
@@ -63,6 +81,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/threads/{id}/events", get(events))
         .route("/api/v1/artifacts/{id}", get(artifact))
         .merge(attachments::routes())
+        .merge(wake::routes())
 }
 
 /// Read-only view of a linked OKF artifact at its bound exact revision.
@@ -153,21 +172,70 @@ async fn thread(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> AppResult<Response> {
+    let stamp = projection::thread_fast_stamp(&state, user.user_id, id).await?;
+    if let Some(stamp) = &stamp
+        && let Some(tag) = known_tag(user.user_id, id, &stamp.key)
+        && headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| etag_matches(value, &tag))
+    {
+        state
+            .authz
+            .check(user.user_id, stamp.org, id, "read")
+            .await?;
+        return Ok(not_modified_response(tag));
+    }
     let body = project_thread(&state, user.user_id, id).await?;
-    let etag = thread_etag(&body)?;
+    let etag = match stamp {
+        Some(stamp) => {
+            let tag = stamped_etag(user.user_id, stamp.own_writes, &body)?;
+            remember_tag(user.user_id, id, stamp.key, tag.clone());
+            tag
+        }
+        None => thread_etag(&body)?,
+    };
     Ok(conditional_json_response(&headers, body, etag))
 }
 
-fn conditional_json_response(headers: &HeaderMap, body: Value, etag: String) -> Response {
-    let fresh = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| etag_matches(value, &etag));
-    let mut response = if fresh {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        Json(body).into_response()
-    };
+/// The tag of the last detail each viewer got of a thread, with the private key it was
+/// projected under. The key covers everything on the thread, also what the viewer can't see, so
+/// it never leaves the server: when it moves, the detail is projected again, and the tag moves
+/// only when what the viewer sees did. Losing an entry (a restart, another server, a full map)
+/// costs one projection, which gives an unchanged thread the same tag again.
+static KNOWN_TAGS: LazyLock<Mutex<HashMap<(Uuid, Uuid), ([u8; 32], String)>>> =
+    LazyLock::new(Mutex::default);
+/// One entry per viewer and thread, under 200 bytes each.
+const MAX_KNOWN_TAGS: usize = 4096;
+
+fn known_tag(viewer: Uuid, thread: Uuid, key: &[u8; 32]) -> Option<String> {
+    let tags = KNOWN_TAGS.lock().unwrap();
+    let (known, tag) = tags.get(&(viewer, thread))?;
+    (known == key).then(|| tag.clone())
+}
+
+fn remember_tag(viewer: Uuid, thread: Uuid, key: [u8; 32], tag: String) {
+    let mut tags = KNOWN_TAGS.lock().unwrap();
+    if tags.len() >= MAX_KNOWN_TAGS && !tags.contains_key(&(viewer, thread)) {
+        tags.clear();
+    }
+    tags.insert((viewer, thread), (key, tag));
+}
+
+/// The tag of a detail as one viewer sees it, with how many changes and decisions of their own
+/// are on the thread, so their own write is never answered with `304 Not Modified`.
+///
+/// Raise the number (`s2`) when the same detail has to be fetched again by a browser that
+/// already holds it: `s1` pages could lack the conversation of a sleeping workspace.
+fn stamped_etag(viewer: Uuid, own_writes: i64, body: &Value) -> AppResult<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(viewer.as_bytes());
+    hasher.update(own_writes.to_be_bytes());
+    hasher.update(thread_etag(body)?);
+    Ok(format!("W/\"s2:{:x}\"", hasher.finalize()))
+}
+
+fn attach_conditional_headers(response: &mut Response, etag: &str) {
     let response_headers = response.headers_mut();
     response_headers.insert(
         header::CACHE_CONTROL,
@@ -177,10 +245,33 @@ fn conditional_json_response(headers: &HeaderMap, body: Value, etag: String) -> 
         header::VARY,
         HeaderValue::from_static("Cookie, Authorization"),
     );
-    if let Ok(value) = HeaderValue::from_str(&etag) {
+    if let Ok(value) = HeaderValue::from_str(etag) {
         response_headers.insert(header::ETAG, value);
     }
+}
+
+fn not_modified_response(etag: String) -> Response {
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    attach_conditional_headers(&mut response, &etag);
     response
+}
+
+fn ok_json_with_etag(body: Value, etag: String) -> Response {
+    let mut response = Json(body).into_response();
+    attach_conditional_headers(&mut response, &etag);
+    response
+}
+
+fn conditional_json_response(headers: &HeaderMap, body: Value, etag: String) -> Response {
+    let fresh = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| etag_matches(value, &etag));
+    if fresh {
+        not_modified_response(etag)
+    } else {
+        ok_json_with_etag(body, etag)
+    }
 }
 
 fn strip_idle_observed_at(thread: &mut Value) {
@@ -310,7 +401,9 @@ mod etag_tests {
 
         // Delegated work kinds keep `observedAt` in the ETag so 304 never serves a stale
         // observation timestamp behind `state.lastKnown.observedAt`.
-        for kind in ["active", "starting", "waiting", "asleep", "queued", "terminal", "unknown"] {
+        for kind in [
+            "active", "starting", "waiting", "asleep", "queued", "terminal", "unknown",
+        ] {
             let act_a = json!({
                 "id": "t1",
                 "version": 1,
@@ -379,7 +472,8 @@ mod etag_tests {
 
     #[tokio::test]
     #[ignore = "isolated TEST_DATABASE_URL; real policy and projections"]
-    async fn postgres_thread_list_etag_per_viewer_and_304_on_unchanged_polls() -> anyhow::Result<()> {
+    async fn postgres_thread_list_etag_per_viewer_and_304_on_unchanged_polls() -> anyhow::Result<()>
+    {
         let scratch = studio_db::test_util::TestSchema::create("thread_list_etag", 8).await?;
         let pool = scratch.pool();
         let result = tokio::time::timeout(
@@ -428,11 +522,13 @@ mod etag_tests {
             .bind(viewer_b)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO projects(id,org_id,name,slug) VALUES($1,$2,'ETag Project','etag-project')")
-            .bind(project)
-            .bind(org)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO projects(id,org_id,name,slug) VALUES($1,$2,'ETag Project','etag-project')",
+        )
+        .bind(project)
+        .bind(org)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("INSERT INTO resources(id,org_id,parent_id,project_id,kind,creator_id) VALUES($1,$2,$2,$1,'project',$3)")
             .bind(project)
             .bind(org)
@@ -491,14 +587,26 @@ mod etag_tests {
         };
 
         // 1. Initial 200 OK for Viewer A and Viewer B produce distinct ETags and cache headers.
-        let res_a = threads(State(state.clone()), as_user(viewer_a), HeaderMap::new(), query()).await?;
+        let res_a = threads(
+            State(state.clone()),
+            as_user(viewer_a),
+            HeaderMap::new(),
+            query(),
+        )
+        .await?;
         assert_eq!(res_a.status(), StatusCode::OK);
         assert_eq!(
-            res_a.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            res_a
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("private, no-cache")
         );
         assert_eq!(
-            res_a.headers().get(header::VARY).and_then(|v| v.to_str().ok()),
+            res_a
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
             Some("Cookie, Authorization")
         );
         let etag_a = res_a
@@ -512,7 +620,13 @@ mod etag_tests {
         let json_a: serde_json::Value = serde_json::from_slice(&bytes_a)?;
         assert_eq!(json_a["threads"].as_array().unwrap().len(), 2);
 
-        let res_b = threads(State(state.clone()), as_user(viewer_b), HeaderMap::new(), query()).await?;
+        let res_b = threads(
+            State(state.clone()),
+            as_user(viewer_b),
+            HeaderMap::new(),
+            query(),
+        )
+        .await?;
         assert_eq!(res_b.status(), StatusCode::OK);
         let etag_b = res_b
             .headers()
@@ -520,7 +634,10 @@ mod etag_tests {
             .and_then(|v| v.to_str().ok())
             .expect("Viewer B ETag header")
             .to_string();
-        assert_ne!(etag_a, etag_b, "Viewer A and Viewer B must receive distinct ETags");
+        assert_ne!(
+            etag_a, etag_b,
+            "Viewer A and Viewer B must receive distinct ETags"
+        );
         let bytes_b = to_bytes(res_b.into_body(), usize::MAX).await?;
         let json_b: serde_json::Value = serde_json::from_slice(&bytes_b)?;
         assert_eq!(json_b["threads"].as_array().unwrap().len(), 1);
@@ -528,17 +645,32 @@ mod etag_tests {
         // 2. Unchanged poll with matching If-None-Match returns 304 Not Modified with 0-byte body.
         let mut headers_a = HeaderMap::new();
         headers_a.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag_a)?);
-        let poll_a = threads(State(state.clone()), as_user(viewer_a), headers_a.clone(), query()).await?;
+        let poll_a = threads(
+            State(state.clone()),
+            as_user(viewer_a),
+            headers_a.clone(),
+            query(),
+        )
+        .await?;
         assert_eq!(poll_a.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(
-            poll_a.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            poll_a
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
             Some(etag_a.as_str())
         );
         let poll_a_bytes = to_bytes(poll_a.into_body(), usize::MAX).await?;
         assert_eq!(poll_a_bytes.len(), 0);
 
         // 3. Viewer B sending Viewer A's ETag gets 200 OK (never 304 across viewers).
-        let cross_b = threads(State(state.clone()), as_user(viewer_b), headers_a.clone(), query()).await?;
+        let cross_b = threads(
+            State(state.clone()),
+            as_user(viewer_b),
+            headers_a.clone(),
+            query(),
+        )
+        .await?;
         assert_eq!(cross_b.status(), StatusCode::OK);
 
         // 4. Viewer B sending its own ETag gets 304 Not Modified with 0-byte body.
@@ -553,7 +685,8 @@ mod etag_tests {
             .bind(shared_thread)
             .execute(&pool)
             .await?;
-        let after_mut = threads(State(state.clone()), as_user(viewer_a), headers_a, query()).await?;
+        let after_mut =
+            threads(State(state.clone()), as_user(viewer_a), headers_a, query()).await?;
         assert_eq!(after_mut.status(), StatusCode::OK);
         let etag_a_fresh = after_mut
             .headers()

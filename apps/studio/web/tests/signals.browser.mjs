@@ -24,6 +24,8 @@ const trace = { trace_id: traceId, span_id: spanId, timestamp, operation: "POST 
 const incident = { id: "incident-1", issue_id: "issue-1", status: "open", opened_at: timestamp, summary: "Queue errors", scope, environment };
 const suggestion = { id: "suggestion-1", kind: "metric", title: "Investigate queue latency", status: "suggested", summary: "p95 increased in QA.\n\nHypotheses\n\n- A slow consumer\n- A smaller pool" };
 let proposal;
+let extraSuggestions = [];
+let suggestionReads = 0;
 const traceRequests = [];
 const metricRequests = [];
 const base = "/api/v1/organizations/org-1/projects/11111111-1111-4111-8111-111111111111/telemetry";
@@ -69,7 +71,7 @@ await page.route("**/api/**", route => reply(route, []));
 await page.route("**/auth/session", route => reply(route, {
   user: { id: "owner", name: "Owner" }, csrfToken: "fixture",
   organizations: [{ id: "org-1", name: "Fixture" }],
-  projects: [{ id: "11111111-1111-4111-8111-111111111111", orgId: "org-1", name: "Studio", telemetryConfigured: true, maintenanceFeedback: true }, { id: "44444444-4444-4444-8444-444444444444", orgId: "org-1", name: "Empty project" }],
+  projects: [{ id: "11111111-1111-4111-8111-111111111111", orgId: "org-1", name: "Studio", telemetryConfigured: true, canManageAccess: true, maintenanceFeedback: true }, { id: "44444444-4444-4444-8444-444444444444", orgId: "org-1", name: "Empty project" }],
 }));
 await page.route("**/api/v1/projects?*", route => reply(route, [{ id: projectId, name: "Studio" }]));
 let savedAlert;
@@ -100,7 +102,7 @@ await page.route(url => url.pathname.startsWith(base), async route => {
   const params = Object.fromEntries(url.searchParams);
   const path = url.pathname.slice(base.length);
   switch (path) {
-    case "/sources": return reply(route, { items: [{ scope, environment }] });
+    case "/sources": return reply(route, { scopes: [scope, "inference"], items: [{ scope, environment }] });
     case "/traces":
       traceRequests.push(params);
       if (params.q === "slow") return;
@@ -117,6 +119,7 @@ await page.route(url => url.pathname.startsWith(base), async route => {
       return reply(route, { trace_id: traceId, spans: [
         trace, { ...trace, operation: "Generate response", span_id: childId, parent_span_id: spanId, attributes: { "inference.first_token_ms": "20", "gen_ai.request.model": "model-a" } },
       ] });
+    case `/traces/${traceId}/errors`: return reply(route, { available: true, items: [], truncated: false });
     case "/errors":
       assert.equal(params.q, undefined, "Error search is client-side");
       return reply(route, { items: [{ event_id: "error-1", component: "queue", operation: "lease.renew", error_code: "lock_renewal_failed", message: "mutation lock could not be renewed", count: 2, first_seen: timestamp, last_seen: timestamp, scope, environment }] });
@@ -131,6 +134,7 @@ await page.route(url => url.pathname.startsWith(base), async route => {
           { timestamp: new Date(Date.parse(params.start) + 120000).toISOString(), value: null },
           { timestamp: new Date(Date.parse(params.start) + 180000).toISOString(), value: 35 },
         ] }] });
+    case "/handoff": return reply(route, { on: true, operator: true, canManage: false, active: true, stopped: null });
     case "/investigate": {
       const input = route.request().postDataJSON();
       assert.equal(input.kind, "metric");
@@ -143,8 +147,9 @@ await page.route(url => url.pathname.startsWith(base), async route => {
       return reply(route, suggestion);
     }
     case "/suggestions":
+      suggestionReads++;
       if (failSuggestions) return failure(route, failSuggestions, failSuggestions === 403 ? "Signals access removed." : "Suggestions could not load.");
-      return reply(route, { items: proposal ? [proposal] : [] });
+      return reply(route, { items: [...(proposal ? [proposal] : []), ...extraSuggestions] });
     case "/feedback":
       if (failFeedback) return failure(route, failFeedback, failFeedback === 403 ? "Feedback access removed." : "Feedback could not load.");
       return reply(route, feedbackReports);
@@ -223,7 +228,7 @@ try {
   assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("view"), "alerts");
   const contextualForm = page.getByRole("form", { name: "Create alert", exact: true });
   await contextualForm.getByText("Studio · queue · qa", { exact: true }).waitFor();
-  await contextualForm.getByText("HTTP 503 response count", { exact: true }).waitFor();
+  await contextualForm.getByText("HTTP 503 count", { exact: true }).waitFor();
   assert.equal(await contextualForm.getByLabel("Service", { exact: true }).count(), 0);
   assert.equal(await contextualForm.getByRole("combobox", { name: "Project", exact: true }).count(), 0);
   assert.equal(await contextualForm.getByLabel("Count above", { exact: true }).inputValue(), "0");
@@ -260,16 +265,20 @@ try {
   const first = traceRequests.at(-1);
   assert.equal(Date.parse(first.end) - Date.parse(first.start), 3600000);
 
-  const sourcePicker = page.getByRole("combobox", { name: "Telemetry source" });
-  await sourcePicker.click();
+  await page.getByRole("button", { name: "Filters", exact: true }).click();
   const inferenceTraces = page.waitForRequest(request => {
     const url = new URL(request.url());
     return url.pathname === `${base}/traces` && url.searchParams.get("scope") === "inference";
   });
+  const filterPanel = page.getByRole("dialog", { name: "Filters" });
+  await filterPanel.getByRole("combobox", { name: "Telemetry source" }).click();
   await page.getByRole("option", { name: "Inference", exact: true }).click();
   await inferenceTraces;
-  await sourcePicker.click();
-  await page.getByRole("option", { name: "All sources", exact: true }).click();
+  await page.getByRole("option").first().waitFor({ state: "detached" });
+  await page.keyboard.press("Escape");
+  await filterPanel.waitFor({ state: "detached" });
+  await page.getByRole("combobox", { name: "Telemetry source" }).click();
+  await page.getByRole("option", { name: "All", exact: true }).click();
   await page.getByRole("button", { name: "Open POST /jobs" }).waitFor();
 
   await page.evaluate(() => { window.retainedTrace = document.querySelector('[aria-label="Open POST /jobs"]'); });
@@ -383,11 +392,13 @@ try {
   await startFailure.waitFor();
   assert.equal(await startUncertain.count(), 0, "the next Start Thread clears the line about the last one");
   failStart = false;
+  extraSuggestions = [{ ...suggestion, id: "suggestion-pending", status: "pending", title: "Pending check" }];
   const started = page.waitForResponse(response => response.url().endsWith(`${base}/suggestions/suggestion-1/start`) && response.status() === 200);
   await page.getByRole("button", { name: "Start Thread", exact: true }).click();
   await started;
   await startFailure.waitFor({ state: "detached", timeout: 2000 });
   await page.getByRole("link", { name: "Open Thread" }).waitFor();
+  await detailPanel.getByText("Pending check", { exact: true }).waitFor();
 
   failSuggestions = 500;
   await page.waitForResponse(response => response.url().endsWith(`${base}/suggestions`) && response.status() === 500);
@@ -398,9 +409,15 @@ try {
   failSuggestions = 403;
   await detailPanel.getByRole("alert").filter({ hasText: "Signals access removed." }).waitFor();
   assert.equal(await page.getByRole("link", { name: "Open Thread" }).count(), 0, "lost access drops the retained suggestions");
-  await detailPanel.getByRole("button", { name: "Retry", exact: true }).waitFor();
+  const retrySuggestions = detailPanel.getByRole("button", { name: "Retry", exact: true });
+  await retrySuggestions.waitFor();
   failSuggestions = 0;
+  extraSuggestions = [];
+  await retrySuggestions.click();
   await page.getByRole("link", { name: "Open Thread" }).waitFor();
+  const settledSuggestionReads = suggestionReads;
+  await page.waitForTimeout(4500);
+  assert.equal(suggestionReads, settledSuggestionReads, "suggestions polling stops once all items are settled");
   // The Feedback poll keeps its list the same way: a failed poll is quiet, a refusal replaces it.
   const feedbackList = detailPanel.getByRole("region", { name: "Feedback", exact: true });
   feedbackReports = [feedbackReport];
@@ -510,7 +527,7 @@ try {
     for (const dark of [false, true]) {
       await page.locator("html").evaluate((element, dark) => element.classList.toggle("dark", dark), dark);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "Signal activity fits the viewport");
-      assert.match(await activityRail.locator("time").first().innerText(), /^[A-Z][a-z]{2} \d{1,2}(st|nd|rd|th), \d{1,2}:\d{2}(AM|PM)$/);
+      assert.equal(await activityRail.locator("time").first().getAttribute("datetime"), timestamp);
       if (process.env.ACTIVITY_SCREENSHOTS) {
         await mkdir(process.env.ACTIVITY_SCREENSHOTS, { recursive: true });
         await page.screenshot({ path: `${process.env.ACTIVITY_SCREENSHOTS}/signal-activity-${viewport.width}-${dark ? "dark" : "light"}.png`, animations: "disabled" });

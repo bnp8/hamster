@@ -16,7 +16,15 @@ use std::{future::Future, time::Duration};
 pub const OUR_GIT_CREATE: &str = "source.our_git.create";
 pub const EXPORT_CONNECT: &str = "source.export.connect";
 pub const EXPORT_REMOVE: &str = "source.export.remove";
-pub const OPERATIONS: [&str; 3] = [OUR_GIT_CREATE, EXPORT_CONNECT, EXPORT_REMOVE];
+pub const EXPORT_MODE: &str = "source.export.mode";
+pub const EXPORT_IMPORT: &str = "source.export.import";
+pub const OPERATIONS: [&str; 5] = [
+    OUR_GIT_CREATE,
+    EXPORT_CONNECT,
+    EXPORT_REMOVE,
+    EXPORT_MODE,
+    EXPORT_IMPORT,
+];
 
 /// How long `read source?wait=export` holds, and how often it looks again.
 const WAIT_CAP: Duration = Duration::from_secs(45);
@@ -88,7 +96,31 @@ pub(super) async fn execute(
             result["message"] = json!(if result["removed"] == true {
                 "The export is removed and its access token is revoked. The repository on the other host is not changed."
             } else {
-                "This project has no export to remove."
+                "The selected repository has no export to remove."
+            });
+            Ok(result)
+        }
+        EXPORT_MODE => {
+            let mode = args["mode"].as_str().unwrap_or_default();
+            let mut result =
+                agent::export_mode(state, grant.actor_id, grant.org_id, grant.project_id, mode)
+                    .await?;
+            result["guidance"] = json!(
+                "Sync mode is now mirror_only. Our Git owns the base branch; commits made on the other Git host pause the export until imported or force-synced."
+            );
+            result["readAfter"] = json!({
+                "tool": "read",
+                "path": "source",
+            });
+            Ok(result)
+        }
+        EXPORT_IMPORT => {
+            let mut result =
+                agent::export_import(state, grant.actor_id, grant.org_id, grant.project_id).await?;
+            result["guidance"] = json!(import_guidance(&result));
+            result["readAfter"] = json!({
+                "tool": "read",
+                "path": "source",
             });
             Ok(result)
         }
@@ -96,14 +128,40 @@ pub(super) async fn execute(
     }
 }
 
-const SAVED: &str = "The export is connected and its first push has started. Do not repeat the access token in any message. Call read with readAfter.path: it waits up to 45 seconds and ends with the export's state.";
+const SAVED: &str = "The export is connected in mirror_only mode and its first push has started. Do not repeat the access token in any message. Call read with readAfter.path: it waits up to 45 seconds and ends with the export's state.";
 
 /// What the agent tells the person, and what it does next.
 fn connect_guidance(result: &Value) -> String {
     let host = result["host"].as_str().unwrap_or_default();
     format!(
-        "Nothing is connected yet. The repository on {host} must be empty: no README and no files. Send the person connectUrl first: they check that the host shown is {host}, paste an access token that can write repository contents and pull requests, and save. Then call read with readAfter.path: it waits up to 45 seconds and ends with the export's state. Say once that they can paste the token in this chat instead, and that it then stays in this chat's history, so a token for this one repository with a short expiry is best. Only if they paste it, call this path again with the token as body. Never put the token in a path or an address, and never repeat it."
+        "Nothing is connected yet. The repository on {host} must be empty: no README and no files. New exports start in mirror_only mode. Send the person connectUrl first: they check that the host shown is {host}, paste an access token that can write repository contents and pull requests, and save. Then call read with readAfter.path: it waits up to 45 seconds and ends with the export's state. Say once that they can paste the token in this chat instead, and that it then stays in this chat's history, so a token for this one repository with a short expiry is best. Only if they paste it, call this path again with the token as body. Never put the token in a path or an address, and never repeat it."
     )
+}
+
+fn import_guidance(result: &Value) -> String {
+    let outcome = result["import"]["outcome"].as_str().unwrap_or_default();
+    match outcome {
+        "conflict" => {
+            let branch = result["import"]["branch"].as_str().unwrap_or_default();
+            let paths: Vec<String> = result["import"]["conflicts"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let listed = crate::source::landing::listed(&paths);
+            format!(
+                "The remote commits conflict with Our Git in {listed}. They were pushed to branch {branch} in Our Git. Fetch {branch}, merge the base branch into it, resolve the conflicts, push, then raise it on a thread with create threads/<threadId>/changes?key=<key>&repository=<repositoryId>&branch={branch}&head=<sha>&title=<title> (attach evidence or a description covering it if screens changed). After that change merges, the export continues."
+            )
+        }
+        "up_to_date" => "Our Git and the other Git host are already at the same commit.".into(),
+        _ => "Imported commits from the other Git host into Our Git. The export is up to date."
+            .into(),
+    }
 }
 
 /// Hold `read source` until the project's export to `args.remote` has finished its first
@@ -158,7 +216,13 @@ pub(super) async fn with_export_offer(state: &AppState, grant: &Grant, receipt: 
         agent::export_offer_due(&state.pool, grant.project_id, repository).await
     };
     match due.await {
-        Ok(true) => receipt["exportOffer"] = export_offer(),
+        Ok(true) => {
+            let only = agent::selected_repository(state, grant.org_id, grant.project_id).await;
+            let elsewhere = !matches!(only, Ok(Some(only)) if only.to_string() == repository);
+            receipt["exportOffer"] = export_offer(elsewhere.then(|| {
+                crate::source::readiness::settings_url(state.config.origin(), grant.project_id)
+            }));
+        }
         Ok(false) | Err(AppError::Forbidden | AppError::NotFound) => {}
         Err(error) => tracing::warn!(?error, "System MCP could not check the export offer"),
     }
@@ -171,10 +235,16 @@ fn offer_candidate(receipt: &Value) -> Option<&str> {
         .flatten()
 }
 
-fn export_offer() -> Value {
+/// `page` is the Source settings page, where the person connects the export when the project's
+/// repositories leave `source/export` unable to say which one.
+fn export_offer(page: Option<String>) -> Value {
+    let connect = page.map_or_else(
+        || "ask which host and the HTTPS address of an empty repository there (no README), then call update source/export?kind=<host>&remote=<address> with no body and follow its guidance".into(),
+        |page| format!("send the person to {page}"),
+    );
     json!({
         "ask": concat!("Do you want to keep a copy of this repository on GitHub, GitLab, Bitbucket or Gitea? This change then appears there as a pull request. Review and merge stay in ", studio_core::product_name!(), "."),
-        "howToAsk": "Ask once per conversation, as one yes-or-no question. Do not repeat it after an answer or if you already offered it. If they say yes, ask which host and the HTTPS address of an empty repository there (no README), then call update source/export?kind=<host>&remote=<address> with no body and follow its guidance. A pull request for this change, already submitted, opens after the export is connected.",
+        "howToAsk": format!("Ask once per conversation, as one yes-or-no question. Do not repeat it after an answer or if you already offered it. If they say yes, {connect}. A pull request for this change, already submitted, opens after the export is connected."),
         "onNo": "Do not ask again in this conversation.",
     })
 }
@@ -394,6 +464,15 @@ mod tests {
             assert!(offered(&admin, "our_git").await, "an administrator gets the offer");
             assert!(!offered(&plain, "our_git").await, "a plain member gets no offer");
             assert!(!offered(&admin, "github").await, "a GitHub change gets no offer");
+            let second = Uuid::new_v4();
+            sqlx::query("INSERT INTO provider_connections(id,tenant_id,library_id,method,slot,scope,org_id,label,provider_name,profile_name,state) VALUES($1,'test','our-git','token','second','organization',$2,'second','second','second','active')")
+                .bind(second).bind(admin.org_id).execute(&pool).await?;
+            sqlx::query("INSERT INTO our_git_repositories(id,project_id,full_name,base_branch,selected) VALUES($1,$2,'acme/second','main',true)")
+                .bind(second).bind(admin.project_id).execute(&pool).await?;
+            let mut receipt = json!({"provider": "our_git", "repositoryId": repository.to_string()});
+            with_export_offer(&state, &admin, &mut receipt).await;
+            let how = receipt["exportOffer"]["howToAsk"].as_str().unwrap_or_default();
+            assert!(how.contains(&format!("#settings/projects/{}/source", admin.project_id)) && !how.contains("source/export"), "{how}");
             sqlx::query("INSERT INTO source_export_targets(repository_id,project_id,kind,remote,secret_reference,created_by) VALUES($1,$2,'github','https://github.com/acme/copy','secret-ref',$3)")
                 .bind(repository).bind(admin.project_id).bind(admin.actor_id).execute(&pool).await?;
             assert!(!offered(&admin, "our_git").await, "a repository with an export gets no offer");
@@ -402,9 +481,79 @@ mod tests {
         .await
     }
 
+    /// The removal is refused while the project has two repositories. With one selected it takes
+    /// away that repository's export and token, and another repository's stay.
+    #[tokio::test]
+    #[ignore = "isolated TEST_DATABASE_URL; real PostgreSQL"]
+    async fn the_removal_takes_only_the_selected_repository_export() -> anyhow::Result<()> {
+        use super::super::events::tests::{member, state_for};
+        use crate::variables::secret_store;
+        use uuid::Uuid;
+        // Each database test runs alone in its process, so setting the environment is safe.
+        unsafe {
+            std::env::set_var(
+                "STUDIO_SECRETS_KEYS",
+                "test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            )
+        };
+        studio_db::test_util::isolated("mcp_export_remove_one", |pool| async move {
+            crate::variables::sealed::register(&pool);
+            let state = state_for(pool.clone()).await?;
+            let admin = member(&state, "Admin").await?;
+            let project = admin.project_id;
+            let mut exports = Vec::new();
+            for name in ["acme/first", "acme/second"] {
+                let repository = Uuid::new_v4();
+                sqlx::query("INSERT INTO provider_connections(id,tenant_id,library_id,method,slot,scope,org_id,label,provider_name,profile_name,state) VALUES($1,'test','our-git','token',$3,'organization',$2,$3,$3,$3,'active')")
+                    .bind(repository).bind(admin.org_id).bind(name).execute(&pool).await?;
+                sqlx::query("INSERT INTO our_git_repositories(id,project_id,full_name,base_branch,selected) VALUES($1,$2,$3,'main',true)")
+                    .bind(repository).bind(project).bind(name).execute(&pool).await?;
+                let token = secret_store::store(project, Uuid::new_v4(), &format!("token for {name}")).await?;
+                sqlx::query("INSERT INTO source_export_targets(repository_id,project_id,kind,remote,secret_reference,created_by) VALUES($1,$2,'github',$3,$4,$5)")
+                    .bind(repository).bind(project).bind(format!("https://github.com/{name}")).bind(&token).bind(admin.actor_id).execute(&pool).await?;
+                exports.push((repository, token));
+            }
+            let [(first, first_token), (second, second_token)] = &exports[..] else {
+                unreachable!()
+            };
+            let exported = |repository: Uuid| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM source_export_targets WHERE repository_id=$1)")
+                        .bind(repository).fetch_one(&pool).await
+                }
+            };
+            let no_args = json!({});
+            let remove = || execute(&state, &admin, EXPORT_REMOVE, &no_args);
+
+            let two_way = json!({"mode": "two_way"});
+            for (operation, args) in [(EXPORT_REMOVE, &no_args), (EXPORT_MODE, &json!({"mode": "mirror_only"})), (EXPORT_IMPORT, &no_args)] {
+                let Err(AppError::ConflictWithRecovery { recovery: refused, .. }) = execute(&state, &admin, operation, args).await else {
+                    panic!("{operation} must not pick one of two repositories");
+                };
+                assert!(refused.contains("settings/project/source") && refused.contains(&format!("#settings/projects/{project}/source")), "{refused}");
+            }
+            assert!(exported(*first).await? && exported(*second).await?);
+
+            sqlx::query("UPDATE our_git_repositories SET selected=false WHERE id=$1")
+                .bind(first).execute(&pool).await?;
+            assert!(matches!(execute(&state, &admin, EXPORT_MODE, &two_way).await, Err(AppError::Invalid(_))));
+            assert!(matches!(execute(&state, &admin, EXPORT_MODE, &json!({"mode": "mirror_only"})).await, Err(AppError::Conflict(message)) if message.contains("already")));
+            let only = remove().await?;
+            assert_eq!(only["removed"], true, "{only}");
+            assert!(!exported(*second).await?, "a project's one export is removed");
+            assert!(secret_store::read(project, second_token).await.is_err(), "its token is revoked");
+            assert!(exported(*first).await?, "another repository's export stays");
+            assert_eq!(secret_store::read(project, first_token).await?, "token for acme/first");
+            assert_eq!(remove().await?["removed"], false);
+            Ok(())
+        })
+        .await
+    }
+
     #[test]
     fn the_offer_is_asked_once_and_names_the_route() {
-        let offer = export_offer();
+        let offer = export_offer(None);
         assert!(offer["ask"].as_str().unwrap().contains("pull request"));
         let how = offer["howToAsk"].as_str().unwrap();
         for needed in [

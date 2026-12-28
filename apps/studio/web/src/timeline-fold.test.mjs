@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeJoins, timelineEvents, timeSpan } from './thread-timeline.mjs';
+import { mergeJoins, timelineEvents } from './thread-timeline.mjs';
 import { foldRuns, foldSummary } from './timeline-fold.mjs';
 
 // Foundry, 24 November 2026: Edwin's "Slack ambient engagement" thread (cfe07b07). Every change
@@ -84,12 +84,6 @@ test('a fold counts the nudges it holds', () => {
   assert.match(foldSummary(events, new Date('2026-11-24T12:00:00Z')), /^Ana Ruiz: 1 person added, 2 nudges · /);
 });
 
-test('a span says a shared day and AM or PM once', () => {
-  const now = new Date('2026-11-24T12:00:00');
-  assert.equal(timeSpan('2026-11-24T07:09:00', '2026-11-24T07:12:00', now).replace(/\s/g, ' '), '7:09 → 7:12 AM');
-  assert.equal(timeSpan('2026-11-23T21:43:00', '2026-11-24T00:05:00', now).replace(/\s/g, ' '), 'Nov 23, 9:43 PM → 12:05 AM');
-});
-
 test('an overlap entry is a full line that names the other thread', () => {
   const thread = { id: 't', conversation: [{ entryId: 'o1', kind: 'overlap', at: '2026-11-30T01:24:46Z', by: null,
     summary: 'This thread overlaps “Every knowledge document links to the thread it came from”: the people on both threads were told, so they can work together or drop one',
@@ -101,4 +95,37 @@ test('an overlap entry is a full line that names the other thread', () => {
   assert.equal(line.href, null, 'a malformed id gets no link');
   const linked = timelineEvents({ ...thread, conversation: [{ ...thread.conversation[0], data: { threadId: '87f57d51-3097-40ec-b2ed-4a32aaa4006a' } }] });
   assert.equal(linked.find(event => event.entry === 'overlap').href, '#thread=87f57d51-3097-40ec-b2ed-4a32aaa4006a');
+});
+
+test('a fold counts closed changes separately from awaiting review', () => {
+  const at = '2026-12-10T10:00:00Z';
+  const now = new Date('2026-12-10T12:00:00Z');
+  const closedOnly = [{ kind: 'change', state: 'closed', actor: 'Sam Chen', at }];
+  assert.match(foldSummary(closedOnly, now), /^Sam Chen: 1 change closed · /);
+  const mixed = [
+    { kind: 'change', state: 'merged', actor: 'Alex Rivera', at },
+    { kind: 'change', state: 'closed', actor: 'Sam Chen', at },
+    { kind: 'change', state: 'pending', actor: 'Sam Chen', at },
+  ];
+  assert.match(foldSummary(mixed, now), /^Alex Rivera and Sam Chen: 1 change merged, 1 closed, 1 awaiting review · /);
+});
+
+test('consecutive overlaps share one line with the same links on the page and the MCP card', () => {
+  const threadId = '87f57d51-3097-40ec-b2ed-4a32aaa4006a';
+  const first = { kind: 'overlap', entryId: 'a', at: '2026-11-30T01:00:00Z', data: { threadId, title: 'Preview changes', matchedBy: 'scope' } };
+  const last = { kind: 'overlap', entryId: 'b', at: '2026-11-30T04:00:00Z', data: { private: true, matchedBy: 'scope' } };
+  const comment = { kind: 'comment', entryId: 'c', at: '2026-11-30T04:01:00Z' };
+  const lone = { ...first, entryId: 'd', at: '2026-11-30T04:02:00Z', summary: 'One more notice' };
+  const lines = timelineEvents({ conversation: [first, last, comment, lone] });
+  assert.deepEqual(lines.map(line => line.text), ['Overlaps with 2 threads in the same code', lone.summary]);
+  assert.equal(lines[0].key, 'entry:b');
+  assert.deepEqual(lines[0].overlaps, [{ title: first.data.title, href: `#thread=${threadId}` }, { title: 'Private thread', href: null }]);
+  const grouped = { ...last, summary: lines[0].text, data: {}, overlaps: [first.data, last.data] };
+  assert.deepEqual(timelineEvents({ conversation: [grouped, lone] }), lines);
+  assert.equal(timelineEvents({ conversation: [first, { ...last, data: { matchedBy: 'meaning' } }] })[0].text, 'Overlaps with 2 threads');
+});
+
+test('a fold counts a change that checks stop apart from one awaiting review', () => {
+  const change = extra => ({ kind: 'change', actor: 'Sam Chen', at: '2026-12-25T10:00:00Z', state: 'pending', ...extra });
+  assert.match(foldSummary([change(), change({ waitsForChecks: true })], new Date('2026-12-25T11:00:00Z')), /1 change awaiting review, 1 waiting for checks to pass/);
 });

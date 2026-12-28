@@ -5,6 +5,7 @@ export const THREAD_ACTIVITY_FRESHNESS_MS = 15_000;
 
 const labels = {
   starting: 'Starting…',
+  machine: 'Waiting for a free machine',
   asleep: 'Paused',
   queued: 'Queued',
   unknown: 'Activity unavailable',
@@ -45,6 +46,7 @@ function activityLabel(activity, work, presentation) {
     return summary && [outcomeLabels[activity.reason], outcomeLabels.merged].includes(work?.attention?.stage)
       ? summary : outcomeLabels[activity.reason];
   }
+  if (activity?.kind === 'starting' && activity.reason === 'machine') return labels.machine;
   if (['starting', 'asleep', 'queued'].includes(activity?.kind)) return labels[activity.kind];
   if (activity?.kind === 'waiting') {
     const stage = work?.attention?.stage || presentation?.owner?.teamWork?.attention?.stage;
@@ -67,6 +69,9 @@ function activityLabel(activity, work, presentation) {
  * activity was read before and is now missing (for example, gone from the list) keeps its last label
  * as out of date.
  */
+/** Delegated work that ended and no longer moves: its timeline's last line already says how it ended, so no status shows. */
+export const workEnded = (work, animate) => work?.attention?.state === 'Done' && !animate;
+
 export function readThreadActivity({ activity, work, presentation, response, now }, previous) {
   let state = previous ?? { lastKnown: null, terminalByExecution: {} };
   if (activity?.kind === 'none' || activity?.kind === 'restricted' || (!activity && !state.lastKnown)) return { animate: false, label: '', state };

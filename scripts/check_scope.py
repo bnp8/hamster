@@ -40,6 +40,7 @@ RELEASE_PATHS = frozenset({
     'scripts/release_production_tests.py',
     'scripts/release_production_tests_test.py',
     'scripts/mirror-public-releases.py',
+    'scripts/release_signatures.py',
     'scripts/public_release_mirror_test.py',
     'scripts/release_tenant_setup.py',
     'scripts/release_fixture_kubernetes.py',
@@ -99,6 +100,14 @@ SANDBOX_ACCESS_PROFILES = frozenset({
 # names this set, so keep the two in step.
 STUDIO_PINNED_AGENT_PATHS = frozenset({
     'apps/agent/delivery/session.md',
+})
+
+# Agent files a test in packages/system reads: the local stack's fallback model is the
+# agent's own default (`the_fallback_agent_model_is_the_standalone_one` in
+# packages/system/src/dev/model_broker.rs, which names this set). A change to them runs that
+# package's tests as well as the agent's.
+SYSTEM_PINNED_AGENT_PATHS = frozenset({
+    'apps/agent/src/execution.rs',
 })
 
 # Agent kit files the agent compiles in: the thread-writing rules the coding session's guide
@@ -188,7 +197,8 @@ def affected(path):
     if (under(path, 'apps/agent/extensions/sandbox-network-profile')
             or under(path, 'apps/agent/extensions/sandbox-placement-policy')):
         jobs.update(('agent_runtime', 'sandbox_access'))
-    elif under(path, 'apps/agent/extensions/model-federation'):
+    elif (under(path, 'apps/agent/extensions/model-federation')
+          or path == 'apps/agent/src/web_research/openrouter_search_fixture.rs'):
         jobs.update(('agent_runtime', 'model_broker'))
     elif under(path, 'apps/agent/extensions/otlp-export'):
         # Studio, the agent and the model broker export their telemetry with this crate.
@@ -204,6 +214,8 @@ def affected(path):
         jobs.add('agent_runtime')
         if path in STUDIO_PINNED_AGENT_PATHS:
             jobs.add('studio_runtime')
+        if path in SYSTEM_PINNED_AGENT_PATHS:
+            jobs.add('system_runtime')
     if under(path, 'packages/dependency-preparation'):
         jobs.update(('agent_runtime', 'studio_runtime', 'system_runtime'))
     if (under(path, 'packages/sandbox-access') or under(path, 'packages/sandbox-credential-relay')

@@ -5,6 +5,7 @@
 //! queued, starting and running work reads as in progress.
 use super::*;
 use asked::Asked;
+use machine_wait::Waits;
 use studio_core::PRODUCT_NAME;
 
 const IN_PROGRESS: &str = "Execution in progress";
@@ -32,12 +33,17 @@ struct Signals {
     wake_requested: bool,
     /// The environment wants to run but waits for the tenant's sandbox budget (`capacity`).
     held_for_capacity: bool,
+    /// What of this thread waits for a free machine now, as its owner reports (`machine_wait`).
+    machine_wait: Option<Waits>,
     question: Option<(Uuid, String, Uuid)>,
     delivery: Option<Delivery>,
     last_delivery: Option<Uuid>,
     /// Ended work whose change is merged (`team_work::CHANGE_MERGED`); work that has not
     /// ended is never asked, so it is false.
     change_merged: bool,
+    /// The delivery was stopped (not by a merge) and a Reopen after the stop lifted it; its
+    /// attention reads from outside work (changes, knowledge, questions, close-out).
+    reopened_stop: bool,
     /// The thread's changes still open (pending, held, approved) and its merged changes raised
     /// from branches, the latest per repository and branch. A delivery's own merge is `change_merged`.
     changes: Vec<outside_attention::OutsideChange>,
@@ -59,11 +65,12 @@ struct Delivery {
 
 static SIGNALS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     use crate::knowledge_files::acceptance::PROPOSAL_DECIDED as DECIDED;
+    use machine_wait::CURRENT as MACHINE_WAIT;
     format!(
         "SELECT w.thread_id,w.state,w.progress,w.actor_id,\
  EXISTS(SELECT 1 FROM provider_connections pc WHERE pc.owner_user_id=w.actor_id AND pc.legacy_kind IN ('claude','codex') AND pc.state<>'revoked') AS legacy_subscribed,w.org_id,\
  ARRAY(SELECT p.file_id FROM knowledge_file_proposals p WHERE p.thread_id=w.thread_id AND NOT {DECIDED} ORDER BY p.file_id) AS proposals,\
- e.phase,e.lost_reason,e.wake_requested_at IS NOT NULL AS wake_requested,\
+ e.phase,e.lost_reason,e.wake_requested_at IS NOT NULL AS wake_requested,{MACHINE_WAIT} AS machine_wait,\
  w.conversation_id,c.harness_session_id,e.generation,\
  (SELECT md5(actor_id::text||':'||operation_id::text) FROM team_delivery_retries WHERE thread_id=w.thread_id ORDER BY created_at DESC,actor_id DESC,operation_id DESC LIMIT 1) AS retry_id,\
  EXISTS(SELECT 1 FROM team_delivery_bindings b WHERE b.thread_id=w.thread_id AND b.generation=e.generation AND b.sandbox_id=e.sandbox_id AND b.state='active') AS serving,\
@@ -74,8 +81,14 @@ static SIGNALS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
  d.id AS delivery_id,d.state AS delivery_state,d.attempts,d.failure_code,d.next_attempt_at,\
  (SELECT id FROM team_deliveries WHERE thread_id=w.thread_id AND state<>'withdrawn' ORDER BY sequence DESC LIMIT 1) AS last_delivery_id,\
  CASE WHEN w.state IN {ENDED} THEN {CHANGE_MERGED} END AS change_merged,\
- (SELECT COALESCE(jsonb_agg(jsonb_build_object('state',l.state,'by',l.requested_by)),'[]'::jsonb) FROM (SELECT DISTINCT ON (repository_id,source_branch) state,requested_by,source_branch FROM source_submissions WHERE thread_id=w.thread_id ORDER BY repository_id,source_branch,created_at DESC,id DESC) l WHERE l.state IN ('pending','held','approved') OR (l.state='merged' AND l.source_branch IS NOT NULL)) AS changes \
+ (w.state='stopped' AND COALESCE(k.state='reopened' AND k.set_at>=w.updated_at,false)) AS reopened_stop,\
+ (SELECT COALESCE(jsonb_agg(jsonb_build_object('id',c.change_id,'state',c.state,'by',c.requested_by)),'[]'::jsonb) FROM (\
+     SELECT 'submission:'||l.id::text AS change_id,l.state,l.requested_by FROM (SELECT DISTINCT ON (repository_id,source_branch) id,state,requested_by,source_branch FROM source_submissions WHERE thread_id=w.thread_id ORDER BY repository_id,source_branch,created_at DESC,id DESC) l WHERE l.state IN ('pending','held','approved') OR (l.state='merged' AND l.source_branch IS NOT NULL) \
+     UNION ALL \
+     SELECT x.provider||':'||x.external_repository_id||':'||x.external_change_id AS change_id,CASE WHEN x.merged_at IS NULL THEN 'pending' ELSE 'merged' END AS state,x.raised_by AS requested_by FROM thread_external_changes x WHERE x.thread_id=w.thread_id AND (x.merged_at IS NOT NULL OR x.closed_at IS NULL)\
+ ) c) AS changes \
  FROM team_work w \
+ LEFT JOIN thread_closures k ON k.thread_id=w.thread_id \
  LEFT JOIN team_delivery_environments e ON e.thread_id=w.thread_id \
  LEFT JOIN agent_conversations c ON c.id=w.conversation_id \
  LEFT JOIN LATERAL (SELECT id,question,respondent_id FROM team_questions WHERE thread_id=w.thread_id AND answer IS NULL AND wait_for_answer ORDER BY id LIMIT 1) q ON true \
@@ -85,7 +98,7 @@ static SIGNALS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 });
 
 /// With the hosted model, a thread needs no coding subscription. Without it, the starter
-/// needs their own, imported from the legacy columns or connected in Settings → Providers.
+/// needs their own, imported from the legacy columns or connected in Settings → Personal → Inference.
 fn starter_can_code(hosted: bool, legacy_subscribed: bool, connected: bool) -> bool {
     hosted || legacy_subscribed || connected
 }
@@ -112,7 +125,7 @@ async fn signals(
     } else {
         std::collections::HashSet::new()
     };
-    // Settings → Providers connections count; an imported legacy sign-in still counts. One
+    // Settings → Personal → Inference connections count; an imported legacy sign-in still counts. One
     // statement answers every starter with no imported legacy sign-in in `provider_connections`.
     let mut starters: Vec<(Uuid, Uuid)> = rows
         .iter()
@@ -154,6 +167,8 @@ async fn signals(
             r.get::<bool, _>("legacy_subscribed"),
             subscriptions.contains(&starter),
         );
+        let change_merged = r.get::<Option<bool>, _>("change_merged") == Some(true);
+        let reopened_stop = r.get::<bool, _>("reopened_stop") && !change_merged;
         signals.insert(
             r.get("thread_id"),
             Signals {
@@ -167,10 +182,14 @@ async fn signals(
                 moving: r.get("moving"),
                 wake_requested: r.get::<Option<bool>, _>("wake_requested") == Some(true),
                 held_for_capacity: held.contains(&r.get::<Uuid, _>("thread_id")),
+                machine_wait: r
+                    .get::<Option<String>, _>("machine_wait")
+                    .map(|word| Waits::parse(&word)),
                 question,
                 delivery,
                 last_delivery: r.get("last_delivery_id"),
-                change_merged: r.get::<Option<bool>, _>("change_merged") == Some(true),
+                change_merged,
+                reopened_stop,
                 changes: outside_attention::changes_from(&r.get::<Value, _>("changes")),
                 execution: json!({"conversationId":r.get::<Uuid,_>("conversation_id"),"sessionId":r.get::<Option<String>,_>("harness_session_id"),"retryId":r.get::<Option<String>,_>("retry_id"),"generation":r.get::<Option<i64>,_>("generation")}),
                 serving: r.get("serving"),
@@ -183,6 +202,25 @@ async fn signals(
     Ok(signals)
 }
 
+/// Whether the thread's delivery completed and left a change nobody merged or closed yet. The
+/// open changes are the ones `SIGNALS` counts, on either Git host.
+pub(crate) async fn completed_with_open_change(
+    pool: &sqlx::PgPool,
+    thread: Uuid,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM team_work WHERE thread_id=$1 AND state='completed') AND (\
+           EXISTS(SELECT 1 FROM (SELECT DISTINCT ON (repository_id,source_branch) state FROM source_submissions \
+             WHERE thread_id=$1 ORDER BY repository_id,source_branch,created_at DESC,id DESC) l \
+             WHERE l.state IN ('pending','held','approved')) \
+           OR EXISTS(SELECT 1 FROM thread_external_changes \
+             WHERE thread_id=$1 AND merged_at IS NULL AND closed_at IS NULL))",
+    )
+    .bind(thread)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Attention and activity share a stored snapshot, but neither is derived from the other.
 pub(crate) async fn projections_in_tx(
     conn: &mut sqlx::PgConnection,
@@ -193,34 +231,44 @@ pub(crate) async fn projections_in_tx(
     std::collections::HashMap<Uuid, Value>,
 )> {
     let mut facts = signals(conn, threads).await?;
-    let people = asked::load(conn, threads).await?;
-    for (thread, s) in facts.iter_mut() {
-        s.asked = people.asked(*thread, &s.proposals);
-    }
     let now = chrono::Utc::now();
-    let without_work: Vec<Uuid> = threads
+    let outside_threads: Vec<Uuid> = threads
         .iter()
         .copied()
-        .filter(|thread| !facts.contains_key(thread))
+        .filter(|thread| facts.get(thread).is_none_or(|s| s.reopened_stop))
         .collect();
-    let mut outside = outside_attention::outside(conn, &without_work).await?;
-    for (thread, o) in outside.iter_mut() {
-        o.asked = people.asked(*thread, &o.proposals);
-    }
-    let (mut attention, activity): (
-        std::collections::HashMap<Uuid, Value>,
-        std::collections::HashMap<Uuid, Value>,
-    ) = facts
-        .into_iter()
-        .map(|(thread, facts)| {
-            (
-                (thread, derive(&facts, viewer)),
-                (thread, derive_activity(&facts, now)),
-            )
+    let mut outside = outside_attention::outside(conn, &outside_threads).await?;
+    let pending_changes: std::collections::HashMap<Uuid, Vec<(String, Uuid)>> = facts
+        .iter()
+        .filter(|(_, s)| s.state == "completed")
+        .map(|(thread, s)| (*thread, &s.changes))
+        .chain(outside.iter().map(|(thread, o)| (*thread, &o.changes)))
+        .filter_map(|(thread, changes)| {
+            let pending: Vec<(String, Uuid)> = changes
+                .iter()
+                .filter(|c| c.state == "pending")
+                .map(|c| (c.id.clone(), c.requested_by))
+                .collect();
+            (!pending.is_empty()).then_some((thread, pending))
         })
-        .unzip();
-    // A thread with no delegated work reads as its outside changes and knowledge; it has no
-    // activity of its own.
+        .collect();
+    let people = asked::load(conn, threads, &pending_changes).await?;
+    for (thread, s) in facts.iter_mut() {
+        s.asked = people.asked(*thread, &s.proposals, &s.changes);
+    }
+    for (thread, o) in outside.iter_mut() {
+        o.asked = people.asked(*thread, &o.proposals, &o.changes);
+    }
+    let mut attention = std::collections::HashMap::with_capacity(facts.len() + outside.len());
+    let mut activity = std::collections::HashMap::with_capacity(facts.len());
+    for (thread, facts) in facts {
+        activity.insert(thread, derive_activity(&facts, now));
+        if !facts.reopened_stop {
+            attention.insert(thread, derive(&facts, viewer));
+        }
+    }
+    // A thread with no delegated work — or a stopped delivery reopened for outside work — reads as
+    // its outside changes, knowledge, questions and close-out.
     attention.extend(outside.into_iter().filter_map(|(thread, outside)| {
         outside_attention::derive_outside(&outside, viewer).map(|value| (thread, value))
     }));
@@ -312,6 +360,8 @@ fn derive_activity(s: &Signals, observed_at: chrono::DateTime<chrono::Utc>) -> V
         && !queued
     {
         ("asleep", phase.unwrap())
+    } else if s.machine_wait.is_some() && !s.held_for_capacity {
+        ("starting", "machine")
     } else if s.wake_requested {
         ("starting", "wake")
     } else if matches!(phase, Some("starting" | "lost"))
@@ -416,8 +466,13 @@ fn derive(s: &Signals, viewer: Uuid) -> Value {
     // a stop's progress already says why the work ended (`end_in_tx`).
     // Completed work is Done only when no change raised on the thread is still open: a merge of one
     // change of several is not the end. An open change reads as it waits on its owner or viewer.
+    let reviewers = if !s.asked.changes.is_empty() {
+        &s.asked.changes
+    } else {
+        &s.asked.thread
+    };
     if s.state == "completed"
-        && let Some(open) = outside_attention::open_change(&s.changes, viewer, &s.asked.thread)
+        && let Some(open) = outside_attention::open_change(&s.changes, viewer, reviewers)
     {
         asks.push(open);
     }
@@ -534,6 +589,14 @@ fn parked(s: &Signals) -> Option<String> {
 fn environment(s: &Signals) -> Option<Value> {
     let phase = s.environment.as_deref()?;
     let queued = s.delivery.as_ref().is_some_and(|d| d.state == "queued");
+    if !s.held_for_capacity
+        && (phase != "suspended" || s.wake_requested || queued)
+        && let Some(waits) = s.machine_wait
+    {
+        return Some(
+            json!({"kind":"environment","message":waits_for_machine(s, waits),"phase":phase,"lostReason":s.lost_reason,"waitsForMachine":true}),
+        );
+    }
     let message = match phase {
         _ if s.held_for_capacity => "Queued: the team is running or keeping as many delivery environments as it may; this one starts when one frees.".to_owned(),
         "requested" => "Waiting for the delivery environment to be provisioned. A new environment usually takes about 2 minutes, most of it downloading the thread image. Tell the person that; if it takes over 4 minutes, tell them it is taking longer than usual. It has not finished.".to_owned(),
@@ -541,12 +604,8 @@ fn environment(s: &Signals) -> Option<Value> {
         "lost" if parked(s).is_some() => parked(s).unwrap_or_default(),
         // The owner's reason stays in `lostReason` below, never in the sentence a person reads.
         "lost" if s.moving => format!(
-            "The delivery environment is moving to a sandbox that can run Docker{}. A move usually takes a few minutes. It has not finished.",
-            s.lost_reason
-                .as_deref()
-                .and_then(super::recovery::trigger)
-                .map(|command| format!(", because the agent ran: {command}"))
-                .unwrap_or_default()
+            "{} A move usually takes a few minutes. It has not finished.",
+            moving_to_docker(s)
         ),
         "lost" => concat!("The delivery environment stopped serving; ", studio_core::product_name!(), " is recovering it.").to_owned(),
         "suspended" if s.wake_requested || queued => {
@@ -558,6 +617,30 @@ fn environment(s: &Signals) -> Option<Value> {
         _ => return None,
     };
     Some(json!({"kind":"environment","message":message,"phase":phase,"lostReason":s.lost_reason}))
+}
+
+/// That a thread moves to Docker, with the command that asked for it.
+fn moving_to_docker(s: &Signals) -> String {
+    format!(
+        "The delivery environment is moving to a sandbox that can run Docker{}.",
+        s.lost_reason
+            .as_deref()
+            .and_then(super::recovery::trigger)
+            .map(|command| format!(", because the agent ran: {command}"))
+            .unwrap_or_default()
+    )
+}
+
+/// Why nothing happens while no machine is free. It gives no time: nobody knows one.
+fn waits_for_machine(s: &Signals, waits: Waits) -> String {
+    match waits {
+        Waits::Move if s.moving => format!(
+            "{} It waits for a free machine. The files stay in the old sandbox until the move is done. You can stop the thread at any time.",
+            moving_to_docker(s)
+        ),
+        Waits::Move | Waits::Kept => "The delivery environment waits for a free machine. It keeps its files and starts by itself when there is one. You can stop the thread at any time.".to_owned(),
+        Waits::New => "The delivery environment waits for a free machine. It starts by itself when there is one. You can stop the thread at any time.".to_owned(),
+    }
 }
 
 fn non_empty<'a>(text: &'a str, fallback: &'a str) -> &'a str {
@@ -575,6 +658,7 @@ mod outside_attention;
 pub(crate) use asked::owner_and_participants;
 /// The timeline entries that show work on a thread.
 pub(crate) use outside_attention::{LIVE_JOIN, WORK_KINDS, open_work};
+pub(crate) use outside_attention::{asks_for_review, checks_wait, raisers};
 
 #[cfg(test)]
 #[path = "attention_tests.rs"]

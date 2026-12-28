@@ -45,6 +45,7 @@ pub(crate) async fn scoped(
         organization_id: org,
         conversation_id: conversation,
         actor_id: actor,
+        turn_id: None,
         session_id: text(scope, "sessionId", 256)?.into(),
         external_grant_id: external,
         root_session_id: scope["rootSessionId"].as_str().map(str::to_owned),
@@ -117,6 +118,12 @@ async fn execute_inner(
             .await?
     {
         return Ok(result);
+    }
+    if let Some(config) = crate::model_access::platform::from_env()? {
+        return crate::model_access::platform::execute_scoped(
+            state, &config, capability, &args, pre_scoped,
+        )
+        .await;
     }
     if let Some(config) = crate::model_access::vertex::from_env()? {
         return crate::model_access::vertex::execute_scoped(

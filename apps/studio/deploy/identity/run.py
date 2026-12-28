@@ -140,7 +140,7 @@ def action_manifest(args) -> dict:
             "set the default password policy to 12 characters without character-class requirements",
             "create or reconcile the Studio PKCE browser OAuth client and setup capability",
             "register separate Studio, runtime and sandbox-owner principals with private credentials",
-            "register API introspection and agent exchange clients; select Ed25519 instance signing",
+            "register API introspection and agent exchange clients; preserve installed signing keys and use RSA-4096 for new installations",
             "enable token-exchange impersonation for registered agents while preserving existing instance login policy"],
         "preserves": ["Studio database", "existing identity database and role", "master key", "service key", "users", "sessions", "client IDs"],
         "apply_command": "Repeat this command with --apply only after reviewing these credential and access changes."}
@@ -434,7 +434,7 @@ def main() -> None:
     project_id = project("Studio")
     import authorization
     authorized_request = lambda path, data, method: json_request(issuer, path, token, data, method)
-    authorization.ed25519(state, authorized_request, private_write, private_file)
+    authorization.signing_key(state, authorized_request, private_write, private_file)
     service_authorization = authorization.reconcile(
         state, issuer, org, project_id, authorized_request, private_write, private_file,
         args.issuer_ca_file.resolve() if args.issuer_ca_file else None,

@@ -9,7 +9,7 @@ use super::*;
 
 const NOTE_MAX: usize = 500;
 const REASONS: [&str; 3] = ["finished", "replaced", "dropped"];
-const NOT_ALLOWED: &str =
+pub(crate) const NOT_ALLOWED: &str =
     "Only the thread's owner or an admin of its project can close or reopen it.";
 pub(super) const REOPENED_STOP_SQL: &str = "w.state IS NOT DISTINCT FROM 'stopped' \
     AND k.state IS NOT DISTINCT FROM 'reopened' AND k.set_at>=w.updated_at";
@@ -23,7 +23,7 @@ pub(crate) fn closed_as_sql() -> String {
 }
 
 /// Why a thread is closed, or none when it is open. A stopped delivery with no Reopen after it
-/// reads Closed (dropped), as `team_work/status.rs` maps it.
+/// reads Dropped, as `team_work/status.rs` maps it.
 pub(crate) async fn closed_as(
     conn: &mut sqlx::PgConnection,
     thread: Uuid,
@@ -205,8 +205,11 @@ pub(crate) async fn close_in_tx(
     .bind(actor)
     .execute(&mut **tx)
     .await?;
+    super::scope::clear_thread(tx, thread).await?;
     // A delivery still running stops, as cancellation stops it; an open change stays for review.
     crate::team_work::stop_for_close_in_tx(tx, actor, thread).await?;
+    // The thread's holds end with it: their cause is resolved.
+    crate::managed_releases::thread_holds::end_for_closed_thread(tx, thread).await?;
     if let Some(replacement) = replaced_by {
         sqlx::query(
             "UPDATE workspace_threads SET follows_from=$2 WHERE id=$1 AND follows_from IS NULL",
@@ -229,7 +232,7 @@ pub(crate) async fn close_in_tx(
 }
 
 /// A member's stop of a thread that never had delivery work: there is nothing to end, so the stop
-/// is a Close as dropped, with who and why, and the thread reads Closed. Closing a closed thread
+/// is a Close as dropped, with who and why, and the thread reads Dropped. Closing a closed thread
 /// again records nothing; a Reopen lets a later stop close it once more.
 pub(crate) async fn close_workless_in_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -257,6 +260,7 @@ pub(crate) async fn close_workless_in_tx(
     .bind(actor)
     .execute(&mut **tx)
     .await?;
+    super::scope::clear_thread(tx, thread).await?;
     entry(
         tx,
         org,
@@ -283,7 +287,7 @@ pub(crate) async fn reopen_in_tx(
     let project = authorize(state, tx, org, actor, thread).await?;
     let reason = note(payload, "reason")?
         .ok_or_else(|| AppError::Invalid("Say why the thread reopens.".into()))?;
-    if closed_as(&mut **tx, thread).await?.is_none() {
+    if closed_as(tx, thread).await?.is_none() {
         return Err(AppError::Conflict("This thread is not closed.".into()));
     }
     sqlx::query(

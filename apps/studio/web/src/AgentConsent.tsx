@@ -199,7 +199,10 @@ export function AgentConsent() {
     } finally { setBusy(false); }
   }
 
-  return <PageShell screenKey="agent-consent"><PageContent spacing="responsive">
+  if (loading && !view && !error) {
+    return <div className="app-shell"><PageShell screenKey="agent-consent"><PageContent fill><LoadingPulse label="Loading connection request…" /></PageContent></PageShell></div>;
+  }
+  return <div className="app-shell"><PageShell screenKey="agent-consent"><PageContent spacing="responsive">
     <div className="mx-auto grid w-full max-w-2xl gap-5">
       {view ? <AgentConsentForm view={view} busy={busy} error={error} onDecide={(approve, projectId, alsoProjectIds) => void decide(approve, projectId, alsoProjectIds)} onCreateProject={createProject} onSwitchAccount={() => void switchAccount()} /> : <>
         {!loading && <PageHeader title="Connect your agent" />}
@@ -207,11 +210,11 @@ export function AgentConsent() {
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       </>}
     </div>
-  </PageContent></PageShell>;
+  </PageContent></PageShell></div>;
 }
 
-/** A loaded connection request: who is connecting, what it may do, the project it works in, and any further projects
- * of the same organization it may also work in. The loader sends the person's choice; the form holds only what they pick. `onCreateProject` resolves to the new project's id, or "" when
+/** A loaded connection request: who is connecting, what it may do, and the projects of one organization it works in,
+ * the first ticked being its default. The loader sends the person's choice; the form holds only what they pick. `onCreateProject` resolves to the new project's id, or "" when
  * it failed. */
 export function AgentConsentForm({ view, busy, error, onDecide, onCreateProject, onSwitchAccount }: {
   view: ConsentView; busy: boolean; error: string;
@@ -219,23 +222,19 @@ export function AgentConsentForm({ view, busy, error, onDecide, onCreateProject,
   onCreateProject: (orgId: string, name: string) => Promise<string>;
   onSwitchAccount?: () => void;
 }) {
-  const [project, setProject] = useState(() => view.projects.length === 1 ? view.projects[0].id : '');
-  const [also, setAlso] = useState<string[]>([]);
-  const chosen = view.projects.find(item => item.id === project);
-  // A connection stays in one organization: only its first project's organization is offered.
-  const others = chosen?.orgId ? view.projects.filter(item => item.id !== chosen.id && item.orgId === chosen.orgId) : [];
-  const alsoChosen = also.filter(id => others.some(item => item.id === id));
+  const [ticked, setTicked] = useState(() => view.projects.length === 1 ? [view.projects[0].id] : []);
+  const [home = '', ...also] = ticked;
   const [projectName, setProjectName] = useState(() => view.projects.length ? '' : view.createProjectIn?.[0]?.name ?? '');
   const [createOrg, setCreateOrg] = useState(() => view.projects.length ? '' : view.createProjectIn?.[0]?.id ?? '');
 
-  function submit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); onDecide(true, project, alsoChosen); }
+  function submit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); onDecide(true, home, also); }
   async function createProject(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const org = view.createProjectIn?.find(item => item.id === createOrg);
     if (busy || !org || !projectName.trim()) return;
     const id = await onCreateProject(org.id, projectName.trim());
     // The button names both steps, so the person's one click also approves the connection.
-    if (id) { setProject(id); onDecide(true, id, []); }
+    if (id) { setTicked([id]); onDecide(true, id, []); }
   }
 
   if (view.git) return <GitConsentForm view={view} git={view.git} busy={busy} error={error} onDecide={approve => onDecide(approve, '', [])} onSwitchAccount={onSwitchAccount} />;
@@ -245,7 +244,8 @@ export function AgentConsentForm({ view, busy, error, onDecide, onCreateProject,
     <p>Signed in as {view.userName}.{onSwitchAccount && <> Not you? <button type="button" disabled={busy} onClick={onSwitchAccount} className="underline underline-offset-4">Use another account</button></>}</p>
     {view.client.verified && view.client.publisher && <p>This agent’s name comes from <strong>{view.client.publisher}</strong>. After you connect, you return to <strong>{view.client.redirectHost}</strong>.</p>}
     {!view.client.verified && <p><strong>Unverified agent:</strong> it named itself. Continue only if you started this at <strong>{view.client.redirectHost}</strong>; you return there after connecting.</p>}
-    <p>It acts with your current permissions in each project you select: it can read and update shared work, submit builds, and make decisions. The selected projects’ content goes to the agent’s provider.</p>
+    <p>It acts with your current permissions in each project you select: it can read and update shared work, submit builds, make decisions, and carry what it reads between projects. The selected projects’ content goes to the agent’s provider.</p>
+    <p>It can also change settings and invite people, including outside these projects, wherever your role allows.</p>
     <p>The connection expires in 30 days; revoke it anytime in <a href="/#settings/agents" target="_blank" rel="noopener noreferrer" className="underline underline-offset-4">Settings → Agents</a>.</p>
     {!view.projects.length && !!view.createProjectIn?.length && <form onSubmit={createProject} className="grid gap-4" aria-busy={busy}>
       <p>Name a project for this agent to work in. Then connect GitHub and pick its repositories so it can deliver code.</p>
@@ -256,16 +256,10 @@ export function AgentConsentForm({ view, busy, error, onDecide, onCreateProject,
       <Button type="submit" className="justify-self-start" disabled={busy || !projectName.trim()}>{busy ? 'Connecting…' : 'Create project and connect'}</Button>
     </form>}
     {!!view.projects.length && <form onSubmit={submit} className="grid gap-4" aria-busy={busy}>
-      <Field label="Project"><PillPicker variant="field" ariaLabel="Project" name="project" required value={project}
-        placeholder="Choose a project" disabled={busy} onChange={setProject}
-        options={view.projects.map(item => ({ value: item.id, label: item.name }))} /></Field>
-      {others.length > 0 && <>
-        <ProjectChecks projects={others} value={alsoChosen} disabled={busy} onChange={setAlso} />
-        <p className="text-sm text-muted-foreground">The agent works in the project above unless it names another. It can carry what it reads in one project into another.</p>
-      </>}
+      <ProjectChecks projects={view.projects} value={ticked} disabled={busy} onChange={setTicked} />
       <div className="flex flex-wrap gap-2">
-        <Button type="submit" disabled={busy || !project}>{busy ? 'Connecting…' : 'Connect agent'}</Button>
-        <Button type="button" variant="ghost" disabled={busy} onClick={() => onDecide(false, project, [])}>Cancel</Button>
+        <Button type="submit" disabled={busy || !home}>{busy ? 'Connecting…' : 'Connect agent'}</Button>
+        <Button type="button" variant="ghost" disabled={busy} onClick={() => onDecide(false, home, [])}>Cancel</Button>
       </div>
     </form>}
   </>;
@@ -287,7 +281,7 @@ export function GitConsentForm({ view, git, busy, error, onDecide, onSwitchAccou
     <p>{git.ceiling === 'write'
       ? 'Git can clone and push branches in every project where you have Git access. Only a change moves the base branch, and branches under threads/ stay with delivery.'
       : 'Git can clone every project where you have Git access. It cannot push.'}</p>
-    <p>Continue only if you just ran Git on that machine. You can revoke this credential at any time in <a href="/#settings/agents" target="_blank" rel="noopener noreferrer" className="underline underline-offset-4">Settings → Agents</a>.</p>
+    <p>Continue only if you just ran Git on that machine. You can revoke this credential at any time in <a href="/#settings/personal-source" target="_blank" rel="noopener noreferrer" className="underline underline-offset-4">Settings → Personal → Source</a>.</p>
     <div className="flex flex-wrap gap-2">
       <Button type="button" disabled={busy} onClick={() => onDecide(true)}><BusyLabel busy={busy} busyLabel="Allowing…">Allow Git access</BusyLabel></Button>
       <Button type="button" variant="ghost" disabled={busy} onClick={() => onDecide(false)}>Cancel</Button>

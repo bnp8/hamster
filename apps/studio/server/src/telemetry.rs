@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -26,26 +26,61 @@ static OTLP_HTTP: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::
         .build()
 });
 
+pub(crate) mod application;
 mod browse;
+pub(crate) mod exporter;
+pub(crate) mod host;
+mod incident_answer;
+mod incident_destinations;
 mod installation;
 #[cfg(test)]
 mod instance_scope_tests;
+#[cfg(test)]
+mod platform_source_tests;
+mod sending;
+#[cfg(test)]
+mod settings_page_tests;
+mod setup_guide;
+pub(crate) mod setups;
 mod signal_releases;
+mod trace_errors;
 pub(crate) mod trace_snapshot;
 
-pub(crate) use browse::{
-    Browse, ERROR_QUERY, METRIC_QUERY, SERIES_QUERY, Search, TRACE_DETAIL_QUERY, TRACE_QUERY,
-    WINDOW, browse, fix_not_deployed, read_incident, shipping_for, sources_for, work_for,
+pub(crate) use setup_guide::{
+    CHECK_FIRST, KnownCredentials, RepositoryChoice, admin_names, answer_above_card,
+    connected_repositories, contains_token_key, drop_thread_offer, env_block, env_lines,
+    full_answer_if_short, merge_order_ask, names_with, not_configured_message, setup_guide_with,
+    telemetry_link,
 };
+#[cfg(test)]
+pub(crate) use setup_guide::{GuideFacts, Repository, SetupState, receipt as guide_receipt};
+
+pub(crate) use browse::{
+    Browse, ERROR_QUERY, METRIC_QUERY, SERIES_QUERY, Search, TRACE_DETAIL_QUERY,
+    TRACE_ERRORS_QUERY, TRACE_QUERY, WINDOW, browse, fix_not_deployed, read_incident, shipping_for,
+    sources_for, work_for,
+};
+pub(crate) use incident_answer::execute as answer_incidents;
 pub use installation::retire as retire_installation_projects;
 pub(crate) use signal_releases::is_source_revision;
 pub use signal_releases::watch::run as watch_releases;
+
+/// Applications added from Slack: their first batch, or what to check after 24 hours.
+pub async fn watch_setups(state: AppState) {
+    crate::chat::slack::views::telemetry_setup::watch(state).await
+}
+#[cfg(test)]
+pub(crate) use signal_releases::watch::tell_for_test as tell_checks_for_test;
+#[cfg(test)]
+pub(crate) use signal_releases::watch::waiting_for_test as watched_changes_for_test;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .merge(crate::telemetry_grpc::router())
         .merge(crate::signal_discovery::router())
         .merge(browse::router())
+        .merge(setups::router())
+        .merge(incident_destinations::router())
         .route(
             "/api/v1/organizations/{org}/projects/{project}/telemetry",
             get(list).post(create),
@@ -62,7 +97,14 @@ pub fn router() -> Router<AppState> {
             "/api/v1/organizations/{org}/projects/{project}/telemetry/incidents/{incident}/close",
             post(close_incident),
         )
-        .route("/otlp/v1/{signal}", post(ingest))
+        .route(
+            "/api/v1/organizations/{org}/projects/{project}/telemetry/error-mutes",
+            get(error_mutes).post(mute_error).delete(unmute_error),
+        )
+        .route(
+            "/otlp/v1/{signal}",
+            post(ingest).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
 }
 pub(crate) async fn scope(
     state: &AppState,
@@ -82,7 +124,7 @@ pub(crate) async fn scope(
         .await?;
     crate::integrations::telemetry_scope(&state.pool, org, project).await
 }
-fn private(value: Value) -> Response {
+pub(crate) fn private(value: Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
 #[derive(Deserialize)]
@@ -109,20 +151,15 @@ pub(crate) async fn records(
         view if VIEWS.contains(&view) => view,
         _ => return Err(AppError::Invalid("Choose a supported Signals view.".into())),
     };
-    let data =
-        if name == "telemetry/credentials" && client.uses_private_signals(&backend, &tenant)? {
-            json!({"items":[]})
-        } else {
-            client
-                .signals_read(
-                    &backend,
-                    &tenant,
-                    &std::iter::once("v1")
-                        .chain(name.split('/'))
-                        .collect::<Vec<_>>(),
-                )
-                .await?
-        };
+    let data = client
+        .signals_read(
+            &backend,
+            &tenant,
+            &std::iter::once("v1")
+                .chain(name.split('/'))
+                .collect::<Vec<_>>(),
+        )
+        .await?;
     Ok(data["items"]
         .as_array()
         .ok_or_else(|| {
@@ -154,6 +191,21 @@ async fn list(
     let items = records(&state, user.user_id, org, project, view).await?;
     let mut data = endpoints(&state)?;
     data["items"] = json!(items);
+    if view.unwrap_or("credentials") == "credentials" {
+        let endpoint = data["endpoint"].as_str().unwrap_or_default();
+        data["envLines"] = json!(setup_guide::env_lines(endpoint));
+        let (tenant, backend) =
+            crate::integrations::telemetry_scope(&state.pool, org, project).await?;
+        let client = Clients::configured(org)?.within_signals_project(project);
+        data["addRefusal"] = json!(add_refusal(&client, &backend, &tenant)?);
+        // A row knows only its own token; the application's state covers a replaced one too.
+        data["applications"] = json!(
+            sending::applications(&items, chrono::Utc::now())
+                .iter()
+                .map(sending::Application::json)
+                .collect::<Vec<_>>()
+        );
+    }
     Ok(private(data))
 }
 fn grpc_endpoint(default: &str, configured: Option<&str>) -> AppResult<String> {
@@ -217,57 +269,17 @@ async fn create(
     Path((org, project)): Path<(Uuid, Uuid)>,
     Json(input): Json<Create>,
 ) -> AppResult<Response> {
-    scope(&state, user.user_id, org, project, true).await?;
-    let (tenant, backend) = crate::integrations::telemetry_scope(&state.pool, org, project).await?;
-    let client = Clients::configured(org)?.within_signals_project(project);
-    require_local_producer(&client, &backend, &tenant)?;
-    let idea = "Telemetry investigations";
-    let operation_id = format!("telemetry-diagnostics:{project}");
-    let with_thread_kind = json!({"orgId":org,"projectId":project,"idea":idea,"threadKind":"work","parentThreadIds":[]});
-    let mut with_scope_parent = with_thread_kind.clone();
-    with_scope_parent["scopeParentId"] = json!(project);
-    let recorded_with_thread_kind: Option<Value> = sqlx::query_scalar(
-        "SELECT result FROM commands WHERE org_id=$1 AND actor_id=$2 AND operation_id=$3 AND kind='thread_create' AND state='complete' AND request IN ($4,$5)",
+    let created = application::create(
+        &state,
+        user.user_id,
+        org,
+        project,
+        &input.operation_id.to_string(),
+        &input.environment,
+        &input.name,
     )
-    .bind(org)
-    .bind(user.user_id)
-    .bind(&operation_id)
-    .bind(&with_thread_kind)
-    .bind(&with_scope_parent)
-    .fetch_optional(&state.pool)
-    .await?
-    .flatten();
-    let thread = match recorded_with_thread_kind {
-        Some(result) => {
-            state
-                .authz
-                .check(user.user_id, org, project, "create")
-                .await?;
-            let id = crate::workspace::payload_id(&result, "id")?;
-            crate::workspace::project_thread(&state, user.user_id, id).await?
-        }
-        None => {
-            crate::workspace::create_thread_as(
-                &state,
-                user.user_id,
-                crate::workspace::CreateThread {
-                    org_id: org,
-                    project_id: Some(project),
-                    idea: idea.into(),
-                    operation_id,
-                    attachment_ids: vec![],
-                },
-            )
-            .await?
-        }
-    };
-    let thread_id = thread["id"]
-        .as_str()
-        .ok_or_else(|| AppError::Unavailable("Diagnostic thread was not created.".into()))?;
-    client.signals(&backend,&tenant,&["v1","telemetry","sources"],&input.operation_id.to_string(),&json!({"project_id":backend,"scope":"product","environment":input.environment,"thread_id":thread_id})).await?;
-    let result=client.signals(&backend,&tenant,&["v1","telemetry","credentials"],&input.operation_id.to_string(),&json!({"project_id":backend,"scope":"product","environment":input.environment,"name":input.name})).await?;
-    crate::integrations::keep_telemetry_scope(&state.pool, project, &tenant, &backend).await?;
-    Ok(private(result))
+    .await?;
+    Ok(private(created))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -298,13 +310,19 @@ pub(crate) async fn revoke_credential(
 ) -> AppResult<Value> {
     let (tenant, backend) = scope(state, actor, org, project, true).await?;
     let client = Clients::configured(org)?.within_signals_project(project);
-    require_local_producer(&client, &backend, &tenant)?;
     let id = credential.to_string();
     // The read refuses a credential that is not this project's (`signals_scope`).
-    client
+    let record = client
         .signals_read(&backend, &tenant, &["v1", "telemetry", "credentials", &id])
         .await?;
-    client
+    // People add product applications only; the installer makes the others for the services
+    // this platform runs.
+    if record["scope"] != "product" {
+        return Err(AppError::Conflict(
+            "The platform uses this application, so it cannot be revoked here. Ask an installation administrator to change it.".into(),
+        ));
+    }
+    let revoked = client
         .signals(
             &backend,
             &tenant,
@@ -312,16 +330,24 @@ pub(crate) async fn revoke_credential(
             &operation.to_string(),
             &json!({}),
         )
-        .await
+        .await?;
+    // A Slack setup waiting on this key ends with it, wherever it was revoked; the watcher
+    // also catches a revoke Studio did not make.
+    setups::close_for_credential(state, credential).await?;
+    Ok(revoked)
 }
 
-fn require_local_producer(client: &Clients, backend: &str, tenant: &str) -> AppResult<()> {
-    if client.uses_private_signals(backend, tenant)? {
-        return Err(AppError::Conflict(
-            "This project receives telemetry from a platform source. Choose a local project to add an application.".into(),
-        ));
-    }
-    Ok(())
+/// Why an application added to this project could not work, or `None`. A project can keep its
+/// telemetry in a Signals of its own; when the public telemetry address feeds another one, a
+/// token issued there is refused.
+pub(crate) fn add_refusal(
+    client: &Clients,
+    backend: &str,
+    tenant: &str,
+) -> AppResult<Option<&'static str>> {
+    Ok((!client.takes_public_telemetry(backend, tenant)?).then_some(
+        "This project's telemetry is kept in a separate Signals, which your app cannot reach. Add the application in another project.",
+    ))
 }
 
 async fn ingest(
@@ -377,7 +403,16 @@ async fn ingest(
         )
     })?;
     let status = StatusCode::from_u16(upstream.status().as_u16()).map_err(anyhow::Error::from)?;
-    let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+    let forwarded_headers = [header::CONTENT_TYPE, header::RETRY_AFTER]
+        .into_iter()
+        .filter_map(|key| {
+            upstream
+                .headers()
+                .get(&key)
+                .cloned()
+                .map(|value| (key, value))
+        })
+        .collect::<HeaderMap>();
     let mut upstream = upstream;
     let mut body = Vec::new();
     while let Some(chunk) = upstream.chunk().await.map_err(|_| {
@@ -391,9 +426,7 @@ async fn ingest(
         body.extend_from_slice(&chunk)
     }
     let mut response = (status, body).into_response();
-    if let Some(value) = content_type {
-        response.headers_mut().insert(header::CONTENT_TYPE, value);
-    }
+    response.headers_mut().extend(forwarded_headers);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -442,7 +475,7 @@ pub(crate) async fn close(
     client
         .signals_read(&backend, &tenant, &["v1", "incidents", &id])
         .await?;
-    client
+    let result = client
         .signals(
             &backend,
             &tenant,
@@ -450,7 +483,9 @@ pub(crate) async fn close(
             &operation.to_string(),
             &json!({"reason":reason}),
         )
-        .await
+        .await?;
+    crate::chat::unfurl::mark_dirty(&state.pool, "incident", incident).await;
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -478,4 +513,211 @@ async fn close_incident(
         )
         .await?,
     ))
+}
+
+async fn error_mutes(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((org, project)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let (tenant, backend) = scope(&state, user.user_id, org, project, false).await?;
+    let client = Clients::configured(org)?.within_signals_project(project);
+    let mut result = match client
+        .signals_error_mutes(&backend, &tenant, reqwest::Method::GET, None)
+        .await
+    {
+        Ok(value) => value,
+        Err(AppError::NotFound) => return Ok(private(json!({"supported":false}))),
+        Err(error) => return Err(error),
+    };
+    error_mute_names(&state, org, &mut result).await?;
+    result["supported"] = json!(true);
+    result["canManage"] = json!(
+        state
+            .authz
+            .check(user.user_id, org, project, "manage_access")
+            .await
+            .is_ok()
+    );
+    Ok(private(result))
+}
+
+async fn error_mute_names(state: &AppState, org: Uuid, value: &mut Value) -> AppResult<()> {
+    let Some(items) = value["items"].as_array_mut() else {
+        return Ok(());
+    };
+    let ids: Vec<Uuid> = items
+        .iter()
+        .filter_map(|item| item["muted_by"].as_str()?.parse().ok())
+        .collect();
+    let names: std::collections::HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT u.id, u.name FROM users u JOIN memberships m ON m.user_id=u.id WHERE m.org_id=$1 AND u.id=ANY($2)",
+    ).bind(org).bind(ids).fetch_all(&state.pool).await.map_err(anyhow::Error::from)?.into_iter().collect();
+    for item in items {
+        let name = item["muted_by"]
+            .as_str()
+            .and_then(|id| id.parse::<Uuid>().ok())
+            .and_then(|id| names.get(&id));
+        item["muted_by_name"] = json!(name);
+    }
+    Ok(())
+}
+
+pub(crate) async fn incident_error_mute(
+    state: &AppState,
+    actor: Uuid,
+    org: Uuid,
+    project: Uuid,
+    record: &Value,
+) -> AppResult<(Value, bool)> {
+    if record["scope"] != "product" || record["kind"] != "service.error_log" {
+        return Ok((Value::Null, false));
+    }
+    let (tenant, backend) = scope(state, actor, org, project, false).await?;
+    let client = Clients::configured(org)?.within_signals_project(project);
+    let result = client
+        .signals_error_mutes(&backend, &tenant, reqwest::Method::GET, None)
+        .await;
+    incident_mute_status(project, record, result)
+}
+
+fn incident_mute_status(
+    project: Uuid,
+    record: &Value,
+    result: AppResult<Value>,
+) -> AppResult<(Value, bool)> {
+    let result = match result {
+        Ok(result) => result,
+        Err(AppError::NotFound) => return Ok((Value::Null, false)),
+        Err(error @ AppError::Unavailable(_)) => {
+            tracing::warn!(%error, %project, "Incident error mute unavailable");
+            return Ok((Value::Null, true));
+        }
+        Err(error) => return Err(error),
+    };
+    let mute = result["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["issue_id"] == record["issue_id"])
+        })
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok((mute, false))
+}
+
+#[cfg(test)]
+#[test]
+fn incident_mute_lookup_distinguishes_unavailable_from_unmuted() {
+    let project = Uuid::new_v4();
+    let record = json!({"issue_id": "test-issue"});
+    assert_eq!(
+        incident_mute_status(project, &record, Ok(json!({"items": []}))).unwrap(),
+        (Value::Null, false),
+    );
+    assert_eq!(
+        incident_mute_status(project, &record, Err(AppError::NotFound)).unwrap(),
+        (Value::Null, false),
+    );
+    assert_eq!(
+        incident_mute_status(
+            project,
+            &record,
+            Err(AppError::Unavailable("Signals unavailable".into())),
+        )
+        .unwrap(),
+        (Value::Null, true),
+    );
+}
+
+fn required_mute_reason(reason: Option<&str>) -> AppResult<&str> {
+    reason
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty() && reason.len() <= 1024)
+        .ok_or_else(|| AppError::Invalid("Enter a reason for muting this error.".into()))
+}
+
+#[cfg(test)]
+#[test]
+fn error_mute_requires_a_reason() {
+    assert_eq!(
+        required_mute_reason(Some(" Known issue ")).unwrap(),
+        "Known issue"
+    );
+    assert!(required_mute_reason(Some(" ")).is_err());
+    assert!(required_mute_reason(None).is_err());
+    assert!(required_mute_reason(Some(&"x".repeat(1025))).is_err());
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ErrorMuteChange {
+    incident_id: Uuid,
+    days: Option<u8>,
+    reason: Option<String>,
+}
+
+async fn mute_error(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((org, project)): Path<(Uuid, Uuid)>,
+    Json(change): Json<ErrorMuteChange>,
+) -> AppResult<Response> {
+    change_error_mute(&state, user.user_id, org, project, change, false).await
+}
+
+async fn unmute_error(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((org, project)): Path<(Uuid, Uuid)>,
+    Json(change): Json<ErrorMuteChange>,
+) -> AppResult<Response> {
+    change_error_mute(&state, user.user_id, org, project, change, true).await
+}
+
+async fn change_error_mute(
+    state: &AppState,
+    actor: Uuid,
+    org: Uuid,
+    project: Uuid,
+    change: ErrorMuteChange,
+    end: bool,
+) -> AppResult<Response> {
+    let (tenant, backend) = scope(state, actor, org, project, true).await?;
+    let days = change.days.unwrap_or(7);
+    if !end && !matches!(days, 1 | 7 | 30) {
+        return Err(AppError::Invalid("Choose 1, 7, or 30 days.".into()));
+    }
+    let method = if end {
+        reqwest::Method::DELETE
+    } else {
+        reqwest::Method::POST
+    };
+    let reason = if end {
+        ""
+    } else {
+        required_mute_reason(change.reason.as_deref())?
+    };
+    let mut result = Clients::configured(org)?
+        .within_signals_project(project)
+        .signals_error_mutes(
+            &backend,
+            &tenant,
+            method,
+            Some(&json!({
+                "incident_id": change.incident_id, "actor": actor, "reason": reason, "days": days,
+            })),
+        )
+        .await?;
+    error_mute_names(state, org, &mut result).await?;
+    result["supported"] = json!(true);
+    result["canManage"] = json!(true);
+    Ok(private(result))
+}
+
+/// Starts Studio's own OTLP export when the standard OpenTelemetry variables configure it.
+/// Call once inside the server's runtime, before serving.
+pub fn start_own_export() {
+    crate::telemetry_http::own::start();
 }

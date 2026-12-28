@@ -9,6 +9,36 @@
     "studio"
   ],
   "interfaces": {
+    "studio-build-runner-registration": {
+      "summary": "Studio serves a P-384 machine challenge, browser approval with explicit project and release grants, and a decision poll for the external hamster CLI. No credential is returned to the browser or poller.",
+      "provider": "studio",
+      "serves": {"min": 1, "max": 1},
+      "consumers": {}
+    },
+    "studio-build-runner-sessions": {
+      "summary": "Studio authenticates a registered Mac with a fresh P-384 challenge, fences old sessions and reads heartbeats. The private managed runner-health projection reports release-approved Macs only in the authenticated project.",
+      "provider": "studio",
+      "serves": {"min": 1, "max": 1},
+      "consumers": {}
+    },
+    "studio-knowledge-maintenance": {
+      "summary": "Studio can reconcile supabuild.replaces_passages in accepted knowledge and returns an optional visible successor on historical document reads. Existing knowledge writers and readers retain their ordinary revision and acceptance operations.",
+      "provider": "studio",
+      "serves": {"min": 1, "max": 1},
+      "consumers": {}
+    },
+    "studio-own-comments-reach-own-agent": {
+      "summary": "Studio sends a member's own comment meant for their agent as thread.activity to the live connection that joined the thread, else their other connections, with yours and respondWith; threads/<id>/comments takes optional replyTo, and an answer to a Slack reply posts in that Slack thread. Additive.",
+      "provider": "studio",
+      "serves": {"min": 1, "max": 1},
+      "consumers": {}
+    },
+    "studio-chief-local-handoff": {
+      "summary": "Studio serves Chief's threads.handoff (threadId, operationId, optional note): one member-authored local_handoff comment sent as thread.activity with yours and respondWith to one of the member's listening local agents; with none it records nothing and returns handedOff false with a connect link. Additive.",
+      "provider": "studio",
+      "serves": {"min": 1, "max": 1},
+      "consumers": {}
+    },
     "studio-system-mcp-feedback": {
       "summary": "Studio serves additive project feedback reads and entries through System MCP path tools.",
       "provider": "studio",
@@ -16,7 +46,19 @@
       "consumers": {}
     },
     "studio-agent-kit": {
-      "summary": "Studio serves the agent kit without sign-in (GET /agent-kit/manifest.json, GET /agent-kit/<version>/agent-kit.tar.gz) and System MCP read agent-kit[?client=claude-code|codex] with install, update, uninstall and doctor steps. The account MCP's onboarding guide relies on read agent-kit; an instance without it answers not_found.",
+      "summary": "Studio serves the agent kit without sign-in (GET /agent-kit/manifest.json, /agent-kit/<version>/agent-kit.tar.gz, /connect.md[?client=]) and System MCP read agent-kit[?client=] with install, update, uninstall and doctor steps, plus read setup. The bundle names no instance. The account MCP's onboarding relies on read agent-kit; an instance without it or read setup answers not_found.",
+      "provider": "studio",
+      "serves": {"min": 1, "max": 1},
+      "consumers": {}
+    },
+    "studio-open-changes": {
+      "summary": "Studio serves GET /agent-kit/open-changes?repository=<owner/name> with Git and thread read checks. For GitHub the signed-in MCP client can request changes?openFiles=<owner/name> and pass the compact response to its local hook. The kit can use regular change reads on older instances. Delivery knowledge bundles include an optional open-changes.json snapshot using the existing files layout.",
+      "provider": "studio",
+      "serves": {"min": 1, "max": 1},
+      "consumers": {}
+    },
+    "studio-agent-kit-lesson-index": {
+      "summary": "Studio serves GET /agent-kit/lesson-index?repository=<owner/name>[&revision=] to a member's hog_ Git token: the lesson index of each project connecting that Our Git repository where the member has Read Git and knowledge read, or {revision, unchanged} when current. The kit's session-start hook caches it; without the route it answers 404 and the kit stays quiet.",
       "provider": "studio",
       "serves": {"min": 1, "max": 1},
       "consumers": {}
@@ -40,25 +82,43 @@
       "consumers": {}
     },
     "build-connection": {
-      "summary": "Trusted release controllers resolve project-selected build endpoints and Tailcat credentials through Studio. Level 2 adds ordered connections with endpoint capacity keys, concurrency and target platforms while retaining the first endpoint projection.",
+      "summary": "Trusted release controllers resolve project-selected build endpoints and Tailcat credentials through Studio. Level 2 adds ordered connections with endpoint capacity keys, concurrency and target platforms while retaining the first endpoint projection. Level 3 adds project-approved registered Mac runners and assignment-bound signed dispatch via the managed runner endpoint.",
       "provider": "studio",
-      "serves": {"min": 1, "max": 2},
+      "serves": {"min": 1, "max": 3},
       "consumers": {}
     },
-    "agent-harness": {
-      "summary": "Studio sends conversation and team delivery requests to the system-agent harness (/eve/v1/session, /eve/v1/info, /eve/v1/connections, with Studio's assertion headers) and relies on the tools and start behaviour of the agent a thread sandbox runs. Level 3: turn.failed carries the failure envelope as data.failure (ADR 0014), and a failed model call never emits session.failed in a conversation.",
-      "provider": "agent",
-      "serves": {"min": 1, "max": 3},
+    "studio-release-holds": {
+      "summary": "Trusted release controllers read a project's active thread holds from the Studio that owns it at GET /internal/managed-releases/{tenant}/{project}/holds with the managed Releases credential, never from a request body. Level 1 is contracts/v1/release-holds-read.schema.json: a track, build or rollout the project owns, holder, reason, thread, cause and backstop expiry.",
+      "provider": "studio",
+      "serves": {"min": 1, "max": 1},
+      "consumers": {}
+    },
+    "releases-release-holds": {
+      "summary": "Releases relays the owning Studio's hold read to controllers and followers at GET /v1/managed/{tenant}/{project}/holds. A failed read keeps the last good read's holds until their own expiry; after 4 hours, releases that change that repository's components wait (contracts/v1/README.md). Only Foundry acts on holds today. Level 1 is contracts/v1/release-holds-read.schema.json unchanged.",
+      "provider": "releases",
+      "consumers": {}
+    },
+    "releases-check-results": {
+      "summary": "A release check sends one result per build and deployment target to Releases (PUT /v1/managed/{tenant}/{project}/builds/{build_id}/check-results/{deployment_target}, release-check-report.schema.json); the build read returns them as check_results (release-check-result.schema.json). A second run updates the record as a rerun. Studio ends a hold caused by a passed check and tells the build's threads.",
+      "provider": "releases",
       "consumers": {
         "studio": {"speaks": 1}
       }
     },
-    "model-broker-api": {
-      "summary": "The agent and the thread owner's model relay send provider calls to the model broker (/openai/v1/responses, /anthropic/v1/messages, /openrouter/v1/chat/completions, /tuara/v1/chat/completions, /google/v1/models). Level 2: a provider rate limit (429, or 503 with Retry-After) is a 429 typed model_provider_rate_limited with error.retryAfterMs, where level 1 gave a plain 502; a level 1 client retries either.",
-      "provider": "model-broker",
-      "serves": {"min": 1, "max": 2},
+    "agent-harness": {
+      "summary": "Studio calls /eve/v1/session, info and connections with assertions. All levels cancel. L3 turn.failed data.failure. L4 P-384 ES384 proofs. L5 endpoint selection. L6 signed knowledge review. L7 team_model_calls_full. L8 signed speaker_id governs tools. L9 team_model_*, personal_model_*. L10 installation_billing_ended. L11 installation_credit_held. Studio speaks 6; participant turns need level 8.",
+      "provider": "agent",
+      "serves": {"min": 4, "max": 11},
       "consumers": {
-        "agent": {"speaks": 1}
+        "studio": {"speaks": 6}
+      }
+    },
+    "model-broker-api": {
+      "summary": "Agent and thread owner relay provider calls. L2: rate limits with retryAfterMs. L3: native web search. L4: compatible chat/responses endpoints, model reads, address pins, usage settlement. L5: OpenRouter web search max_uses 1–20. L6: provider error.class; billing 402 is class billing. L7: 403 class billing_ended. L8: 429 credit_held. L9: error.code context_length_exceeded. Old clients ignore both.",
+      "provider": "model-broker",
+      "serves": {"min": 1, "max": 9},
+      "consumers": {
+        "agent": {"speaks": 3}
       }
     },
     "model-session-credentials": {
@@ -90,12 +150,24 @@
         "studio": {"speaks": 1}
       }
     },
-    "sandbox-access-github": {
-      "summary": "Studio asks sandbox access, the GitHub authority, for App details, account links, device sign-in, tokens and checks (/v1/github/...).",
+    "sandbox-access-provider-credentials": {
+      "summary": "POST /v1/provider-credentials exports one named model provider key only to the enrolled Studio of its workspace. Studio opts in with STUDIO_PROVIDER_CREDENTIALS_SOURCE=sandbox-access after provider publication; default installations retain the existing relay.",
       "provider": "sandbox-access",
       "serves": {"min": 1, "max": 1},
+      "consumers": {}
+    },
+    "sandbox-access-studio-trust": {
+      "summary": "The authenticated provisioner replaces only enrolled Studio TLS trust using a certificate bundle and the current trust SHA256 at PUT /v1/tenants/{tenant}/workspace/studio-trust. Identical retries preserve the result.",
+      "provider": "sandbox-access",
+      "serves": {"min": 1, "max": 1},
+      "consumers": {}
+    },
+    "sandbox-access-github": {
+      "summary": "Studio asks sandbox access for App details, links, device sign-in, tokens, checks and PRs (/v1/github/...). L2: optional levels on /checks?levels=1. L3: POST /v1/github/pulls. L4: POST /v1/github/links/{member}/sync refreshes a member's installations and reach from their stored user token.",
+      "provider": "sandbox-access",
+      "serves": {"min": 1, "max": 4},
       "consumers": {
-        "studio": {"speaks": 1}
+        "studio": {"speaks": 3}
       }
     },
     "sandbox-access-owner": {
@@ -115,18 +187,18 @@
       }
     },
     "signals-api": {
-      "summary": "Studio reads findings, resolutions and events from Signals (/v1/findings, /v1/events) and forwards telemetry to it (OTLP). Signals declares what it serves in its own repository.",
+      "summary": "Studio reads findings, resolutions and events from Signals (/v1/findings, /v1/events) and forwards telemetry to it (OTLP, POST /v1/metrics). Level 2 sends optional error_id on platform error records (requires Signals level 2). Trace errors (/v1/telemetry/traces/{id}/errors) are optional: an older Signals answers 400 invalid_trace_id. Signals declares what it serves in its own repository.",
       "provider": "signals",
       "consumers": {
-        "studio": {"speaks": 1}
+        "studio": {"speaks": 2}
       }
     },
     "studio-agent-api": {
-      "summary": "/internal/agent/ tools, docs, broker, admission, OAuth, model auth. Levels 4 coding, answerOp; 5 previewLink; 6 model.selection; 7 guidance roles; 8 complete; 9 startDelivery; 10-11 media; 12 lessons; 13 pickup; 14 followsFrom; 15 threads q; 16-22 knowledge/comment/submit/drafts; 23 codingAgent; 24 overlap pause; 25 submit merge; 26 telemetry batch; 27 team.media html pages and picture; 28 team.source.submit returns evidenceCheck (absent before: the agent asks for no evidence turn); 29 model.selection may name provider openai-compatible with its sandbox baseUrl (only when a member chose such a connection; an older agent ends that turn with a model error)",
+      "summary": "Native ops through L44. L45 knowledge deltas, media changes/lookup. L46 opt-in projectFiles version, policyRevision, opaque removal keys. L47 team.delegate gate, receipt delivery. L48 projects.read by path or without projectId. L49 setup_help repo. L50 model.selection job, budget codingModel. L51 incidents.list, .get. L52 vocabulary.dream_snapshot terms. L53 model.selection packagedKeyMissing.",
       "provider": "studio",
-      "serves": {"min": 1, "max": 29},
+      "serves": {"min": 30, "max": 53},
       "consumers": {
-        "agent": {"speaks": 1}
+        "agent": {"speaks": 40}
       }
     },
     "studio-git": {
@@ -138,11 +210,11 @@
       }
     },
     "studio-model-access": {
-      "summary": "The model broker claims, authorizes, completes and reports each model call to Studio (/internal/models/claim, authorize, complete, telemetry).",
+      "summary": "The model broker claims, authorizes, completes and reports each model call to Studio (/internal/models/claim, authorize, complete, telemetry). Level 2 accepts web_search_capable on a claim and returns web_search only to that broker, authorized by the instance Web search setting. Level 3 accepts endpoint_capable and returns provider_endpoint only for the currently authorized compatible connection.",
       "provider": "studio",
-      "serves": {"min": 1, "max": 1},
+      "serves": {"min": 1, "max": 3},
       "consumers": {
-        "model-broker": {"speaks": 1}
+        "model-broker": {"speaks": 2}
       }
     },
     "studio-model-session": {
@@ -158,9 +230,9 @@
       "consumers": {}
     },
     "studio-owner-api": {
-      "summary": "The thread owner reads desired state, reports lifecycle, gets agent tokens, reads dependency preparations and relays agent calls. Levels 2 resumeRequestedAt; 3-4 hostedCoding, activation; 5 thread media; 6 lost stepUp; 7 sizes and Docker; 8 thread_knowledge for every owner, never the whole tree; 9 lost move=docker (moved_to_docker); 10 lost trigger (docker command); 11 retired; 12 workspace_transcripts_sync before an image replacement (an older Studio answers 400 and the owner holds the update); 13 lost on an environment already lost, with a \"restarts stopped after\" reason, records that the owner gave up on it (an older Studio answers 409 and the owner keeps its park)",
+      "summary": "Owner reads state, reports lifecycle, gets tokens and relays calls. Levels: 2 resume; 3\u20134 hosting/activation; 5 media; 6 removes stepUp; 7 sizes/Docker; 8 thread-only knowledge; 9\u201311 retires Docker move/trigger; 12 transcript sync before replacement (old 400 holds); 13 records an owner that gave up restarting (old 409 keeps park); 14 waits for a machine (old 400); 15 origin of sandbox files.",
       "provider": "studio",
-      "serves": {"min": 1, "max": 13},
+      "serves": {"min": 1, "max": 15},
       "consumers": {
         "agent": {"speaks": 1}
       }
@@ -181,6 +253,12 @@
         "sandbox-access": {"speaks": 1},
         "sandbox-preview": {"speaks": 1}
       }
+    },
+    "studio-owner-proof-rotation": {
+      "summary": "The authenticated owner lifecycle accepts optional rotate_proof/workspace_rotate_proof maintenance requests: expected binding, generation and sandbox CAS, with the request UUID as the replayable next binding. Authenticated status proves a later generation for safe abandon of a prepared request. Invoked only by the operator CLI.",
+      "provider": "studio",
+      "serves": {"min": 1, "max": 1},
+      "consumers": {}
     },
     "zitadel-identity": {
       "summary": "Studio sign-in (OIDC) and user management. Level 1 invitation exception: hosted and Standalone pins 5212a7380 and 4219ddc7e serve GET /admin/v1/email and /admin/v1/secretgenerators/SECRET_GENERATOR_TYPE_INVITE_CODE, and POST /v2/users/{user_id}/{invite_code,invite_code/verify,email/send} (send replaces resend). Keep level 1 until the provider publishes a level for these calls on every track.",

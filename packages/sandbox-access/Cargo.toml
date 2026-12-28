@@ -19,6 +19,9 @@ system-github-authority = { path = "../github-authority" }
 system-sandbox-network-profile = { path = "../../apps/agent/extensions/sandbox-network-profile" }
 system-sandbox-placement-policy = { path = "../../apps/agent/extensions/sandbox-placement-policy" }
 anyhow = "1"
+aws-config = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "credentials-process"] }
+aws-credential-types = "1"
+aws-sigv4 = "1"
 async-stream = "0.3"
 axum = "0.8"
 base64 = "0.22"
@@ -60,6 +63,7 @@ protoc-bin-vendored = "3"
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+rcgen = "0.14"
 system-github-authority = { path = "../github-authority", features = ["test-util"] }
 ring = "0.17"
 tokio = { version = "1", features = ["test-util"] }

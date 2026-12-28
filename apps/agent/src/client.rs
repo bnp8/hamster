@@ -18,16 +18,39 @@ pub struct CapabilityError {
 
 impl std::fmt::Display for CapabilityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Studio {} {}: {}. Preserve the original operation ID when reconciling.",
-            self.capability, self.status, self.message
-        )
+        let message = self.message.trim_end_matches('.');
+        write!(f, "Studio {} {}: {message}.", self.capability, self.status)?;
+        // Only a write has an operation to reconcile. On a refused read the advice sent the
+        // model back to the same call.
+        if self.writes() {
+            f.write_str(" Preserve the original operation ID when reconciling.")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for CapabilityError {}
 
+/// Studio's codes for a tool call it refused, kept for telemetry
+/// (`telemetry::failures::code`). Any other code of a non-admission call is dropped.
+const TOOL_REASONS: [&str; 4] = [
+    "project_unclear",
+    "search_query_missing",
+    "search_query_too_long",
+    "verdict_contract_incomplete",
+];
+
+/// Studio's code when no model fits a key this thread's sandbox holds, on `model.selection`
+/// alone (`ModelRefusal::ThreadHasNoModel`). The turn fails with Studio's sentence.
+pub(crate) const THREAD_HAS_NO_MODEL: &str = "thread_has_no_model";
+
 impl CapabilityError {
+    /// `workspace.command` runs reads and writes under one name, so it counts as a write here.
+    fn writes(&self) -> bool {
+        self.capability == "workspace.command"
+            || crate::capabilities::capability_effect(&self.capability)
+                != crate::capabilities::Effect::Read
+    }
+
     /// The sandbox relay or the lifecycle owner did not hand this call to Studio.
     fn unreached(&self) -> bool {
         self.status == reqwest::StatusCode::SERVICE_UNAVAILABLE
@@ -39,6 +62,14 @@ impl CapabilityError {
     pub(crate) fn admission_reason(&self) -> Option<&str> {
         let code = self.code.as_deref()?;
         (self.admission_conflict() && ADMISSION_REASONS.contains(&code)).then_some(code)
+    }
+
+    /// Studio's sentence when it has no model for this thread ([`THREAD_HAS_NO_MODEL`]).
+    pub(crate) fn no_model_sentence(&self) -> Option<&str> {
+        (self.capability == "model.selection"
+            && self.status == reqwest::StatusCode::CONFLICT
+            && self.code.as_deref() == Some(THREAD_HAS_NO_MODEL))
+        .then_some(self.message.as_str())
     }
 
     /// An earlier Studio's sentence for an admission refusal it sent without a code, exactly
@@ -76,6 +107,33 @@ pub(crate) const ADMISSION_REASONS: &[&str] = &[
     "model_request_too_large",
 ];
 
+/// The agent's own reasons for the person, which no Studio answers a model call with: a hosted
+/// call still rate limited when its wait is used up (`model_rate_limit::exhausted`). With
+/// [`ADMISSION_REASONS`] they are exactly the codes of the web app's refusal map.
+#[cfg(test)]
+pub(crate) const AGENT_REASONS: &[&str] = &[
+    // Only an earlier agent sends this one.
+    "model_provider_rate_limited",
+    crate::model_rate_limit::TEAM_MODEL_CALLS_FULL_REASON,
+    crate::model_rate_limit::INSTALLATION_CREDIT_HELD_REASON,
+    "team_model_out_of_credit",
+    "team_model_key_invalid",
+    "team_model_busy",
+    "team_model_provider_problems",
+    "team_model_not_offered",
+    "team_model_unreachable",
+    "installation_model_billing",
+    "installation_billing_ended",
+    "personal_model_out_of_credit",
+    "personal_model_key_invalid",
+    "personal_model_not_offered",
+    // `external_native::NotAdmitted`; both travel as their sentence, not as a code.
+    "outside_agent_not_allowed",
+    "outside_agent_check_failed",
+    // Studio's answer to the model choice (`model_selection::NoModel`), also as its sentence.
+    THREAD_HAS_NO_MODEL,
+];
+
 /// The only call the built-in coding session makes to Studio: a model call's reservation.
 pub(crate) const CODING_CAPABILITIES: &[&str] = &["budget.reserve"];
 
@@ -89,6 +147,14 @@ pub(crate) const EARLIER_STUDIO_SENTENCES: &[&str] = &[
     "This organization has no hosted model turned on. Ask your Hamster administrator to turn one on.",
     "This installation used its model budget. Ask an administrator to raise the budget.",
     "Studio can’t add this organization’s AI model connection. Ask your instance operator.",
+    "The hosted model isn’t enrolled on this installation. Ask the people who run this Studio installation to enroll it.",
+    "Your provider is connected, but this installation isn’t set up to use personal API keys. Ask the people who run this Studio installation to set that up.",
+    "This organization has no AI model selected. Ask the people who run this Studio installation.",
+    "Studio can’t use this organization’s AI model connection. Ask the people who run this Studio installation.",
+    "This installation has used its model allowance for now. Try again later. If it keeps happening, ask the people who run this Studio installation to raise it.",
+    "This conversation has used its model allowance for now. Try again later.",
+    "This installation has used its model allowance for now. Try again later. If it keeps happening, ask the people who run this Hamster installation to raise it.",
+    "This message and the conversation before it are too large for one model call.",
 ];
 
 /// This listener's immutable package affinity, never an organization-default or model choice.
@@ -318,13 +384,82 @@ mod lineage_tests {
         }
         let changed = SessionAuthContext {
             subject: Some("different".into()),
-            ..auth
+            ..auth.clone()
         };
         assert!(
             client
                 .verify_identity(&changed, "session", &expected)
                 .is_err()
         );
+
+        // A participant's turn: the session stays the owner's, the turn acts as the speaker.
+        let mut spoken = auth;
+        spoken.attributes.insert(
+            "studio_actor_id".into(),
+            AuthAttributeValue::One("owner".into()),
+        );
+        spoken.attributes.insert(
+            "studio_speaker_id".into(),
+            AuthAttributeValue::One("actor".into()),
+        );
+        assert_eq!(super::acting_actor(&spoken), Some("actor"));
+        client
+            .verify_identity(&spoken, "session", &expected)
+            .unwrap();
+        let owner = StudioClient {
+            actor: "owner".into(),
+            ..client.clone()
+        };
+        assert!(
+            owner
+                .verify_identity(&spoken, "session", &expected)
+                .is_err(),
+            "a turn sent by a participant never acts as the owner"
+        );
+    }
+}
+
+const TURN_CONTEXT_CACHE_MAX_ENTRIES: usize = 256;
+const TURN_CONTEXT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TurnContextKey {
+    pub(crate) base: String,
+    pub(crate) organization: String,
+    pub(crate) conversation: String,
+    pub(crate) actor: String,
+    pub(crate) session: String,
+    pub(crate) turn: String,
+    pub(crate) external_grant: Option<String>,
+}
+
+struct CachedTurnContext {
+    cell: std::sync::Arc<tokio::sync::OnceCell<ExecutionContext>>,
+    created: std::time::Instant,
+}
+
+fn turn_context_cache()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<TurnContextKey, CachedTurnContext>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<TurnContextKey, CachedTurnContext>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+pub(crate) fn evict_turn_context(session_id: &str, turn_id: &str) {
+    if session_id.is_empty() || turn_id.is_empty() {
+        return;
+    }
+    let Ok(mut cache) = turn_context_cache().lock() else {
+        return;
+    };
+    cache.retain(|key, _| !(key.session == session_id && key.turn == turn_id));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_turn_context_cache() {
+    if let Ok(mut cache) = turn_context_cache().lock() {
+        cache.clear();
     }
 }
 
@@ -351,15 +486,15 @@ struct Assertion<'a> {
     session_id: &'a str,
     root_session_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     external_grant_id: Option<&'a str>,
 }
 
 impl StudioClient {
     /// Stable scope key for coalescing metadata-only telemetry spans belonging to
     /// the exact same authenticated conversation, actor, session, and grant.
-    pub(crate) fn telemetry_scope_key(
-        &self,
-    ) -> (String, String, String, String, Option<String>) {
+    pub(crate) fn telemetry_scope_key(&self) -> (String, String, String, String, Option<String>) {
         (
             self.organization.clone(),
             self.conversation.clone(),
@@ -402,7 +537,7 @@ impl StudioClient {
         let canonical = Self::canonical_auth_for_root(auth, &lineage.root_session_id)?;
         Ok(Self {
             lineage,
-            turn: Some(session.turn.id.clone()),
+            turn: (!session.turn.id.is_empty()).then(|| session.turn.id.clone()),
             ..Self::from_session(&canonical, &session.id)?
         })
     }
@@ -424,7 +559,8 @@ impl StudioClient {
         Ok(Self {
             lineage,
             turn: adam::context::get_context(&adam::context::SESSION_KEY)?
-                .map(|session| session.turn.id),
+                .map(|session| session.turn.id)
+                .filter(|id| !id.is_empty()),
             ..Self::from_session(&canonical, session_id)?
         })
     }
@@ -569,7 +705,7 @@ impl StudioClient {
                 && crate::session_proof::authenticated_principal(auth)? == *expected
                 && matches("studio_organization_id", &self.organization)
                 && matches("studio_conversation_id", &self.conversation)
-                && matches("studio_actor_id", &self.actor)
+                && acting_actor(auth) == Some(self.actor.as_str())
                 && match (
                     auth.attributes.get("studio_external_grant_id"),
                     self.external_grant.as_deref()
@@ -601,7 +737,9 @@ impl StudioClient {
         };
         let organization = attribute("studio_organization_id")?;
         let conversation = attribute("studio_conversation_id")?;
-        let actor = attribute("studio_actor_id")?;
+        let actor = acting_actor(auth)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("Verified conversation scope is unavailable"))?;
         for value in [&organization, &conversation, &actor] {
             uuid::Uuid::parse_str(value)?;
         }
@@ -647,7 +785,7 @@ impl StudioClient {
             conversation: scope.conversation_id.to_string(),
             actor: scope.actor_id.to_string(),
             session: scope.session_id.clone(),
-            turn: None,
+            turn: Some(scope.session_id.clone()),
             lineage: SessionLineage::derive(&scope.session_id, None)?,
             external_grant: Some(scope.external_grant_id.to_string()),
             allowed: Some(RUNTIME_CAPABILITIES),
@@ -696,6 +834,30 @@ impl StudioClient {
         })
     }
 
+    /// Bind this client to a turn ID, normalizing empty strings to `None`.
+    pub fn with_turn(mut self, turn: Option<String>) -> Self {
+        self.turn = turn.filter(|id| !id.is_empty());
+        self
+    }
+
+    /// Key for turn-scoped memoization. Returns `None` when the client is restricted
+    /// (`allowed.is_some()`) or not bound to a non-empty turn ID.
+    pub(crate) fn turn_context_key(&self) -> Option<TurnContextKey> {
+        if self.allowed.is_some() {
+            return None;
+        }
+        let turn = self.turn.as_deref().filter(|id| !id.is_empty())?;
+        Some(TurnContextKey {
+            base: self.base.to_string(),
+            organization: self.organization.clone(),
+            conversation: self.conversation.clone(),
+            actor: self.actor.clone(),
+            session: self.session.clone(),
+            turn: turn.to_owned(),
+            external_grant: self.external_grant.clone(),
+        })
+    }
+
     /// This client limited to [`RUNTIME_CAPABILITIES`], for calls outside a model turn.
     pub fn runtime_only(self) -> Self {
         Self {
@@ -730,10 +892,109 @@ impl StudioClient {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_scope(
+        mut self,
+        conversation: &str,
+        actor: &str,
+        external_grant: Option<&str>,
+    ) -> Self {
+        self.conversation = conversation.into();
+        self.actor = actor.into();
+        self.external_grant = external_grant.map(str::to_owned);
+        self
+    }
+
+    /// Fetch a fresh `ExecutionContext` from Studio (never cached).
     pub async fn context(&self) -> anyhow::Result<ExecutionContext> {
-        Ok(serde_json::from_value(
-            self.execute("context", json!({})).await?,
-        )?)
+        let mut reply = self.execute("context", json!({"projectFiles":1})).await?;
+        let marker = reply.as_object_mut().and_then(|o| o.remove("projectFiles"));
+        let mut context: ExecutionContext = serde_json::from_value(reply)?;
+        if marker == Some(json!(1)) {
+            context.capabilities.push("project.files.v1".into());
+        }
+        Ok(context)
+    }
+
+    /// Opt-in turn-scoped memoization of `ExecutionContext` for turn-bootstrap and
+    /// tool-dispatch callers. Concurrent callers for the same turn coalesce via `OnceCell`;
+    /// errors are never cached.
+    pub async fn context_for_turn(&self) -> anyhow::Result<ExecutionContext> {
+        self.context_for_turn_with_ttl(TURN_CONTEXT_CACHE_TTL).await
+    }
+
+    /// The turn's context for a caller that met newer access rules than `policy`, which the
+    /// turn read. Drops what the turn keeps from then, so every later call of the turn sees
+    /// the new one too; one that another call already read again is used as it is.
+    pub(crate) async fn context_after(&self, policy: i64) -> anyhow::Result<ExecutionContext> {
+        if let Some(key) = self.turn_context_key()
+            && let Ok(mut cache) = turn_context_cache().lock()
+            && cache.get(&key).is_some_and(|entry| {
+                let kept = entry.cell.get();
+                kept.is_some_and(|context| context.policy_revision <= policy)
+            })
+        {
+            cache.remove(&key);
+        }
+        self.context_for_turn().await
+    }
+
+    async fn context_for_turn_with_ttl(
+        &self,
+        ttl: std::time::Duration,
+    ) -> anyhow::Result<ExecutionContext> {
+        let Some(key) = self.turn_context_key() else {
+            return self.context().await;
+        };
+        let cell = {
+            let Ok(mut cache) = turn_context_cache().lock() else {
+                return self.context().await;
+            };
+            cache.retain(|_, entry| entry.created.elapsed() < ttl);
+            if let Some(entry) = cache.get(&key) {
+                entry.cell.clone()
+            } else {
+                if cache.len() >= TURN_CONTEXT_CACHE_MAX_ENTRIES
+                    && let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.created)
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
+                let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+                cache.insert(
+                    key.clone(),
+                    CachedTurnContext {
+                        cell: cell.clone(),
+                        created: std::time::Instant::now(),
+                    },
+                );
+                cell
+            }
+        };
+        let context = cell
+            .get_or_try_init(|| async {
+                match self.context().await {
+                    Ok(context) => Ok(context),
+                    Err(error) => {
+                        if error.chain().any(|cause| {
+                            cause.downcast_ref::<CapabilityError>().is_some_and(|cap| {
+                                matches!(
+                                    cap.status,
+                                    reqwest::StatusCode::UNAUTHORIZED
+                                        | reqwest::StatusCode::FORBIDDEN
+                                )
+                            })
+                        }) {
+                            evict_turn_context(&key.session, &key.turn);
+                        }
+                        Err(error)
+                    }
+                }
+            })
+            .await?;
+        Ok(context.clone())
     }
 
     pub async fn execute(&self, capability: &str, arguments: Value) -> anyhow::Result<Value> {
@@ -783,6 +1044,7 @@ impl StudioClient {
             actor_id: &self.actor,
             session_id: &self.session,
             root_session_id: &self.lineage.root_session_id,
+            turn_id: self.turn.as_deref(),
             external_grant_id: self.external_grant.as_deref(),
         };
         let token = signer.sign(&principal, "studio-tools", &assertion, now)?;
@@ -851,6 +1113,7 @@ fn waits_for_studio(capability: &str) -> bool {
     !matches!(
         capability,
         "budget.reserve"
+            | "web.search.report"
             | "team.knowledge.used"
             | "team.knowledge.read"
             | "team.knowledge.search"
@@ -920,13 +1183,28 @@ fn capability_error(
     let message = body
         .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_else(|| "Capability was denied or unavailable".to_owned());
+    // Studio's `recovery` is the person's next step, often with a link to the page that fixes
+    // it. Without it the model invents a reason and drops the link.
+    let message = match body
+        .and_then(|body| body.get("recovery")?.as_str())
+        .filter(|recovery| !recovery.trim().is_empty())
+    {
+        Some(recovery) => format!(
+            "{message} Tell the person this refusal as written and give this next step unchanged, keeping its link; give no other reason: {recovery}"
+        ),
+        None => message,
+    };
     let admission = matches!(capability, "budget.policy" | "budget.reserve");
     let code = if wait::unreached_reply(status.as_u16(), body) {
         Some(wait::UNREACHED_CODE.to_owned())
     } else {
-        admission
-            .then(|| body?.get("code")?.as_str().map(str::to_owned))
-            .flatten()
+        body.and_then(|body| body.get("code")?.as_str())
+            .filter(|code| {
+                admission
+                    || TOOL_REASONS.contains(code)
+                    || (capability == "model.selection" && *code == THREAD_HAS_NO_MODEL)
+            })
+            .map(str::to_owned)
     };
     let retryable = admission
         .then(|| body?.get("retryable")?.as_bool())
@@ -1047,6 +1325,24 @@ mod capability_result_tests {
         assert_eq!(ok["ok"], true);
     }
 
+    /// Studio's `recovery` (the next step, with its link) reaches the model with the refusal,
+    /// so the person gets the refusal and the link, not a reason the model invents.
+    #[test]
+    fn a_refusal_keeps_its_recovery_and_link_for_the_model() {
+        let body = br#"{"error":"Hamster cannot open this thread in knowledge: you cannot open threads in knowledge. No thread was opened.","recovery":"Ask an admin of knowledge for access on [its access page](http://studio.test/#settings/projects/p/access)."}"#;
+        let error = capability_result("team.delegate", StatusCode::CONFLICT, body)
+            .unwrap_err()
+            .downcast::<CapabilityError>()
+            .unwrap();
+        let text = error.to_string();
+        assert!(text.contains("No thread was opened."), "{text}");
+        assert!(
+            text.contains("[its access page](http://studio.test/#settings/projects/p/access)"),
+            "{text}"
+        );
+        assert!(text.contains("unchanged"), "{text}");
+    }
+
     #[test]
     fn budget_admission_retains_optional_code_and_false_retryability() {
         for capability in ["budget.policy", "budget.reserve"] {
@@ -1092,7 +1388,8 @@ mod capability_result_tests {
         .unwrap()
     }
 
-    /// The agent passes on exactly the codes the web app has a sentence for, and exactly the
+    /// The agent passes on exactly the codes the web app has a sentence for (Studio's admission
+    /// reasons and its own rate-limit reasons), and exactly the
     /// earlier sentences it lists (`apps/studio/web/src/model-refusals.json`, which Studio's
     /// tests check against its own table).
     #[test]
@@ -1105,13 +1402,56 @@ mod capability_result_tests {
             .map(String::as_str)
             .collect();
         codes.sort_unstable();
-        let mut listed = super::ADMISSION_REASONS.to_vec();
+        let mut listed = [super::ADMISSION_REASONS, super::AGENT_REASONS].concat();
         listed.sort_unstable();
         assert_eq!(codes, listed);
         assert_eq!(
             web["earlierSentences"],
             serde_json::json!(super::EARLIER_STUDIO_SENTENCES)
         );
+    }
+
+    #[test]
+    fn a_refused_search_keeps_its_code_and_is_not_told_to_keep_an_operation_id() {
+        let error = capability_result(
+            "projects.search",
+            StatusCode::BAD_REQUEST,
+            br#"{"error":"Nothing was searched: this call has no `query`.","code":"search_query_missing"}"#,
+        )
+        .unwrap_err()
+        .downcast::<CapabilityError>()
+        .unwrap();
+        assert_eq!(error.code.as_deref(), Some("search_query_missing"));
+        assert_eq!(
+            error.to_string(),
+            "Studio projects.search 400 Bad Request: Nothing was searched: this call has no `query`."
+        );
+    }
+
+    #[test]
+    fn only_the_model_choice_says_that_a_thread_has_no_model() {
+        let refused = |capability: &str, status: StatusCode| {
+            capability_result(
+                capability,
+                status,
+                br#"{"error":"This thread has no model.","code":"thread_has_no_model","retryable":false}"#,
+            )
+            .unwrap_err()
+            .downcast::<CapabilityError>()
+            .unwrap()
+        };
+        assert_eq!(
+            refused("model.selection", StatusCode::CONFLICT).no_model_sentence(),
+            Some("This thread has no model.")
+        );
+        for other in [
+            refused("model.selection", StatusCode::FORBIDDEN),
+            refused("team.get", StatusCode::CONFLICT),
+            refused("budget.reserve", StatusCode::CONFLICT),
+        ] {
+            assert_eq!(other.no_model_sentence(), None);
+            assert_eq!(other.admission_reason(), None);
+        }
     }
 
     #[test]
@@ -1208,6 +1548,18 @@ mod runtime_scope_tests {
 }
 
 /// Studio's tool endpoint: HTTPS, or plain HTTP only to a private host.
+/// Who a turn acts as: the member who sent it (`studio_speaker_id`, a participant of a shared
+/// conversation), else the conversation's owner (`studio_actor_id`). Studio signs both; the
+/// session stays the owner's, and every tool call of the turn carries this member, so Studio
+/// checks what the turn does against the sender's own permissions.
+pub(crate) fn acting_actor(auth: &SessionAuthContext) -> Option<&str> {
+    let one = |key: &str| match auth.attributes.get(key) {
+        Some(AuthAttributeValue::One(value)) if !value.is_empty() => Some(value.as_str()),
+        _ => None,
+    };
+    one("studio_speaker_id").or_else(|| one("studio_actor_id"))
+}
+
 fn tools_url() -> anyhow::Result<url::Url> {
     let base = url::Url::parse(&crate::integration_config::var("ADAM_STUDIO_TOOLS_URL")?)?;
     let local = std::env::var("ADAM_LOCAL_MODE").ok().as_deref() == Some("loopback-compose");
@@ -1317,7 +1669,8 @@ mod runtime_affinity_tests {
     fn broker_owner_claims_are_signed_and_independent_of_model_arguments() {
         let owner = listener("http://localhost:17511", "package-a");
         let key = "synthetic-signature-fixture-only-not-a-runtime-secret";
-        let signer = system_identity::proof::SigningKey::derive(key, "agent-to-system").unwrap();
+        let signer =
+            system_identity::proof::SigningKey::derive_p384(key, "agent-to-system").unwrap();
         let principal =
             system_identity::Principal::new("https://identity.example", "runtime").unwrap();
         let token = signer
@@ -1352,5 +1705,328 @@ mod runtime_affinity_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod turn_context_cache_tests {
+    use super::{StudioClient, clear_turn_context_cache, evict_turn_context};
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    const OPS_PATH: &str = "/internal/agent/conversations/conversation/operations";
+
+    fn context_body(actor: &str, revision: i64) -> Value {
+        json!({
+            "organizationId": "org",
+            "actorId": actor,
+            "initiatingActorId": actor,
+            "conversationId": "conversation",
+            "audience": [],
+            "policyRevision": revision,
+            "capabilities": ["memory.recall", "guidance.package"]
+        })
+    }
+
+    #[tokio::test]
+    async fn turn_context_memoizes_within_turn_and_isolates_turn_actor_and_grant() {
+        let studio = MockServer::start().await;
+        let _env =
+            crate::budgets::smoke::StudioEnvironment::start(&format!("{}/", studio.uri())).await;
+        clear_turn_context_cache();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_ref = hits.clone();
+        struct Counter(Arc<AtomicUsize>);
+        impl Respond for Counter {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["capability"], "context");
+                let n = self.0.fetch_add(1, Ordering::AcqRel) + 1;
+                ResponseTemplate::new(200).set_body_json(context_body("actor", n as i64))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path(OPS_PATH))
+            .respond_with(Counter(hits_ref))
+            .mount(&studio)
+            .await;
+
+        let base = format!("{}/", studio.uri());
+        let client_t1 = StudioClient::for_tests_at(&base).with_turn(Some("turn-1".into()));
+
+        // 4 calls within the same turn hit Studio only once.
+        for _ in 0..4 {
+            let ctx = client_t1.context_for_turn().await.unwrap();
+            assert_eq!(ctx.policy_revision, 1);
+        }
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // Fresh context() always bypasses the turn cache.
+        let fresh = client_t1.context().await.unwrap();
+        assert_eq!(fresh.policy_revision, 2);
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+
+        // New turn_id triggers a fresh fetch.
+        let client_t2 = StudioClient::for_tests_at(&base).with_turn(Some("turn-2".into()));
+        let ctx_t2 = client_t2.context_for_turn().await.unwrap();
+        assert_eq!(ctx_t2.policy_revision, 3);
+        assert_eq!(hits.load(Ordering::Acquire), 3);
+
+        // Different actor on the same turn_id triggers a fresh fetch.
+        let mut client_other_actor = client_t1.clone();
+        client_other_actor.actor = "actor-2".into();
+        let ctx_other_actor = client_other_actor.context_for_turn().await.unwrap();
+        assert_eq!(ctx_other_actor.policy_revision, 4);
+        assert_eq!(hits.load(Ordering::Acquire), 4);
+
+        // Different external_grant on the same turn_id triggers a fresh fetch.
+        let mut client_grant = client_t1.clone();
+        client_grant.external_grant = Some("grant-1".into());
+        let ctx_grant = client_grant.context_for_turn().await.unwrap();
+        assert_eq!(ctx_grant.policy_revision, 5);
+        assert_eq!(hits.load(Ordering::Acquire), 5);
+
+        // Different conversation on the same turn_id triggers a fresh fetch.
+        Mock::given(method("POST"))
+            .and(path(
+                "/internal/agent/conversations/conversation-2/operations",
+            ))
+            .respond_with(Counter(hits.clone()))
+            .mount(&studio)
+            .await;
+        let client_other_conv = client_t1
+            .clone()
+            .with_test_scope("conversation-2", "actor", None);
+        let ctx_other_conv = client_other_conv.context_for_turn().await.unwrap();
+        assert_eq!(ctx_other_conv.policy_revision, 6);
+        assert_eq!(hits.load(Ordering::Acquire), 6);
+
+        // Restricted runtime_only() client never gets a turn cache key.
+        assert!(
+            client_t1
+                .clone()
+                .runtime_only()
+                .turn_context_key()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_context_ttl_is_30s_and_expiry_refetches() {
+        assert_eq!(super::TURN_CONTEXT_CACHE_TTL, Duration::from_secs(30));
+
+        let studio = MockServer::start().await;
+        let _env =
+            crate::budgets::smoke::StudioEnvironment::start(&format!("{}/", studio.uri())).await;
+        clear_turn_context_cache();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_ref = hits.clone();
+        struct Counter(Arc<AtomicUsize>);
+        impl Respond for Counter {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::AcqRel) + 1;
+                ResponseTemplate::new(200).set_body_json(context_body("actor", n as i64))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path(OPS_PATH))
+            .respond_with(Counter(hits_ref))
+            .mount(&studio)
+            .await;
+
+        let base = format!("{}/", studio.uri());
+        let client = StudioClient::for_tests_at(&base).with_turn(Some("turn-ttl".into()));
+
+        let first = client
+            .context_for_turn_with_ttl(Duration::from_millis(25))
+            .await
+            .unwrap();
+        assert_eq!(first.policy_revision, 1);
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let refreshed = client
+            .context_for_turn_with_ttl(Duration::from_millis(25))
+            .await
+            .unwrap();
+        assert_eq!(refreshed.policy_revision, 2);
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn turn_none_or_empty_bypasses_turn_context_cache() {
+        let studio = MockServer::start().await;
+        let _env =
+            crate::budgets::smoke::StudioEnvironment::start(&format!("{}/", studio.uri())).await;
+        clear_turn_context_cache();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_ref = hits.clone();
+        struct Counter(Arc<AtomicUsize>);
+        impl Respond for Counter {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::AcqRel) + 1;
+                ResponseTemplate::new(200).set_body_json(context_body("actor", n as i64))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path(OPS_PATH))
+            .respond_with(Counter(hits_ref))
+            .mount(&studio)
+            .await;
+
+        let base = format!("{}/", studio.uri());
+        let client_none = StudioClient::for_tests_at(&base).with_turn(None);
+        let client_empty = StudioClient::for_tests_at(&base).with_turn(Some(String::new()));
+        assert!(client_none.turn_context_key().is_none());
+        assert!(client_empty.turn_context_key().is_none());
+
+        client_none.context_for_turn().await.unwrap();
+        client_none.context_for_turn().await.unwrap();
+        client_empty.context_for_turn().await.unwrap();
+        client_empty.context_for_turn().await.unwrap();
+        assert_eq!(hits.load(Ordering::Acquire), 4);
+    }
+
+    #[tokio::test]
+    async fn turn_context_error_is_not_cached_and_recovers_on_retry() {
+        let studio = MockServer::start().await;
+        let _env =
+            crate::budgets::smoke::StudioEnvironment::start(&format!("{}/", studio.uri())).await;
+        clear_turn_context_cache();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_ref = hits.clone();
+        struct FailOnce(Arc<AtomicUsize>);
+        impl Respond for FailOnce {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    ResponseTemplate::new(403).set_body_json(json!({"error": "denied"}))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(context_body("actor", 7))
+                }
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path(OPS_PATH))
+            .respond_with(FailOnce(hits_ref))
+            .mount(&studio)
+            .await;
+
+        let client = StudioClient::for_tests_at(&format!("{}/", studio.uri()))
+            .with_turn(Some("turn-err".into()));
+        assert!(client.context_for_turn().await.is_err());
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        let ctx = client.context_for_turn().await.unwrap();
+        assert_eq!(ctx.policy_revision, 7);
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+
+        // Subsequent call reuses the successful cached value.
+        let ctx2 = client.context_for_turn().await.unwrap();
+        assert_eq!(ctx2.policy_revision, 7);
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn turn_context_coalesces_concurrent_callers_and_is_cancellation_safe() {
+        let studio = MockServer::start().await;
+        let _env =
+            crate::budgets::smoke::StudioEnvironment::start(&format!("{}/", studio.uri())).await;
+        clear_turn_context_cache();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_ref = hits.clone();
+        struct Delayed(Arc<AtomicUsize>);
+        impl Respond for Delayed {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::AcqRel) + 1;
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(60))
+                    .set_body_json(context_body("actor", n as i64))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path(OPS_PATH))
+            .respond_with(Delayed(hits_ref))
+            .mount(&studio)
+            .await;
+
+        let base = format!("{}/", studio.uri());
+
+        // Singleflight coalescing: 4 concurrent callers -> 1 HTTP request.
+        let client_c = StudioClient::for_tests_at(&base).with_turn(Some("turn-coalesce".into()));
+        let (r1, r2, r3, r4) = tokio::join!(
+            client_c.context_for_turn(),
+            client_c.context_for_turn(),
+            client_c.context_for_turn(),
+            client_c.context_for_turn(),
+        );
+        assert_eq!(r1.unwrap().policy_revision, 1);
+        assert_eq!(r2.unwrap().policy_revision, 1);
+        assert_eq!(r3.unwrap().policy_revision, 1);
+        assert_eq!(r4.unwrap().policy_revision, 1);
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // Cancellation safety: cancelling the first caller while in-flight lets the next caller complete.
+        let client_cancel = StudioClient::for_tests_at(&base).with_turn(Some("turn-cancel".into()));
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(15), client_cancel.context_for_turn()).await;
+        assert!(cancelled.is_err(), "first caller should time out and drop");
+
+        let recovered = client_cancel.context_for_turn().await.unwrap();
+        assert!(recovered.policy_revision >= 2);
+    }
+
+    #[tokio::test]
+    async fn evict_turn_context_drops_only_matching_session_and_turn() {
+        let studio = MockServer::start().await;
+        let _env =
+            crate::budgets::smoke::StudioEnvironment::start(&format!("{}/", studio.uri())).await;
+        clear_turn_context_cache();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_ref = hits.clone();
+        struct Counter(Arc<AtomicUsize>);
+        impl Respond for Counter {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::AcqRel) + 1;
+                ResponseTemplate::new(200).set_body_json(context_body("actor", n as i64))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path(OPS_PATH))
+            .respond_with(Counter(hits_ref))
+            .mount(&studio)
+            .await;
+
+        let base = format!("{}/", studio.uri());
+        let client_t1 = StudioClient::for_tests_at(&base).with_turn(Some("turn-1".into()));
+        let client_t2 = StudioClient::for_tests_at(&base).with_turn(Some("turn-2".into()));
+
+        client_t1.context_for_turn().await.unwrap();
+        client_t2.context_for_turn().await.unwrap();
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+
+        evict_turn_context("session", "turn-1");
+
+        // turn-2 stays cached.
+        client_t2.context_for_turn().await.unwrap();
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+
+        // turn-1 was evicted and hits Studio again.
+        let refreshed = client_t1.context_for_turn().await.unwrap();
+        assert_eq!(refreshed.policy_revision, 3);
+        assert_eq!(hits.load(Ordering::Acquire), 3);
     }
 }

@@ -13,9 +13,10 @@ Usage: install.sh [--track TRACK] [--prefix PREFIX]
        curl -fsSL https://dl.tryhamster.dev/install.sh | sh -s -- [--track TRACK] [--prefix PREFIX]
 
 Installs the signed Hamster OSS `system` CLI, makes sure Docker is running, then
-installs and starts Hamster OSS and opens it in your browser. TRACK defaults to
-general-release; SYSTEM_TRACK supplies the same default, and SYSTEM_PREFIX
-supplies the PREFIX default.
+installs and starts Hamster OSS. On a Mac it then opens Hamster OSS in your
+browser; on Linux it prints its address. TRACK defaults to general-release;
+SYSTEM_TRACK supplies the same default, and SYSTEM_PREFIX supplies the PREFIX
+default.
 
 Set SYSTEM_SKIP_INSTALL=1 to install only the CLI, SYSTEM_SKIP_DOCKER_CHECK=1 to
 skip the Docker check, and SYSTEM_NO_OPEN=1 to keep the browser from opening.
@@ -37,7 +38,7 @@ case "$(uname -s):$(uname -m)" in
   Linux:aarch64|Linux:arm64) PLATFORM=linux-arm64; TARGET=local-linux-arm64 ;;
   *)
     if [ "$(uname -s)" = Darwin ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
-      echo "install: this terminal runs under Rosetta on an Apple silicon Mac; run the installer from a native arm64 terminal: curl -fsSL https://tryhamster.dev/install.sh | arch -arm64 sh" >&2
+      echo "install: this terminal runs under Rosetta on an Apple silicon Mac; run the installer from a native arm64 terminal: curl -fsSL https://tryhamster.dev/install.sh | arch -arm64 sh (if you passed options, add -s -- and the same options after sh)" >&2
       exit 1
     fi
     echo "install: unsupported platform $(uname -s)/$(uname -m); supported platforms are darwin-arm64 and linux-amd64" >&2
@@ -97,10 +98,10 @@ if [ "$PLATFORM" != darwin-arm64 ] && [ "${SYSTEM_SKIP_LANDLOCK_CHECK:-}" != 1 ]
     case "$(uname -r)" in
       4.4.0-*-Microsoft)
         echo "install: this is WSL1, which runs a 4.4 kernel that cannot be upgraded, so a newer distribution does not help." >&2
-        echo "install: use a Linux machine with Linux 6.2 or later with Landlock enabled, such as Ubuntu 24.04 or Debian 13." >&2
+        echo "install: use a Linux machine with Linux 6.2 or later with Landlock enabled. Ubuntu 24.04 and Debian 13 are supported." >&2
         ;;
       *)
-        echo "install: use Linux 6.2 or later with Landlock enabled, such as Ubuntu 24.04 or Debian 13." >&2
+        echo "install: use Linux 6.2 or later with Landlock enabled. Ubuntu 24.04 and Debian 13 are supported." >&2
         if [ "${landlock:-0}" -eq 0 ]; then
           echo "install: if the kernel is new enough, add landlock to its lsm= boot parameter, reboot and run this installer again." >&2
         fi
@@ -116,12 +117,21 @@ STEPS=3
 say "[1/$STEPS] Installing the system CLI…"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/system-install.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 cat >"$WORK/release-public-key.pem" <<'EOF'
 -----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERsYMj6/Bh1zCVPhU84Lb9dW35Ebx
-ty1GYO6VQtI3cIWmtyZl60uJg4+CjS9GfbIr/eoXty/u07H6Sz4rHM/NOQ==
+MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEl/murSjWmc69D0gjbLdQ1xdZXcwREIQo
+30RYHSWujxyMDrc3Ya4YnysWqqb3iS9Ceah9GlFDuilwj6pPiwTffQEBf13ayJDL
+4blPPa4HyGdKbxD3ukP4/4DCyhZ3n+Oh
+-----END PUBLIC KEY-----
+-----BEGIN PUBLIC KEY-----
+MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEW+ooFIOBWlYAfWRelf9NNzNRINrRP8W0
+TYe+ch80imiUAqCNaSrKtyHNfCO5r1NpwVxCFBAEAvEAcke5gUC/Ps4OIVPpi/S2
+ZFulaV+bXIxU4CUrMKCPAg9PWYVp4blh
 -----END PUBLIC KEY-----
 EOF
 
@@ -139,7 +149,7 @@ if set(value) == {'schema_version', 'key_id', 'payload', 'signature'}:
         raise SystemExit('install: unsupported signed catalog')
     payload = base64.b64decode(value['payload'], validate=True)
     signature = base64.b64decode(value['signature'], validate=True)
-    if not 0 < len(payload) <= 2097152 or not 8 <= len(signature) <= 72:
+    if not 0 < len(payload) <= 2097152 or not 8 <= len(signature) <= 104:
         raise SystemExit('install: signed catalog exceeds its limits')
     (root / 'tracks.json').write_bytes(payload)
     (root / 'tracks.json.sig').write_bytes(signature)
@@ -150,10 +160,42 @@ else:
     (root / 'tracks.json').write_bytes(raw)
 PYTHON
 if [ ! -f "$WORK/tracks.json.sig" ]; then
-  curl --fail --silent --show-error --max-time 60 --max-filesize 72 "$ORIGIN/channels/tracks.json.sig" -o "$WORK/tracks.json.sig"
+  curl --fail --silent --show-error --max-time 60 --max-filesize 104 "$ORIGIN/channels/tracks.json.sig" -o "$WORK/tracks.json.sig"
 fi
-openssl dgst -sha256 -verify "$WORK/release-public-key.pem" -signature "$WORK/tracks.json.sig" "$WORK/tracks.json" >/dev/null ||
-  { echo "install: the release catalog signature is invalid" >&2; exit 1; }
+python3 - "$WORK" <<'PYTHON'
+from pathlib import Path
+import re
+import subprocess
+import sys
+root = Path(sys.argv[1])
+raw = (root / 'release-public-key.pem').read_bytes()
+pattern = re.compile(rb'-----BEGIN PUBLIC KEY-----\s+[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----')
+blocks = pattern.findall(raw)
+if len(raw) > 16384 or not 1 <= len(blocks) <= 4 or pattern.sub(b'', raw).strip():
+    raise SystemExit('install: invalid release trust keys')
+size = (root / 'tracks.json.sig').stat().st_size
+if not 8 <= size <= 104:
+    raise SystemExit('install: invalid release signature size')
+keys = []
+for index, block in enumerate(blocks):
+    path = root / ('release-key-' + str(index) + '.pem')
+    path.write_bytes(block + b'\n')
+    result = subprocess.run(['openssl', 'pkey', '-pubin', '-in', str(path), '-text_pub', '-noout'],
+                            capture_output=True)
+    if result.returncode:
+        raise SystemExit('install: invalid release trust key')
+    if b'ASN1 OID: secp384r1' in result.stdout:
+        keys.append((path, 'sha384', 104))
+    else:
+        raise SystemExit('install: unsupported release trust key')
+for path, digest, bound in keys:
+    if size <= bound and subprocess.run(['openssl', 'dgst', '-' + digest, '-verify', str(path),
+                                        '-signature', str(root / 'tracks.json.sig'),
+                                        str(root / 'tracks.json')], capture_output=True).returncode == 0:
+        break
+else:
+    raise SystemExit('install: the release catalog signature is invalid')
+PYTHON
 
 python3 - "$WORK/tracks.json" "$TRACK" "$TARGET" "$PLATFORM" "$ORIGIN" >"$WORK/selection" <<'PYTHON'
 import json
@@ -182,6 +224,40 @@ except (KeyError, TypeError) as error:
         f"install: track {track!r} has no build for {platform}; no other platform will be substituted."
         + (f" This track has builds for {builds}." if builds else "")
     ) from error
+# Only replace known helpers that cannot authenticate the AWS-signed catalog.
+# The pinned P-384 readers also trust previous Google signatures. This changes
+# the bootstrap CLI only. The services still come from the requested track.
+reader_bridge = {
+    'local-linux-x86_64': {
+        'supersedes': (
+            '35d73d808a2d5b8a7927b9b539d6bfd9550746ee814bce074dab8f3a2f88aaa8',
+            'ecd1c1875b4f2599670f6c6b0fc8cfcd84433bd0cc13ac6bbad5d5a49729007f',
+            '63dd8942c066040eae1b5654250feb46df12d4330318c442b3b447f4c36c338b',
+            'fc5b4898ccf9cc98dcd9d77b9b33ae81e9fc02ac3aad803c298ad00597142d17',
+        ),
+        'artifact': {
+            'bytes': 6899442,
+            'sha256': '6ae0e97538470ed0801d4d2d1839d67af90f02837c1783d05e5c54b981a33bb9',
+            'uri': 'https://dl.tryhamster.dev/releases/components/system-helper/local-linux-x86_64/8fddc45cc3bf3804e07dd4f6d96b90ab7780e167/6ae0e97538470ed0801d4d2d1839d67af90f02837c1783d05e5c54b981a33bb9/system-native-local-linux-x86_64-system-helper-6ae0e97538470ed0.tar.gz',
+        },
+    },
+    'local-darwin-arm64': {
+        'supersedes': (
+            'f3528b425cde5d3e15346842aa8f76a6687a007b5f06b68d033567ebb3facdd8',
+            '22720b8e0bb7d72c34085b54f359a0e337d8510b3f4ac498904535dc783237c2',
+            'fc5fc4c56878978a953467983c447ca549a075c437538a99e5b0f255328e18d5',
+            '3af01a02d5cec57b734a7ebd9a8dcd7127575f363e9f195ae4594dfa148ad7ff',
+        ),
+        'artifact': {
+            'bytes': 5810795,
+            'sha256': '96d848958df57954ff0a532a2778831e32530bc47d65f0fc7c7e2b69fff0a63e',
+            'uri': 'https://dl.tryhamster.dev/releases/components/system-helper/local-darwin-arm64/8fddc45cc3bf3804e07dd4f6d96b90ab7780e167/96d848958df57954ff0a532a2778831e32530bc47d65f0fc7c7e2b69fff0a63e/system-native-local-darwin-arm64-system-helper-96d848958df57954.tar.gz',
+        },
+    },
+}
+bridge = reader_bridge.get(target)
+if bridge is not None and artifact.get("sha256") in bridge["supersedes"]:
+    artifact = bridge["artifact"]
 uri, checksum, size = artifact.get("uri"), artifact.get("sha256"), artifact.get("bytes")
 name = uri.rsplit("/", 1)[-1] if isinstance(uri, str) else ""
 if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}", name)
@@ -253,7 +329,11 @@ case ":$PATH:" in
       if ! grep -qsF "$PATH_LINE" "$PROFILE"; then
         printf '\n# Added by the System installer\n%s\n' "$PATH_LINE" >>"$PROFILE"
       fi
-      say "      Added $PREFIX/bin to your PATH in $PROFILE (open a new terminal to use \`system\`, or run $PREFIX/bin/system now)."
+      if [ "$PROFILE" = "$HOME/.profile" ]; then
+        say "      Added $PREFIX/bin to your PATH in $PROFILE; new terminals get it after you sign in again. Until then, run \`. $PROFILE\` in the terminal you are using, or run $PREFIX/bin/system now."
+      else
+        say "      Added $PREFIX/bin to your PATH in $PROFILE (open a new terminal to use \`system\`, or run $PREFIX/bin/system now)."
+      fi
     else
       say "      Add $PREFIX/bin to your PATH to use \`system\` from a new terminal, or run $PREFIX/bin/system now."
     fi
@@ -379,7 +459,15 @@ fi
 
 # The one-command install needs a CLI (0.1.12 or later) that downloads from the
 # public release origin and sets up local sandboxes. Older releases stop here.
-CLI_VERSION=$("$PREFIX/bin/system" --version 2>/dev/null | sed -n 's/^system \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+CLI_STATUS=0
+CLI_OUTPUT=$("$PREFIX/bin/system" --version 2>&1) || CLI_STATUS=$?
+if [ "$CLI_STATUS" -ne 0 ]; then
+  [ -z "$CLI_OUTPUT" ] || printf '%s\n' "$CLI_OUTPUT" >&2
+  if [ "$PLATFORM" = darwin-arm64 ]; then SUPPORTED=; else SUPPORTED=" Ubuntu 24.04 and Debian 13 are supported."; fi
+  echo "install: the installed CLI at $PREFIX/bin/system does not run on this machine (exit status $CLI_STATUS).$SUPPORTED" >&2
+  exit 1
+fi
+CLI_VERSION=$(printf '%s\n' "$CLI_OUTPUT" | sed -n 's/^system \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
 if ! printf '%s\n' "$CLI_VERSION" | awk -F. 'NF == 3 && ($1 > 0 || $2 > 1 || ($2 == 1 && $3 >= 12)) { ok = 1 } END { exit !ok }'; then
   say "This release installs the system CLI only. The one-command install arrives with the next release."
   exit 0

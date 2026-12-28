@@ -4,11 +4,14 @@ import { EvidenceSection } from './EvidenceSection';
 import { buildTarget } from './evidence.mjs';
 import { navigateReleases } from './release-changes';
 import { Field, formClass } from './admin/AdminControls';
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, X } from 'lucide-react';
+import { useAuth } from './auth/AuthBoundary';
 import { Button } from './components/ui/button';
 import { Input } from './components/ui/input';
 import { EmptyList } from './components/EmptyList';
+import { Shimmer } from './components/Shimmer';
 import { PillPicker } from './components/PillPicker';
 import { StatusPill, type StatusTone } from './components/StatusPill';
 import { CommitId, DetailHeader, DetailTitle, MetaLine, ReleaseNotice, SectionTitle } from './release-parts';
@@ -19,10 +22,12 @@ import { LoadingPulse } from './components/LoadingPulse';
 import { loadReleases, saveReleaseSettings, loadBuildDetails, artifactDownload, type ReleaseOverview, type ReleaseConfiguration, type ReleaseBuild, type BuildSettings, type BuildDetails } from './managed-releases';
 import { failedReadOutcome, userMessage } from "./api-errors.mjs";
 import { toast } from './components/ui/sonner';
+import { releasesBuildDetailKey, releasesBuildsKey } from './workspace-query-keys.mjs';
 
 const stateLabel = { queued: 'Queued', running: 'Building', succeeded: 'Build passed', failed: 'Build failed', superseded: 'Superseded' };
 const stateTone: Record<ReleaseBuild['state'], StatusTone> = { queued: 'waiting', running: 'waiting', succeeded: 'done', failed: 'attention', superseded: 'ended' };
-function BuildStatus({ state }: { state: ReleaseBuild['state'] }) { return <StatusPill tone={stateTone[state]}>{stateLabel[state]}</StatusPill>; }
+/** `fresh`: the last re-read answered, so a running build's status moves. */
+function BuildStatus({ state, fresh }: { state: ReleaseBuild['state']; fresh: boolean }) { return <StatusPill tone={stateTone[state]} working={fresh && state === 'running'}>{stateLabel[state]}</StatusPill>; }
 function buildTitle(build: ReleaseBuild) {
   return build.change?.title?.trim() || `Build ${build.id.slice(0, 12)}`;
 }
@@ -72,11 +77,33 @@ function editable(config: ReleaseConfiguration | null, canCreate = false): Build
   } : null;
 }
 
+function hasActiveBuilds(overview: ReleaseOverview | undefined): boolean {
+  return !!overview?.builds?.some(build => build.state === 'queued' || build.state === 'running');
+}
+
+function hasActiveBuildDetail(detail: BuildDetails | undefined): boolean {
+  if (!detail) return false;
+  if (detail.build.state === 'queued' || detail.build.state === 'running') return true;
+  if (detail.actions?.some(action => action.state === 'queued' || action.state === 'running')) return true;
+  if (detail.publications?.some(pub => pub.state === 'queued' || pub.state === 'running')) return true;
+  return false;
+}
+
 export function ReleaseBuilds({ orgId, projectId, selected = null, repository = null, active = true }: { orgId: string; projectId: string; selected?: string | null; repository?: string | null; active?: boolean }) {
-  const [data, setData] = useState<ReleaseOverview | null>(null);
+  const { session } = useAuth();
+  const userId = session.user.id;
+  const queryClient = useQueryClient();
+  const storedRepository = !repository && !selected ? (remembered(projectId).repository ?? null) : null;
+  const cachedStoredOverview = storedRepository
+    ? queryClient.getQueryData<ReleaseOverview>(releasesBuildsKey(orgId, projectId, userId, storedRepository))
+    : undefined;
+  const effectiveRepository = repository ?? (cachedStoredOverview?.repositories?.some(item => item.repositoryId === storedRepository) ? storedRepository : null);
+
+  const buildsKey = useMemo(() => releasesBuildsKey(orgId, projectId, userId, effectiveRepository), [orgId, projectId, userId, effectiveRepository]);
+  const detailKey = useMemo(() => releasesBuildDetailKey(orgId, projectId, userId, effectiveRepository, selected), [orgId, projectId, userId, effectiveRepository, selected]);
+
   const [form, setForm] = useState<BuildSettings | null>(null);
   const [checks, setChecks] = useState('');
-  const [details, setDetails] = useState<Record<string, BuildDetails>>({});
   const [loadError, setLoadError] = useState('');
   const [saveError, setSaveError] = useState('');
   const saveErrorId = useId();
@@ -86,75 +113,145 @@ export function ReleaseBuilds({ orgId, projectId, selected = null, repository = 
   const [statuses, setStatuses] = useState<string[]>(() => remembered(projectId).statuses ?? []);
   const alive = useRef(true);
   const dirtyState = useRef(false);
-  const pending = useRef(false);
-  const generation = useRef(0);
-  const refreshed = useRef({ key: '', at: 0 });
   const saving = useRef(false);
-  // A ref, because the poll closure outlives this render.
-  const shown = useRef({ data, details });
-  shown.current = { data, details };
-  function accept(value: ReleaseOverview, replaceForm = true) {
-    const next = value.configurationEditable === false ? null : editable(value.available ? value.configuration : null, value.available && !!value.source);
-    setData(value); if (replaceForm || value.configurationEditable === false) { setForm(next); setChecks(next?.requiredChecks.join(', ') ?? ''); }
-  }
+  const startedRead = useRef(false);
+  const formRepo = useRef<string | null>(null);
+
   useEffect(() => {
     alive.current = true;
     return () => { alive.current = false; };
   }, []);
-  async function refresh(started: boolean, signal?: AbortSignal) {
-    if (pending.current || saving.current) return;
-    pending.current = true;
-    const current = generation.current;
-    try {
-      if (selected) {
-        const detail = await loadBuildDetails(orgId, projectId, selected, signal, repository);
-        if (signal?.aborted || !alive.current || current !== generation.current) return;
-        setDetails({ [selected]: detail });
-      } else {
-        const value = await loadReleases(orgId, projectId, signal, repository);
-        if (signal?.aborted || !alive.current || current !== generation.current) return;
-        accept(value, !dirtyState.current);
+
+  const buildsQuery = useQuery<ReleaseOverview | null>({
+    queryKey: buildsKey,
+    enabled: active && !selected,
+    staleTime: 60_000,
+    retry: false,
+    refetchOnWindowFocus: 'always',
+    refetchInterval: active && !selected ? query => (typeof document !== 'undefined' && document.hidden ? false : hasActiveBuilds(query.state.data ?? undefined) ? 5000 : false) : false,
+    placeholderData: (previousData, previousQuery) => {
+      const prevKey = previousQuery?.queryKey;
+      if (
+        Array.isArray(prevKey) &&
+        prevKey[0] === 'releases' &&
+        prevKey[1] === 'builds' &&
+        prevKey[2] === (orgId || '') &&
+        prevKey[3] === (projectId || '') &&
+        prevKey[4] === (userId || '')
+      ) {
+        return previousData;
       }
-      refreshed.current = { key: `${repository ?? ''}:${selected ?? ''}`, at: Date.now() };
-      setLoadError('');
-    } catch (failure) {
-      if (!signal?.aborted && alive.current && current === generation.current) {
-        const outcome = failedReadOutcome(failure, { shown: !!(selected ? shown.current.details[selected] : shown.current.data), started });
-        if (outcome === 'refused') { setData(null); setDetails({}); setForm(null); setChecks(''); setLoadError(userMessage(failure)); }
-        else if (outcome === 'in-place') setLoadError(userMessage(failure));
-        else if (outcome === 'toast') toast.error(userMessage(failure), { id: 'builds:load' });
+      return undefined;
+    },
+    queryFn: async ({ signal }) => {
+      const started = startedRead.current;
+      startedRead.current = false;
+      try {
+        const value = await loadReleases(orgId, projectId, signal, effectiveRepository);
+        if (!alive.current || signal.aborted) return value;
+        setLoadError('');
+        return value;
+      } catch (failure) {
+        if (!signal.aborted && alive.current) {
+          const shown = queryClient.getQueryData(buildsKey) != null;
+          const outcome = failedReadOutcome(failure, { shown, started });
+          if (outcome === 'refused') {
+            queryClient.setQueryData(buildsKey, null);
+            setForm(null);
+            setChecks('');
+            setLoadError(userMessage(failure));
+          } else if (outcome === 'in-place') {
+            setLoadError(userMessage(failure));
+          } else if (outcome === 'toast') {
+            toast.error(userMessage(failure), { id: 'builds:load' });
+          }
+        }
+        throw failure;
       }
-    } finally {
-      if (current === generation.current) pending.current = false;
-    }
-  }
+    },
+  });
+
+  const detailQuery = useQuery<BuildDetails | null>({
+    queryKey: detailKey,
+    enabled: active && !!selected,
+    staleTime: 60_000,
+    retry: false,
+    refetchOnWindowFocus: 'always',
+    refetchInterval: active && !!selected ? query => (typeof document !== 'undefined' && document.hidden ? false : hasActiveBuildDetail(query.state.data ?? undefined) ? 5000 : false) : false,
+    queryFn: async ({ signal }) => {
+      const started = startedRead.current;
+      startedRead.current = false;
+      try {
+        const value = await loadBuildDetails(orgId, projectId, selected!, signal, effectiveRepository);
+        if (!alive.current || signal.aborted) return value;
+        setLoadError('');
+        return value;
+      } catch (failure) {
+        if (!signal.aborted && alive.current) {
+          const shown = queryClient.getQueryData(detailKey) != null;
+          const outcome = failedReadOutcome(failure, { shown, started });
+          if (outcome === 'refused') {
+            queryClient.setQueryData(detailKey, null);
+            setLoadError(userMessage(failure));
+          } else if (outcome === 'in-place') {
+            setLoadError(userMessage(failure));
+          } else if (outcome === 'toast') {
+            toast.error(userMessage(failure), { id: 'builds:load' });
+          }
+        }
+        throw failure;
+      }
+    },
+  });
+
+  const data = buildsQuery.data ?? null;
   const configuration = data?.configuration;
   const dirty = !!(form && (!configuration ? form.mode !== 'disabled' : (form.mode !== configuration.mode || form.recipe !== configuration.recipe || (form.publicationMethod ?? 'destination') !== (configuration.publicationMethod ?? 'destination') || form.platform !== configuration.platform || (form.environment ?? '') !== (configuration.environment ?? '') || (form.mode !== 'disabled' && data?.variablesChanged) || JSON.stringify(checks.split(',').map(value => value.trim()).filter(Boolean)) !== JSON.stringify(configuration.requiredChecks))));
   dirtyState.current = dirty;
+
+  useEffect(() => {
+    if (!data || buildsQuery.isPlaceholderData || saving.current) return;
+    const repoKey = effectiveRepository ?? '';
+    const repoChanged = formRepo.current !== repoKey;
+    const next = data.configurationEditable === false ? null : editable(data.available ? data.configuration : null, data.available && !!data.source);
+    if (repoChanged || !dirtyState.current || data.configurationEditable === false) {
+      formRepo.current = repoKey;
+      setForm(next);
+      setChecks(next?.requiredChecks.join(', ') ?? '');
+    }
+  }, [data, buildsQuery.isPlaceholderData, effectiveRepository]);
+
+  function retryLoad() {
+    startedRead.current = true;
+    if (selected) void detailQuery.refetch();
+    else void buildsQuery.refetch();
+  }
+
   useEffect(() => {
     if (!active) return;
-    const controller = new AbortController();
-    const poll = () => { if (!document.hidden) void refresh(false, controller.signal); };
-    if (refreshed.current.key !== `${repository ?? ''}:${selected ?? ''}` || Date.now() - refreshed.current.at >= 5000) poll();
-    const timer = window.setInterval(poll, 5000);
-    document.addEventListener('visibilitychange', poll);
-    return () => {
-      generation.current++;
-      pending.current = false;
-      controller.abort();
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', poll);
+    const onVisibility = () => {
+      if (document.hidden || saving.current) return;
+      if (selected) void detailQuery.refetch();
+      else void buildsQuery.refetch();
     };
-  }, [orgId, projectId, active, selected, repository]);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [active, selected, buildsQuery.refetch, detailQuery.refetch]);
+
   async function save() {
     if (!form || busy || !dirty) return;
-    generation.current++;
-    pending.current = false;
     saving.current = true;
     setBusy(true); setSaveError('');
+    await queryClient.cancelQueries({ queryKey: buildsKey });
     try {
-      const configuration = await saveReleaseSettings(orgId, projectId, { ...form, requiredChecks: checks.split(',').map(value => value.trim()).filter(Boolean) }, repository);
-      if (alive.current) { setData(current => current && { ...current, configuration, variablesChanged: false }); setForm(editable(configuration)); setChecks(configuration.requiredChecks.join(', ')); toast.success('Release settings saved.', { id: 'builds:settings' }); }
+      const configuration = await saveReleaseSettings(orgId, projectId, { ...form, requiredChecks: checks.split(',').map(value => value.trim()).filter(Boolean) }, effectiveRepository);
+      if (alive.current) {
+        queryClient.setQueryData<ReleaseOverview | null>(buildsKey, current => current ? { ...current, configuration, variablesChanged: false } : current);
+        void queryClient.invalidateQueries({ queryKey: buildsKey, refetchType: 'none' });
+        setForm(editable(configuration));
+        setChecks(configuration.requiredChecks.join(', '));
+        toast.success('Release settings saved.', { id: 'builds:settings' });
+      }
     } catch (failure) { if (alive.current) setSaveError(userMessage(failure)); }
     finally { saving.current = false; if (alive.current) setBusy(false); }
   }
@@ -166,10 +263,12 @@ export function ReleaseBuilds({ orgId, projectId, selected = null, repository = 
   }, [projectId, repository, selected, data, active]);
   const builds = (data?.builds ?? []).filter(build => (!statuses.length || statuses.includes(build.state))
     && [build.id, build.source.commit_sha, build.source.branch_ref, stateLabel[build.state], build.change?.title ?? '', build.change?.author ?? '', ...(build.change?.files ?? []), build.configuration?.recipe ?? ''].some(value => value.toLowerCase().includes(query.trim().toLowerCase())));
+  // The remembered repository is opened by the effect above, so the page doesn't ask for one meanwhile.
+  const restoring = !!data?.repositories?.some(item => item.repositoryId === storedRepository);
   const close = () => { setSaveError(''); setSettingsOpen(false); navigateReleases(projectId, { build: null }); };
-  const detail = selected ? details[selected] : null;
+  const detail = selected ? (detailQuery.data ?? null) : null;
   return <section className="grid min-w-0 gap-4 [&>*]:min-w-0" aria-label="Builds" aria-busy={busy}>
-    {loadError && <ReleaseNotice action={<Button variant="outline" size="sm" disabled={busy} onClick={() => void refresh(true)}>Try again</Button>}>{loadError}</ReleaseNotice>}
+    {loadError && <ReleaseNotice action={<Button variant="outline" size="sm" disabled={busy} onClick={retryLoad}>Try again</Button>}>{loadError}</ReleaseNotice>}
     {settingsOpen ? <>
       <DetailHeader actions={<Button variant="ghost" size="icon-sm" aria-label="Close build settings" onClick={close}><X /></Button>}><DetailTitle>Build settings</DetailTitle></DetailHeader>
     <BuildConnection org={orgId} project={projectId} />
@@ -190,18 +289,18 @@ export function ReleaseBuilds({ orgId, projectId, selected = null, repository = 
       <SettingsActions><Button type="submit" size="sm" disabled={busy || !dirty}>Save settings</Button>{dirty && <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => { setForm(editable(data?.configuration ?? null, !!data?.source)); setChecks(data?.configuration?.requiredChecks.join(', ') ?? 'test'); }}>Discard changes</Button>}</SettingsActions>
     </form>}
     </> : selected ? <>
-      <DetailHeader actions={<>{detail && <BuildStatus state={detail.build.state} />}<Button variant="ghost" size="icon-sm" aria-label="Close build details" onClick={close}><X /></Button></>}>
+      <DetailHeader actions={<>{detail && <BuildStatus state={detail.build.state} fresh={!detailQuery.isError} />}<Button variant="ghost" size="icon-sm" aria-label="Close build details" onClick={close}><X /></Button></>}>
         <DetailTitle>{detail ? buildTitle(detail.build) : 'Build details'}</DetailTitle>
         <MetaLine><CommitId sha={selected} length={12} />{detail && <span>{detail.build.source.branch_ref.replace('refs/heads/', '')}</span>}{detail && buildFacts(detail.build) && <span>{buildFacts(detail.build)}</span>}{detail?.build.change?.author && <span>{detail.build.change.author}</span>}{detail && <BuildTimes build={detail.build} finishedAt={detail.result?.completed_at} />}</MetaLine>
       </DetailHeader>
-      {detail ? <BuildResult detail={detail} orgId={orgId} projectId={projectId} repository={repository} /> : !loadError && <LoadingPulse label="Loading build…" />}
+      {detail ? <BuildResult detail={detail} orgId={orgId} projectId={projectId} repository={repository} fresh={!detailQuery.isError} /> : !loadError && <LoadingPulse label="Loading build…" />}
     </> : <>
       <ListToolbar search={<SearchInput label="Search builds" value={query} onChange={setQuery} />} filters={[
         { ariaLabel: 'Filter build status', singularLabel: 'Status', pluralLabel: 'Statuses', values: statuses, onChange: setStatuses, options: Object.entries(stateLabel).map(([value, label]) => ({ value, label })) },
       ]} pickers={(data?.repositories?.length ?? 0) > 1 ? [{
         ariaLabel: 'Repository', value: repository ?? '',
         onChange: id => {
-          setData(null); setForm(null); setDetails({}); setSettingsOpen(false);
+          setSettingsOpen(false);
           remember(projectId, { repository: id || null });
           navigateReleases(projectId, { view: 'builds', build: null, repository: id || null });
         },
@@ -209,12 +308,13 @@ export function ReleaseBuilds({ orgId, projectId, selected = null, repository = 
       }] : undefined} actions={data?.available && <Button variant="outline" size="sm" onClick={() => setSettingsOpen(true)}>Build settings</Button>} />
       {!data && !loadError && <LoadingPulse label="Loading builds…" />}
       {data && !data.available && (repository || (data.repositories?.length ?? 0) <= 1) && <EmptyList message="Releases aren’t configured for this project." />}
+      {data && !data.available && !repository && !restoring && (data.repositories?.length ?? 0) > 1 && <EmptyList message="Select a repository to see its builds." />}
       {data?.available && !data.configuration && !data.source && <EmptyList message="Select a source repository to set up releases." action={{ label: 'Open Source', onClick: () => { window.location.hash = `settings/projects/${encodeURIComponent(projectId)}/source`; } }} />}
       {data?.available && data.source && <p className="text-sm text-muted-foreground wrap-anywhere">{data.source.name} · {data.source.branch}</p>}
       {data?.configurationEditable !== false && data?.variablesChanged && <p role="status" className="text-sm">Build settings have changed. Open Build settings to apply them.</p>}
       {data?.available && data.configuration && !form && <p className="text-sm text-muted-foreground">Build settings are managed by this installation.</p>}
-      {!!builds.length && <BuildTable builds={builds} onOpen={build => navigateReleases(projectId, { build })} />}
-      {data?.available && (data.configuration || data.source) && builds.length === 0 && <EmptyList message={(data.builds?.length ?? 0) > 0 ? 'No builds match your filters.' : configuration?.mode === 'disabled' ? 'Builds are off.' : 'No builds yet.'} />}
+      {!!builds.length && <BuildTable builds={builds} fresh={!buildsQuery.isError} onOpen={build => navigateReleases(projectId, { build })} />}
+      {data?.available && (data.configuration || data.source) && builds.length === 0 && <EmptyList message={(data.builds?.length ?? 0) > 0 ? 'No matching builds.' : configuration?.mode === 'disabled' ? 'Builds are off.' : 'No builds yet.'} />}
     </>}
   </section>;
 }
@@ -225,13 +325,14 @@ function BuildSection({ label, title, children }: { label: string; title: string
 }
 const fileLink = 'underline decoration-border underline-offset-4 hover:decoration-current';
 
-function BuildResult({ detail, orgId, projectId, repository }: { detail: BuildDetails; orgId: string; projectId: string; repository: string | null }) {
+function BuildResult({ detail, orgId, projectId, repository, fresh }: { detail: BuildDetails; orgId: string; projectId: string; repository: string | null; fresh: boolean }) {
   const result = detail.result?.outcome;
   const inputs = [
     ...Object.entries(detail.build.configuration?.source_inputs ?? {}).map(([name, revision]) => `${name}${revision.commit_sha ? ` ${revision.commit_sha.slice(0, 7)}` : ''}`),
     ...Object.values(detail.build.configuration?.artifact_inputs ?? {}).flatMap(input => (input.artifacts ?? []).map(artifact => artifact.name)),
   ];
-  const download = (sha256: string) => artifactDownload(orgId, projectId, detail.build.id, sha256, repository);
+  const download = (file: { sha384: string } | { sha256: string }) =>
+    artifactDownload(orgId, projectId, detail.build.id, 'sha384' in file ? file.sha384 : file.sha256, repository);
   return <div className="grid min-w-0 gap-6 [&>*]:min-w-0">
     {buildTarget(detail.build.id) && <EvidenceSection key={detail.build.id} orgId={orgId} projectId={projectId} target={buildTarget(detail.build.id)!} of="build" />}
     {result?.code && <p role="status" className="m-0 text-sm text-destructive">Failure: {result.code}</p>}
@@ -241,12 +342,12 @@ function BuildResult({ detail, orgId, projectId, repository }: { detail: BuildDe
     {!!inputs.length && <BuildSection label="Build inputs" title="Inputs">{inputs.map(input => <p className="wrap-anywhere" key={input}>{input}</p>)}</BuildSection>}
     <BuildSection label="Build source" title="Source"><code className="font-mono text-xs wrap-anywhere">{detail.build.source.commit_sha}</code></BuildSection>
     {!!result?.artifacts?.length && <BuildSection label="Build artifacts" title="Artifacts">{result.artifacts.map(artifact => <p className="wrap-anywhere" key={artifact.name}>
-      <a className={fileLink} href={download(artifact.sha256)} download={artifact.name.split('/').pop()}>{artifact.name}</a><span className="text-muted-foreground"> · {artifact.size.toLocaleString()} {artifact.size === 1 ? 'byte' : 'bytes'}</span></p>)}</BuildSection>}
-    {!!detail.result?.logs?.length && <BuildSection label="Build logs" title="Logs">{detail.result.logs.map(log => <p className="wrap-anywhere" key={log.sha256}>
-      <a className={fileLink} href={download(log.sha256)} download={log.name.split('/').pop()}>{log.name}</a></p>)}</BuildSection>}
+      <a className={fileLink} href={download(artifact)} download={artifact.name.split('/').pop()}>{artifact.name}</a><span className="text-muted-foreground"> · {artifact.size.toLocaleString()} {artifact.size === 1 ? 'byte' : 'bytes'}</span></p>)}</BuildSection>}
+    {!!detail.result?.logs?.length && <BuildSection label="Build logs" title="Logs">{detail.result.logs.map(log => <p className="wrap-anywhere" key={download(log)}>
+      <a className={fileLink} href={download(log)} download={log.name.split('/').pop()}>{log.name}</a></p>)}</BuildSection>}
     {!!(detail.actions?.length || detail.publications.length) && <BuildSection label="Publication and deployment" title="Publication and deployment">
-      {detail.actions?.map(action => <p key={action.id}>{action.phase === 'publication' ? 'Publication' : 'Deployment'} {action.state} · attempt {action.attempt}{action.failure_code ? ` · ${action.failure_code.replaceAll('_', ' ')}` : ''}{action.logs?.map(log => <span key={log.sha256}> · <a className={fileLink} href={download(log.sha256)} download={log.name.split('/').pop()}>{log.name}</a></span>)}</p>)}
-      {detail.publications.map(publication => <p key={publication.id}>Publication {publication.state}{publication.failure_code ? ` · ${publication.failure_code.replaceAll('_', ' ')}` : ''}</p>)}
+      {detail.actions?.map(action => <p key={action.id}><Shimmer active={fresh && action.state === 'running'}>{action.phase === 'publication' ? 'Publication' : 'Deployment'} {action.state}</Shimmer> · attempt {action.attempt}{action.failure_code ? ` · ${action.failure_code.replaceAll('_', ' ')}` : ''}{action.logs?.map(log => <span key={download(log)}> · <a className={fileLink} href={download(log)} download={log.name.split('/').pop()}>{log.name}</a></span>)}</p>)}
+      {detail.publications.map(publication => <p key={publication.id}><Shimmer active={fresh && publication.state === 'running'}>Publication {publication.state}</Shimmer>{publication.failure_code ? ` · ${publication.failure_code.replaceAll('_', ' ')}` : ''}</p>)}
     </BuildSection>}
   </div>;
 }
@@ -254,7 +355,7 @@ function BuildResult({ detail, orgId, projectId, repository }: { detail: BuildDe
 /** The build history as a table: Build, Status, Time, Branch, Commit and User. Below the md width each row stacks,
  * the build's title and files first, then its state, time and branch, so the page never scrolls sideways. The
  * `release-table` and `release-when` classes are test hooks. */
-function BuildTable({ builds, onOpen }: { builds: ReleaseBuild[]; onOpen: (id: string) => void }) {
+function BuildTable({ builds, onOpen, fresh }: { builds: ReleaseBuild[]; onOpen: (id: string) => void; fresh: boolean }) {
   return <div className="-mx-2"><Table aria-label="Build history" surface="plain" className="release-table table-fixed @max-4xl/table:block">
     <TableHeader className="@max-4xl/table:hidden"><TableRow>
       <TableHead>Build</TableHead><TableHead className="w-32">Status</TableHead><TableHead className="w-36">Time</TableHead><TableHead className="w-40">Branch</TableHead><TableHead className="w-28">Commit</TableHead><TableHead className="w-32">User</TableHead>
@@ -269,7 +370,7 @@ function BuildTable({ builds, onOpen }: { builds: ReleaseBuild[]; onOpen: (id: s
           </button>
           {!!files.length && <div className="list-row-subtitle mt-0.5 truncate text-xs text-muted-foreground" title={files.join(', ')}>{files.slice(0, 2).join(', ')}{files.length > 2 ? ` · ${files.length - 2} more` : ''}</div>}
         </TableCell>
-        <TableCell className="py-2.5 align-top @max-4xl/table:p-0"><BuildStatus state={build.state} /></TableCell>
+        <TableCell className="py-2.5 align-top @max-4xl/table:p-0"><BuildStatus state={build.state} fresh={fresh} /></TableCell>
         <TableCell className="py-2.5 align-top text-xs text-muted-foreground @max-4xl/table:p-0"><BuildTimes build={build} /></TableCell>
         <TableCell className="truncate py-2.5 align-top text-xs @max-4xl/table:min-w-0 @max-4xl/table:p-0 @max-4xl/table:text-muted-foreground" title={build.source.branch_ref}>{build.source.branch_ref.replace('refs/heads/', '')}</TableCell>
         <TableCell className="py-2.5 align-top @max-4xl/table:hidden"><CommitId sha={build.source.commit_sha} length={12} /></TableCell>

@@ -29,7 +29,8 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 /// The edge, the same image distribution pins for its web server.
@@ -273,7 +274,9 @@ fn package(tracks: &serde_json::Value) -> Result<Package> {
     let (Some(uri), Some(sha256)) = (artifact["uri"].as_str(), artifact["sha256"].as_str()) else {
         bail!("distribution/tracks.json names no Our Git package for {target}");
     };
-    // https://github.com/<owner>/<repository>/releases/download/<tag>/<name>
+    // https://github.com/<owner>/<repository>/releases/download/<tag>/<name>, or the same
+    // release's file at https://dl.tryhamster.dev/releases/<tag>/<name>, where the tracks now
+    // point. Both are one release of RELEASES: it is downloaded from there by tag and name.
     let mut parts = uri.rsplit('/');
     let (Some(name), Some(tag)) = (parts.next(), parts.next()) else {
         bail!("the Our Git package address is not a release download");
@@ -285,7 +288,11 @@ fn package(tracks: &serde_json::Value) -> Result<Package> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
     };
-    if !uri.starts_with(&format!("https://github.com/{RELEASES}/releases/download/"))
+    let release = [
+        format!("https://github.com/{RELEASES}/releases/download/{tag}/{name}"),
+        format!("https://{DOWNLOADS}/releases/{tag}/{name}"),
+    ];
+    if !release.iter().any(|address| address == uri)
         || !plain(tag)
         || !plain(name)
         || sha256.len() != 64
@@ -302,6 +309,8 @@ fn package(tracks: &serde_json::Value) -> Result<Package> {
 
 /// The private repository whose releases hold the package.
 const RELEASES: &str = "gethamster/system";
+/// The public download host that serves the same releases' files.
+const DOWNLOADS: &str = "dl.tryhamster.dev";
 
 /// Install the pinned package once per digest and return the program Studio starts.
 fn install(layout: &Layout, directory: &Path) -> Result<PathBuf> {
@@ -348,19 +357,42 @@ fn install(layout: &Layout, directory: &Path) -> Result<PathBuf> {
         fs::rename(&unpacked, &home)?;
         fs::remove_dir_all(&download)?;
     }
-    // The package carries the GNU tools the Git service needs. They go on its PATH
-    // only, so Studio keeps its own.
     let program = directory.join("walgit");
     let bin = home.join("bin");
+    // A package can include GNU sort built for a newer macOS than WALGIT.
+    // Only the Git child sees the substitute. Leave the verified package intact.
+    let tools = if runs_gnu_sort(&bin.join("sort")) {
+        String::new()
+    } else {
+        if !runs_gnu_sort(Path::new("gsort")) {
+            bail!(
+                "The bundled sort cannot run on this Mac. Install GNU coreutils with `brew install coreutils` and restart the stack."
+            );
+        }
+        let tools = directory.join("gnu-sort");
+        private_dir(&tools)?;
+        let sort = tools.join("sort");
+        private_file(&sort, b"#!/bin/sh\nexec gsort \"$@\"\n")?;
+        fs::set_permissions(&sort, fs::Permissions::from_mode(0o700))?;
+        format!("{}:", tools.display())
+    };
     fs::write(
         &program,
         format!(
-            "#!/bin/sh\nPATH='{0}':\"$PATH\" exec '{0}/walgit' \"$@\"\n",
+            "#!/bin/sh\nPATH='{tools}{0}':\"$PATH\" exec '{0}/walgit' \"$@\"\n",
             bin.display()
         ),
     )?;
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
     Ok(program)
+}
+
+fn runs_gnu_sort(program: &Path) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .env("LC_ALL", "C")
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"sort (GNU coreutils)"))
 }
 
 /// Studio uses a Git service that already answers on its address. Remove what could
@@ -477,23 +509,100 @@ fn run_edge(address: Ipv4Addr, config: &Path) -> Result<()> {
     )
 }
 
+/// How long the edge may take to come up on an address that is not the last one. The
+/// image is already pulled and the container created when this wait starts, so it only
+/// covers nginx starting: well under a second normally, a few seconds on a Docker VM that
+/// is cold or under load (the Mac had a load of 30 on 18 Dec). 5 s would cut that close;
+/// 15 s keeps a slow start from skipping a good address, and four skipped bridges still
+/// cost less than the single 90 s wait that used to end Our Git.
+const CANDIDATE_WAIT: Duration = Duration::from_secs(15);
+
+/// What publishing the edge on one candidate address found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    /// The edge never answered on the address (a bridge whose address cannot be bound).
+    NotUp,
+    /// The edge answered on the host, but no container reaches it there.
+    NotReached,
+    Reached,
+}
+
 /// Publishes the edge on the first candidate that a container reaches, and returns it.
-/// A candidate no container reaches (a bridge of another VM tool) is skipped; the last
-/// one, the LAN address, is used as before when none answers.
 fn publish_edge(candidates: &[Ipv4Addr], config: &Path) -> Result<Ipv4Addr> {
-    for (index, address) in candidates.iter().enumerate() {
-        run_edge(*address, config)?;
+    choose(candidates, |address, last| {
+        run_edge(address, config)?;
         // The Git service itself starts with Studio; only the edge is up now.
-        wait("Our Git edge", || {
-            let target = SocketAddr::new(IpAddr::V4(*address), ports().our_git);
+        let up = || {
+            let target = SocketAddr::new(IpAddr::V4(address), ports().our_git);
             TcpStream::connect_timeout(&target, Duration::from_millis(500)).is_ok()
-        })?;
-        if index + 1 == candidates.len() || reached_from_a_container(*address) {
-            return Ok(*address);
+        };
+        if last {
+            wait("Our Git edge", up)?;
+            return Ok(Probe::Reached);
         }
-        eprintln!("[dev] Containers do not reach {address}; trying the next address for Our Git");
+        if !comes_up(CANDIDATE_WAIT, up) {
+            return Ok(Probe::NotUp);
+        }
+        Ok(if reached_from_a_container(address) {
+            Probe::Reached
+        } else {
+            Probe::NotReached
+        })
+    })
+}
+
+/// Tries the candidates in order and takes the first one a container reaches. A candidate
+/// the edge does not start or come up on, or that no container reaches (a bridge of another
+/// VM tool), is skipped. The last one, the LAN address, is used as before when none answers,
+/// and an error there still ends Our Git. Slot 3, 18 Dec 2026: the second of five bridges
+/// never came up, and giving up there left every sandbox without Git although later
+/// addresses were never tried. One edge container serves every try: `run_edge` recreates
+/// it on the next address, so a skipped address leaves nothing behind.
+fn choose(
+    candidates: &[Ipv4Addr],
+    mut probe: impl FnMut(Ipv4Addr, bool) -> Result<Probe>,
+) -> Result<Ipv4Addr> {
+    for (index, &address) in candidates.iter().enumerate() {
+        let last = index + 1 == candidates.len();
+        let started = Instant::now();
+        let probed = probe(address, last);
+        let took = started.elapsed().as_secs_f64();
+        match probed {
+            Ok(Probe::Reached) => {
+                eprintln!("[dev] Our Git is published on {address} (after {took:.1}s there)");
+                return Ok(address);
+            }
+            Ok(Probe::NotReached) if last => {
+                eprintln!("[dev] Our Git is published on {address}, the last address");
+                return Ok(address);
+            }
+            Err(error) if last => return Err(error),
+            Ok(Probe::NotReached) => eprintln!(
+                "[dev] Containers do not reach {address} ({took:.1}s); trying the next address for Our Git"
+            ),
+            Ok(Probe::NotUp) => eprintln!(
+                "[dev] The Our Git edge did not come up on {address} within {took:.1}s; trying the next address"
+            ),
+            Err(error) => eprintln!(
+                "[dev] The Our Git edge could not start on {address} ({took:.1}s): {error:#}; trying the next address"
+            ),
+        }
     }
     bail!("no address for Our Git")
+}
+
+/// Whether `up` holds within `limit`, checked every half second.
+fn comes_up(limit: Duration, mut up: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        if up() {
+            return true;
+        }
+        if started.elapsed() >= limit {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// Whether a container reaches the edge at `address`: the edge asks itself through the
@@ -620,6 +729,78 @@ bridgeX: flags=8863<UP> mtu 1500
     }
 
     #[test]
+    fn an_address_the_edge_does_not_come_up_on_is_skipped_like_an_unreached_one() {
+        let ips: Vec<Ipv4Addr> = [
+            "192.168.139.3",
+            "192.168.215.0",
+            "192.168.107.0",
+            "192.168.1.14",
+        ]
+        .iter()
+        .map(|ip| ip.parse().unwrap())
+        .collect();
+        let run = |results: &[Probe]| {
+            let mut tried = Vec::new();
+            let chosen = choose(&ips, |address, last| {
+                tried.push((address, last));
+                Ok(results[tried.len() - 1])
+            });
+            (chosen.ok(), tried)
+        };
+        // Slot 3, 18 Dec: the first bridge is not reached and the second never comes up;
+        // the third is still tried and taken.
+        let (chosen, tried) = run(&[Probe::NotReached, Probe::NotUp, Probe::Reached]);
+        assert_eq!(chosen, Some(ips[2]));
+        assert_eq!(tried, [(ips[0], false), (ips[1], false), (ips[2], false)]);
+        // The first address a container reaches is taken at once.
+        let (chosen, tried) = run(&[Probe::Reached]);
+        assert_eq!((chosen, tried.len()), (Some(ips[0]), 1));
+        // When no bridge serves, the LAN address is used as before, and only it is last.
+        let (chosen, tried) = run(&[
+            Probe::NotUp,
+            Probe::NotUp,
+            Probe::NotReached,
+            Probe::NotReached,
+        ]);
+        assert_eq!(chosen, Some(ips[3]));
+        assert_eq!(tried.iter().filter(|(_, last)| *last).count(), 1);
+        assert_eq!(tried.last(), Some(&(ips[3], true)));
+        // An edge that cannot even start on an address is skipped the same way.
+        let mut tried = 0;
+        let chosen = choose(&ips, |address, _| {
+            tried += 1;
+            if address == ips[0] {
+                bail!("port already allocated")
+            }
+            Ok(Probe::Reached)
+        });
+        assert_eq!((chosen.ok(), tried), (Some(ips[1]), 2));
+        // A failure on the last address still stops Our Git, as it did.
+        let mut calls = 0;
+        let failed = choose(&ips, |_, last| {
+            calls += 1;
+            if last {
+                bail!("edge did not start")
+            } else {
+                Ok(Probe::NotUp)
+            }
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 4);
+        assert!(choose(&[], |_, _| Ok(Probe::Reached)).is_err());
+    }
+
+    #[test]
+    fn a_candidate_that_never_comes_up_gives_up_within_its_limit() {
+        let mut checks = 0;
+        assert!(comes_up(Duration::from_secs(5), || {
+            checks += 1;
+            checks == 2
+        }));
+        assert!(!comes_up(Duration::ZERO, || false));
+    }
+
+    #[test]
     fn only_an_http_answer_means_a_container_reached_the_edge() {
         for code in ["404", "401", "200\n"] {
             assert!(answered(code), "{code}");
@@ -667,9 +848,25 @@ bridgeX: flags=8863<UP> mtu 1500
                 (package.tag.as_str(), package.name.as_str()),
                 ("v1-tracks.1", "walgit-1.tar.gz")
             );
+            // The tracks now name the release's file on the download host.
+            let downloads = super::package(&tracks(
+                "https://dl.tryhamster.dev/releases/v0.1.14-tracks.1/system-native-local-darwin-arm64-walgit-10643b2e762a9659.tar.gz",
+            ))
+            .unwrap();
+            assert_eq!(
+                (downloads.tag.as_str(), downloads.name.as_str()),
+                (
+                    "v0.1.14-tracks.1",
+                    "system-native-local-darwin-arm64-walgit-10643b2e762a9659.tar.gz"
+                )
+            );
         }
         for uri in [
             "https://example.com/gethamster/system/releases/download/v1/walgit.tar.gz",
+            "https://dl.tryhamster.dev.example.com/releases/v1/walgit.tar.gz",
+            "https://dl.tryhamster.dev/other/v1/walgit.tar.gz",
+            "https://dl.tryhamster.dev/releases/x/v1/walgit.tar.gz",
+            "http://dl.tryhamster.dev/releases/v1/walgit.tar.gz",
             "https://github.com/gethamster/system/releases/download/--repo=x/walgit.tar.gz",
             "https://github.com/gethamster/system/releases/download/v1/",
         ] {

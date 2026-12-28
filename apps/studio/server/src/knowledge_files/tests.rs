@@ -95,6 +95,24 @@ fn derives_typed_links_backlinks_and_reports_dangling_targets() {
 }
 
 #[test]
+fn a_filter_on_a_word_the_project_does_not_use_says_so() {
+    let (.., graph) = corpus();
+    let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    assert_eq!(graph.unused_types(&[]), None);
+    assert_eq!(graph.unused_types(&words(&["decision", "bug"])), None);
+    assert_eq!(
+        graph.unused_types(&words(&["bug", "task"])).unwrap(),
+        "No document here has the type bug or task. In use: Decision, Feature."
+    );
+    assert_eq!(graph.unused_relations(&words(&["supersedes"])), None);
+    // A walk follows a relation only as written, so another case finds nothing either.
+    assert!(graph.unused_relations(&words(&["Supersedes"])).is_some());
+    let note = graph.unused_relations(&words(&["blocks"])).unwrap();
+    assert!(note.starts_with("No link here has the relation blocks. In use: "));
+    assert!(note.contains("constrained_by"), "{note}");
+}
+
+#[test]
 fn a_link_written_as_a_root_path_resolves_to_that_document() {
     let (thread, reference, feature, local) = (
         Uuid::new_v4(),
@@ -493,6 +511,30 @@ fn an_agent_proposal_cannot_plant_a_decision() {
         strip_decision(&base, planted.clone()).unwrap().content,
         planted.content,
         "an unchanged published file keeps its exact bytes"
+    );
+}
+
+#[test]
+fn a_zero_character_is_taken_out_at_publishing_but_not_from_an_unchanged_file() {
+    let written = File {
+        id: Uuid::new_v4(),
+        path: "notes/port.md".into(),
+        content: "---\ntype: note\ntitle: Port\n---\nA harbour\0master runs it.\n".into(),
+    };
+    assert_eq!(
+        strip_decision(&[], written.clone()).unwrap().content,
+        "---\ntype: note\ntitle: Port\n---\nA harbour master runs it.\n"
+    );
+    // One published before keeps its exact bytes: a decided record may not change on the way.
+    let base = vec![(
+        written.id,
+        written.path.clone(),
+        written.content.clone(),
+        object(),
+    )];
+    assert_eq!(
+        strip_decision(&base, written.clone()).unwrap().content,
+        written.content
     );
 }
 
@@ -1269,11 +1311,16 @@ fn the_receipt_links_each_changed_document_with_no_revision_pinned() {
         path: "notes/a.md".into(),
         content: "---\ntype: note\n---\nA\n".into(),
     };
-    let links = changed_links("https://studio.example", project, &[], &[file.clone()]);
+    let links = changed_links(
+        "https://studio.example",
+        project,
+        &[],
+        std::slice::from_ref(&file),
+    );
     assert_eq!(
         links[0]["studioUrl"],
         format!(
-            "https://studio.example/#knowledge&project={project}&doc={}",
+            "https://studio.example/projects/{project}/knowledge/{}",
             file.id
         )
     );
@@ -1550,8 +1597,9 @@ fn a_key_the_request_spells_out_needs_the_lessons_own_words() {
     assert!(lessons.contains(&keyed), "{lessons:?}");
 }
 
-/// Every lesson that clears the relevance bar is served, best match first, with no count
-/// cap: the strongest few with their text, the rest with a one-line hook (`full: false`).
+/// Session-start lessons are capped at [`MAX_SESSION_START_LESSONS`] (strongest
+/// [`FULL_LESSONS`] with full excerpts, the rest as one-line hooks), and additional matches
+/// are reported in `lessons_truncated` for runtime trigger hooks to deliver on demand.
 #[test]
 fn every_matching_lesson_is_served_the_strongest_in_full_the_rest_by_one_line() {
     let ids: Vec<Uuid> = (0..25).map(|_| Uuid::new_v4()).collect();
@@ -1583,8 +1631,11 @@ fn every_matching_lesson_is_served_the_strongest_in_full_the_rest_by_one_line() 
     let graph = graph::Graph::build(Uuid::new_v4(), files);
     let chosen = super::context::select_guidance(&graph, &[], "Invoice export times out");
     let lessons = &chosen.selected.lessons;
-    assert_eq!(lessons.len(), 25, "every match, no count cap");
-    assert_eq!(chosen.selected.lessons_truncated, 0);
+    assert_eq!(lessons.len(), super::selection::MAX_SESSION_START_LESSONS);
+    assert_eq!(
+        chosen.selected.lessons_truncated,
+        25 - super::selection::MAX_SESSION_START_LESSONS
+    );
     let served = super::context::lessons(&graph, lessons);
     for (at, lesson) in served.iter().enumerate() {
         let text = lesson["excerpt"].as_str().unwrap();
@@ -1597,6 +1648,57 @@ fn every_matching_lesson_is_served_the_strongest_in_full_the_rest_by_one_line() 
             assert!(!text.contains('\n'), "one line: {text}");
         }
     }
+}
+
+/// A broad topic key carried by many lessons (such as `delivery`) on a thread's seed
+/// document no longer floods session-start guidance with unrelated lessons when their own
+/// words do not match the request (decision 7fa5b838).
+#[test]
+fn broad_seed_key_requires_word_match_for_lessons() {
+    let scope = Uuid::new_v4();
+    let unrelated_ids: Vec<Uuid> = (0..6).map(|_| Uuid::new_v4()).collect();
+    let matching = Uuid::new_v4();
+    let mut files = vec![(
+        scope,
+        "scopes/s.md".into(),
+        concept(
+            "scope",
+            "Improve SQLite lock queue retry",
+            "  status: accepted\n  applies_to: [delivery]\n",
+        ),
+    )];
+    for (i, id) in unrelated_ids.iter().enumerate() {
+        files.push((
+            *id,
+            format!("lessons/docker-{i}.md"),
+            concept(
+                "lesson",
+                &format!("Kata symlink mount fails in docker image {i}"),
+                "  applies_to: [delivery]\n",
+            ),
+        ));
+    }
+    files.push((
+        matching,
+        "lessons/sqlite-lock.md".into(),
+        concept(
+            "lesson",
+            "SQLite lock queue returns database is locked under concurrent writes",
+            "  applies_to: [delivery]\n",
+        ),
+    ));
+    let graph = graph::Graph::build(Uuid::new_v4(), files);
+    let chosen = super::context::select_guidance(
+        &graph,
+        &[scope],
+        "Improve SQLite lock queue retry under concurrent writes",
+    );
+    let ids: Vec<Uuid> = chosen.selected.lessons.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        ids,
+        vec![matching],
+        "broad seed key must not flood unrelated lessons"
+    );
 }
 
 /// A decision binds by a key the work names itself, never by the key of a note seeded only
@@ -1798,7 +1900,10 @@ fn filtered_graph_matches_rebuilt_graph_and_never_leaks_restricted_docs() {
     let rv = rebuilt.vocabulary();
     assert_eq!(fv.entries.len(), rv.entries.len());
     assert!(!fv.entries.contains_key(&restricted_term));
-    assert!(fv.scan("SecretCodename CONFIDENTIAL_ALIAS_TOKEN").is_empty());
+    assert!(
+        fv.scan("SecretCodename CONFIDENTIAL_ALIAS_TOKEN")
+            .is_empty()
+    );
 }
 
 #[tokio::test]

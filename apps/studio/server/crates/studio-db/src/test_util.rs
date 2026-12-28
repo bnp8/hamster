@@ -26,6 +26,16 @@ impl TestSchema {
     /// Creates and migrates `<prefix>_<uuid>` on `TEST_DATABASE_URL`.
     pub async fn create(prefix: &str, max_connections: u32) -> anyhow::Result<Self> {
         let schema = Self::empty(prefix, max_connections).await?;
+        Self::migrated(schema).await
+    }
+
+    /// Creates and migrates an isolated schema on an explicit test server.
+    pub async fn create_at(prefix: &str, max_connections: u32, url: &str) -> anyhow::Result<Self> {
+        let schema = Self::empty_at(prefix, max_connections, url).await?;
+        Self::migrated(schema).await
+    }
+
+    async fn migrated(schema: Self) -> anyhow::Result<Self> {
         if let Err(error) = crate::migrate(&schema.pool).await {
             schema.drop().await?;
             return Err(error.into());
@@ -36,12 +46,17 @@ impl TestSchema {
     /// Creates an isolated empty schema for testing historical installations.
     pub async fn empty(prefix: &str, max_connections: u32) -> anyhow::Result<Self> {
         let url = std::env::var("TEST_DATABASE_URL").context("TEST_DATABASE_URL is not set")?;
-        let admin = PgPool::connect(&url).await?;
+        Self::empty_at(prefix, max_connections, &url).await
+    }
+
+    /// Creates an isolated schema on the explicitly supplied test server.
+    pub async fn empty_at(prefix: &str, max_connections: u32, url: &str) -> anyhow::Result<Self> {
+        let admin = PgPool::connect(url).await?;
         let name = format!("{prefix}_{}", Uuid::new_v4().simple());
         sqlx::query(&format!("CREATE SCHEMA {name}"))
             .execute(&admin)
             .await?;
-        let options = PgConnectOptions::from_str(&url)?.options([("search_path", name.as_str())]);
+        let options = PgConnectOptions::from_str(url)?.options([("search_path", name.as_str())]);
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .connect_with(options.clone())
@@ -103,4 +118,49 @@ where
     };
     let cleanup = schema.drop().await;
     result.and(cleanup)
+}
+
+/// The organization's access-rule revision and how many invalidations were written with it.
+/// An access change moves both by one; anything else leaves them.
+pub async fn access_rules(pool: &PgPool, org: Uuid) -> anyhow::Result<(i64, i64)> {
+    let rules = "SELECT auth_revision,(SELECT count(*) FROM authz_invalidation_outbox \
+        WHERE org_id=o.id) FROM organizations o WHERE id=$1";
+    Ok(sqlx::query_as(rules).bind(org).fetch_one(pool).await?)
+}
+
+/// Runs two futures that both take the transaction lock named `lock`, and lets them go only
+/// once both wait for it, so neither finishes before the other has begun.
+pub async fn released_together<A, B>(
+    pool: &PgPool,
+    lock: &str,
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+) -> anyhow::Result<(A, B)> {
+    let mut gate = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(lock)
+        .execute(&mut *gate)
+        .await?;
+    let release = async move {
+        for _ in 0..400 {
+            // A transaction keeps the first list of sessions it read, so ask for a new one.
+            sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(&mut *gate)
+                .await?;
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+            )
+            .fetch_one(&mut *gate)
+            .await?;
+            if waiting >= 2 {
+                gate.commit().await?;
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        anyhow::bail!("two callers never waited for {lock} together")
+    };
+    let (first, second, released) = tokio::join!(first, second, release);
+    released?;
+    Ok((first, second))
 }

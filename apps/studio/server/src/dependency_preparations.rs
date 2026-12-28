@@ -91,6 +91,26 @@ fn base_reference(reference: &str) -> bool {
         || reference.strip_prefix("sha256:").is_some_and(hex)
 }
 
+/// `owner/name` (or `name` alone) from the path of a clone address: never its scheme, host,
+/// port or credentials.
+fn repository_name(remote: &str) -> Option<String> {
+    let path = match remote.split_once("://") {
+        // `scheme://[user@]host[:port]/path`
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        // `user@host:path`, as SSH writes it
+        None => remote.split_once(':').map_or(remote, |(_, path)| path),
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = path.rsplit('/').filter(|part| !part.is_empty());
+    let name = parts.next()?;
+    Some(
+        parts
+            .next()
+            .map_or_else(|| name.to_owned(), |owner| format!("{owner}/{name}")),
+    )
+}
+
 fn hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -129,26 +149,52 @@ async fn thread_source_read(
     Ok(())
 }
 
+struct ProjectOverview {
+    preparations: Vec<Value>,
+    available: bool,
+}
+
 async fn overview(
     State(state): State<AppState>,
     user: CurrentUser,
     Path((org, project)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
-    state
-        .authz
-        .check(user.user_id, org, project, "read")
-        .await?;
-    project_source_read(&state, user.user_id, org, project).await?;
-    let records: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('repositoryId',repository_id,'workspace',workspace,'ecosystem',ecosystem,'platform',platform,'fingerprint',fingerprint,'buildId',build_id,'status',status,'updatedAt',updated_at) FROM project_dependency_preparations WHERE project_id=$1 ORDER BY repository_id,workspace,ecosystem,platform")
-        .bind(project).fetch_all(&state.pool).await?;
+    let overview = project_overview(&state, user.user_id, org, project).await?;
     let may_retry = state
         .authz
         .check(user.user_id, org, project, "approve")
         .await
         .is_ok();
     Ok(Json(
-        json!({"preparations":records,"available":client(&state, project).await?.is_some() && !runtimes()?.is_empty(),"permissions":{"retry":may_retry}}),
+        json!({"preparations":overview.preparations,"available":overview.available,"permissions":{"retry":may_retry}}),
     ))
+}
+
+async fn project_overview(
+    state: &AppState,
+    actor: Uuid,
+    org: Uuid,
+    project: Uuid,
+) -> AppResult<ProjectOverview> {
+    state.authz.check(actor, org, project, "read").await?;
+    project_source_read(state, actor, org, project).await?;
+    let records: Vec<(Value, Option<String>, Option<String>)> = sqlx::query_as("SELECT jsonb_build_object('repositoryId',repository_id,'workspace',workspace,'ecosystem',ecosystem,'platform',platform,'fingerprint',fingerprint,'buildId',build_id,'status',status,'updatedAt',updated_at),request->'source'->>'remote',COALESCE((SELECT g.full_name FROM our_git_repositories g WHERE g.id::text=d.repository_id AND g.project_id=d.project_id),(SELECT r.full_name FROM project_repositories r WHERE r.repository_id::text=d.repository_id AND r.project_id=d.project_id)) FROM project_dependency_preparations d WHERE project_id=$1 ORDER BY repository_id,workspace,ecosystem,platform")
+        .bind(project).fetch_all(&state.pool).await?;
+    // The page groups caches by repository, so each record names its repository as `owner/name`,
+    // from the project's own repository when an unsupported cache has no build request.
+    let records: Vec<Value> = records
+        .into_iter()
+        .map(|(mut record, remote, saved)| {
+            if let Some(name) = remote.as_deref().and_then(repository_name).or(saved) {
+                record["repository"] = json!(name);
+            }
+            record
+        })
+        .collect();
+    Ok(ProjectOverview {
+        preparations: records,
+        available: client(state, project).await?.is_some() && !runtimes()?.is_empty(),
+    })
 }
 
 async fn retry(
@@ -908,4 +954,30 @@ pub(crate) async fn exercise_permissions(
         .execute(&state.pool)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod repository_name_tests {
+    use super::repository_name;
+
+    #[test]
+    fn names_a_repository_without_its_host_or_credentials() {
+        let cases = [
+            ("https://github.com/acme/api.git", Some("acme/api")),
+            (
+                "https://foundry.example.com/git/acme/system.git",
+                Some("acme/system"),
+            ),
+            ("ssh://git@git.example.com/acme/web/", Some("acme/web")),
+            ("git@github.com:acme/tools.git", Some("acme/tools")),
+            ("https://git.example.com/repo", Some("repo")),
+            ("http://127.0.0.1:8080/repo", Some("repo")),
+            ("http://127.0.0.1:8080/acme/repo.git", Some("acme/repo")),
+            ("https://deploy@host/repo", Some("repo")),
+            ("https://git.example.com/", None),
+        ];
+        for (remote, name) in cases {
+            assert_eq!(repository_name(remote).as_deref(), name, "{remote}");
+        }
+    }
 }

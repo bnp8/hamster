@@ -27,10 +27,24 @@ pub(super) async fn results(
     .bind(thread)
     .fetch_all(&state.pool)
     .await?;
-    let mut results = Vec::new();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.get::<Uuid, _>("id")).collect();
+    let mut visible = std::collections::HashSet::with_capacity(ids.len());
+    for chunk in ids.chunks(500) {
+        for id in state
+            .authz
+            .filter_visible(actor, org, chunk.to_vec(), "read")
+            .await?
+        {
+            visible.insert(id);
+        }
+    }
+    let mut results = Vec::with_capacity(visible.len());
     for row in rows {
         let id: Uuid = row.get("id");
-        if state.authz.check(actor, org, id, "read").await.is_ok() {
+        if visible.contains(&id) {
             let mut result: Value = row.get("data");
             result["fileId"] = json!(id);
             // When the delivery reported it, for the thread page's timeline.
@@ -155,7 +169,6 @@ pub(super) async fn complete(
         hex::encode(Sha256::digest(format!("{}:{op}", binding.thread)))
     );
     let (revision, _) = crate::knowledge_files::apply_system_tx(
-        state,
         tx,
         project,
         context.actor_id,
@@ -218,6 +231,7 @@ pub(super) async fn complete(
     .bind(summary)
     .execute(&mut **tx)
     .await?;
+    super::comments::end(tx, binding.thread).await?;
     // The delivery sandbox's open change is described by what the delivery reports, unless it
     // already has a description.
     if let Some(description) = change_description(delivered["details"].as_str(), Some(summary)) {

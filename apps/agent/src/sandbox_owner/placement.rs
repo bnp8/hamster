@@ -53,6 +53,26 @@ pub struct Sandbox {
     /// The provider has no node that can take it yet, as while its node pool
     /// scales up.
     pub unschedulable: bool,
+    /// The provider put its start to sleep: nothing of it runs or asks for a node until
+    /// it is started again, although it is still reported as starting.
+    pub asleep: bool,
+    /// The provider says that its start is under way, from the request until it is up. It
+    /// ends one that takes too long by itself.
+    pub coming_up: bool,
+    /// What the provider says went wrong, when it says so in a form the owner acts on.
+    pub trouble: Option<Trouble>,
+}
+
+/// A provider-reported cause that decides whether a sandbox can still serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// It did not start before the provider's own deadline, for example because no node
+    /// had room. The provider stopped it; its disk is untouched and it can start again.
+    StartTimedOut,
+    /// The cluster no longer has the sandbox behind the provider's record.
+    Gone,
+    /// The volume behind its disk no longer exists.
+    DiskLost,
 }
 
 /// Identity returned by create admission, independent of readiness.

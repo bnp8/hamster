@@ -18,7 +18,7 @@ use super::{
     observe::{
         DecisionKey, GONE, InvocationKey, OBSERVED_PROJECT, ThreadKey, change_unsettled,
         decision_change, decision_payload, describe, finish_summary, invocation_payload,
-        thread_payload, with_card,
+        is_source_step, source_step_reaches, thread_payload, with_card,
     },
     scoped,
     store::{self, Subscription},
@@ -29,8 +29,9 @@ use crate::{
     error::{AppError, AppResult},
     integrations::external_agents,
     knowledge_files::{self, acceptance},
+    repeated_warning::Repeats,
     system_mcp::{links, mcp_apps, tools},
-    webhooks::{Delivery, Secret, Sender},
+    webhooks::{Delivery, Failure, Secret, Sender},
 };
 use chrono::{DateTime, Utc};
 use serde::{Serialize, de::DeserializeOwned};
@@ -74,6 +75,10 @@ pub(super) trait Observed: Serialize + DeserializeOwned {
             .into_iter()
             .map(|change| (change, String::new(), Self::payload(change, status)))
             .collect()
+    }
+    fn carry_forward(&mut self, _previous: Option<&Self>) {}
+    fn is_first_submitted(_previous: Option<&Self>, _change_id: &str) -> bool {
+        false
     }
 }
 
@@ -141,6 +146,12 @@ impl Observed for ThreadKey {
         }
         events
     }
+    fn carry_forward(&mut self, previous: Option<&Self>) {
+        ThreadKey::carry_forward(self, previous);
+    }
+    fn is_first_submitted(previous: Option<&Self>, change_id: &str) -> bool {
+        ThreadKey::is_first_submitted(previous, change_id)
+    }
 }
 
 impl Observed for DecisionKey {
@@ -160,6 +171,14 @@ impl Observed for DecisionKey {
         status: &Value,
         since: DateTime<Utc>,
     ) -> Vec<(&'static str, String, Value)> {
+        // A card needs a fresh set of buttons on edits, including cards from
+        // before we tracked content. Agent subscribers still get one request.
+        if previous.is_some_and(|old| old.waiting() && old.awaited)
+            && now.waiting()
+            && status["refreshCard"] != true
+        {
+            return Vec::new();
+        }
         Self::recent_changes(previous, now, status, since)
             .into_iter()
             .map(|change| {
@@ -199,6 +218,9 @@ pub(super) struct Outgoing {
     pub(super) subscription: Subscription,
     pub(super) id: String,
     pub(super) body: String,
+    /// True when this is a `thread.updated` `submitted` event for a change ID this
+    /// subscription has not previously seen pending.
+    pub(super) first_submitted: bool,
 }
 
 /// One observed state change waiting to be delivered, paired with the observation row(s)
@@ -253,6 +275,9 @@ async fn sweep_alone(state: &AppState, sender: &Sender) -> AppResult<()> {
     if let Err(error) = super::thread_list_feed::ensure(state).await {
         tracing::warn!(%error, "thread-list feed subscriptions not updated this sweep");
     }
+    if let Err(error) = renew_standalone_webhooks(state).await {
+        tracing::warn!(%error, "standalone webhook connections not renewed this sweep");
+    }
     let (now, subscriptions) = store::live(&state.pool).await?;
     for group in subscriptions.chunk_by(|a, b| a.grant_id == b.grant_id) {
         let grant = group[0].grant_id;
@@ -264,11 +289,34 @@ async fn sweep_alone(state: &AppState, sender: &Sender) -> AppResult<()> {
     Ok(())
 }
 
+/// Auto-renew standalone webhook connections (`client_id = 'webhook'`) that still back an active
+/// Studio webhook subscription and whose owner remains an active member of the organization.
+async fn renew_standalone_webhooks(state: &AppState) -> AppResult<()> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT c.id FROM agent_connections c \
+         WHERE c.client_id = $1 AND c.revoked_at IS NULL AND c.token_hash IS NOT NULL \
+           AND c.expires_at < now() + interval '15 days' \
+           AND EXISTS (SELECT 1 FROM mcp_event_subscriptions s WHERE s.grant_id = c.id AND s.origin = 'studio') \
+           AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = c.actor_id AND m.org_id = c.org_id AND m.active)",
+    )
+    .bind(agent_access::WEBHOOK_CLIENT)
+    .fetch_all(&state.pool)
+    .await?;
+    if !ids.is_empty() {
+        agent_access::renew_internal(&state.pool, &ids, agent_access::WEBHOOK_CLIENT).await?;
+    }
+    Ok(())
+}
+
 /// Delivers each observed batch first, then commits its `mcp_event_observations` rows and
 /// advances `observed_through` only when every delivery in the subscription succeeded. A crash
 /// or transient delivery failure leaves the uncommitted observation and cursor in Postgres so
 /// the next sweep retries without dropping events.
-async fn deliver_and_commit(state: &AppState, sender: &Sender, sweeps: Vec<SubscriptionSweep>) {
+pub(super) async fn deliver_and_commit(
+    state: &AppState,
+    sender: &Sender,
+    sweeps: Vec<SubscriptionSweep>,
+) {
     let mut list_cache = crate::chat::thread_list::SweepCache::default();
     for sub_sweep in sweeps {
         let mut all_delivered = true;
@@ -297,16 +345,16 @@ async fn deliver_and_commit(state: &AppState, sender: &Sender, sweeps: Vec<Subsc
                 all_delivered = false;
             }
         }
-        if all_delivered && let Some(through) = sub_sweep.observed_through {
-            if let Err(error) =
+        if all_delivered
+            && let Some(through) = sub_sweep.observed_through
+            && let Err(error) =
                 store::observed_through(&state.pool, &sub_sweep.subscription_id, through).await
-            {
-                tracing::warn!(
-                    subscription = %sub_sweep.subscription_id,
-                    %error,
-                    "MCP Events cursor advance pending"
-                );
-            }
+        {
+            tracing::warn!(
+                subscription = %sub_sweep.subscription_id,
+                %error,
+                "MCP Events cursor advance pending"
+            );
         }
     }
 }
@@ -339,12 +387,18 @@ async fn deliver_event(
     // A chat subscription has no webhook: the chat core records a prompt and
     // its worker posts it.
     if event.subscription.origin == super::chat::ORIGIN {
-        if let Err(error) =
-            crate::chat::prompts::record(state, &event.subscription, &event.body).await
-        {
-            tracing::warn!(%error, "chat prompt not recorded; will retry next sweep");
-            return false;
+        match crate::chat::prompts::record(state, &event.subscription, &event.body).await {
+            Ok(true) => messages_delivered(&state.pool, &event.subscription, &event.body).await,
+            // Home only: no direct message goes out, so a teammate's message is not delivered
+            // yet and the member's agent still counts it at session start.
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, "chat prompt not recorded; will retry next sweep");
+                return false;
+            }
         }
+        // The member's Slack Home shows the same work: redraw it if they opened it.
+        crate::chat::slack::views::home_changed(state, event.subscription.grant_id).await;
         return true;
     }
     // Chat already recorded. Every other origin is masked by this connection's profile.
@@ -356,19 +410,176 @@ async fn deliver_event(
             tracing::warn!(%error, "notification profile not read; event sent unfiltered");
         }
     }
+    // Project-wide `thread.updated` source-change steps are scoped by stake (with one first
+    // `submitted` for approvers) and deduplicated against `thread.activity`. Returning `true`
+    // lets `deliver_and_commit` advance the observation and cursor so nothing replays.
+    match source_step_allows(&state.pool, &event).await {
+        Ok(true) => {}
+        Ok(false) => return true,
+        Err(error) => {
+            tracing::warn!(%error, "source-change scope not read; event sent unfiltered");
+        }
+    }
     // A receiver that takes batches hears a burst as one call (`super::batch`).
     if event.subscription.batch {
         super::batch::hold(state.pool.clone(), sender.clone(), event);
         return true;
     }
-    tokio::spawn(send(
-        state.pool.clone(),
-        sender.clone(),
-        vec![event.subscription],
-        event.id,
-        event.body,
-    ));
+    studio_core::db_pool::spawn(
+        "event delivery",
+        send(
+            state.pool.clone(),
+            sender.clone(),
+            vec![event.subscription],
+            event.id,
+            event.body,
+        ),
+    );
     true
+}
+
+/// Whether a `thread.updated` outgoing event should be delivered after stake scoping and
+/// `thread.activity` deduplication. Non-`thread.updated` events, single-thread subscriptions,
+/// and non-source-change steps return `Ok(true)` without touching the database.
+pub(super) async fn source_step_allows(pool: &sqlx::PgPool, event: &Outgoing) -> AppResult<bool> {
+    if event.subscription.event != THREAD_UPDATED {
+        return Ok(true);
+    }
+    let only = event.subscription.arguments["threadId"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty());
+    if only {
+        return Ok(true);
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&event.body) else {
+        return Ok(true);
+    };
+    let data = &parsed["data"];
+    let change = data["change"].as_str().unwrap_or_default();
+    if !is_source_step(change) {
+        return Ok(true);
+    }
+    let Some(thread_id) = data["threadId"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    else {
+        return Ok(true);
+    };
+    let Some((org_id, viewer)): Option<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT org_id, actor_id FROM agent_connections WHERE id = $1")
+            .bind(event.subscription.grant_id)
+            .fetch_optional(pool)
+            .await?
+    else {
+        return Ok(true);
+    };
+    let source_change = &data["sourceChange"];
+    let follows: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM thread_subscriptions WHERE thread_id = $1 AND member_id = $2 AND subscribed)",
+    )
+    .bind(thread_id)
+    .bind(viewer)
+    .fetch_one(pool)
+    .await?;
+    let check_dedup =
+        change == "merged" || (change == "submitted" && source_change["forReviewer"] != true);
+    let hears_entry = if check_dedup {
+        hears_activity_entry(
+            pool,
+            event.subscription.grant_id,
+            org_id,
+            viewer,
+            thread_id,
+            change,
+            source_change,
+        )
+        .await?
+    } else {
+        false
+    };
+    Ok(source_step_reaches(
+        change,
+        source_change,
+        viewer,
+        only,
+        follows,
+        event.first_submitted,
+        hears_entry,
+    ))
+}
+
+/// Whether this connection holds a live `thread.activity` subscription covering `thread_id`
+/// AND the member is sent a matching `thread_activity` `change` entry under the same rules as
+/// [`crate::thread_conversation::changed`].
+async fn hears_activity_entry(
+    pool: &sqlx::PgPool,
+    grant_id: Uuid,
+    org_id: Uuid,
+    viewer: Uuid,
+    thread_id: Uuid,
+    change: &str,
+    source_change: &Value,
+) -> AppResult<bool> {
+    let Some(change_id) = source_change["id"].as_str().filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    let has_activity_sub: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mcp_event_subscriptions \
+         WHERE grant_id = $1 AND event = $2 \
+           AND (expires_at IS NULL OR expires_at > now()) \
+           AND (arguments->>'threadId' IS NULL OR arguments->>'threadId' = $3))",
+    )
+    .bind(grant_id)
+    .bind(THREAD_ACTIVITY)
+    .bind(thread_id.to_string())
+    .fetch_one(pool)
+    .await?;
+    if !has_activity_sub {
+        return Ok(false);
+    }
+    match change {
+        "merged" => Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM thread_activity e \
+             WHERE e.org_id = $1 AND e.thread_id = $2 \
+               AND e.kind = 'change' AND e.subject_kind = 'change' AND e.subject_id = $3 \
+               AND e.data->>'state' = 'merged' \
+               AND ($4 = ANY(e.addressed) OR EXISTS( \
+                   SELECT 1 FROM thread_subscriptions s \
+                   WHERE s.thread_id = e.thread_id AND s.member_id = $4 \
+                     AND s.subscribed AND s.updated_at <= e.created_at)))",
+        )
+        .bind(org_id)
+        .bind(thread_id)
+        .bind(change_id)
+        .bind(viewer)
+        .fetch_one(pool)
+        .await?),
+        "submitted" => {
+            let head_sha = source_change["headSha"]
+                .as_str()
+                .filter(|head| !head.is_empty());
+            Ok(sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM thread_activity e \
+                 WHERE e.org_id = $1 AND e.thread_id = $2 \
+                   AND e.kind = 'change' AND e.subject_kind = 'change' AND e.subject_id = $3 \
+                   AND e.data->>'state' IN ('raised', 'updated') \
+                   AND ($5::text IS NULL OR e.data->>'headSha' IS NULL OR e.data->>'headSha' = $5) \
+                   AND e.actor_id IS DISTINCT FROM $4 \
+                   AND ($4 = ANY(e.addressed) OR EXISTS( \
+                       SELECT 1 FROM thread_subscriptions s \
+                       WHERE s.thread_id = e.thread_id AND s.member_id = $4 \
+                         AND s.subscribed AND s.updated_at <= e.created_at)))",
+            )
+            .bind(org_id)
+            .bind(thread_id)
+            .bind(change_id)
+            .bind(viewer)
+            .bind(head_sha)
+            .fetch_one(pool)
+            .await?)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Observe one grant's subscriptions under its revocation guard, as a tool call would run.
@@ -383,8 +594,11 @@ async fn sweep_grant(
         Ok(grant) => grant,
         Err(AppError::Unauthorized | AppError::Forbidden | AppError::NotFound) => {
             guard.commit().await?;
-            // A revoked or expired connection's subscriptions end with it.
-            store::remove_grant(&state.pool, grant_id).await?;
+            // A revoked or expired connection's subscriptions end with it. An archived home
+            // project can be restored, so its connections' subscriptions wait for that.
+            if !agent_access::home_archived(&state.pool, grant_id).await? {
+                store::remove_grant(&state.pool, grant_id).await?;
+            }
             return Ok(Vec::new());
         }
         Err(error) => return Err(error),
@@ -413,6 +627,135 @@ async fn sweep_grant(
     }
     guard.commit().await?;
     Ok(sweeps)
+}
+
+/// One event as a receiver reads it: the Standard Webhooks body every delivery sends.
+fn event_body(id: &str, name: &str, at: DateTime<Utc>, data: &Value) -> String {
+    json!({
+        "eventId": id,
+        "name": name,
+        "timestamp": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "data": data,
+        "cursor": null,
+    })
+    .to_string()
+}
+
+/// What a direct `thread.activity` delivery came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Direct {
+    /// The receiver was called; only `Delivery::Delivered` means it accepted the event.
+    Sent(Delivery),
+    /// The subscription expired or was removed, its connection was revoked, or it no longer
+    /// reads the entry.
+    NoReceiver,
+    /// The connection's notification profile does not take this entry.
+    Filtered,
+}
+
+/// Delivers one `thread.activity` entry to one subscription now, as a sweep would: the same
+/// read under the connection's revocation guard, the same payload, event ID and signature,
+/// and the same outcome record. The caller recorded the entry as observed in the transaction
+/// that wrote it, so no sweep sends it again. `sender`'s retry waits bound the wait.
+pub async fn deliver_activity_now(
+    state: &AppState,
+    sender: &Sender,
+    subscription: &str,
+    project: Uuid,
+    entry: Uuid,
+) -> AppResult<Direct> {
+    let Some(subscription) = store::by_id(&state.pool, subscription).await? else {
+        return Ok(Direct::NoReceiver);
+    };
+    let guard = agent_access::operation_guard(state, subscription.grant_id).await?;
+    let grant = match agent_access::home_grant(state, subscription.grant_id).await {
+        Ok(grant) => grant,
+        Err(AppError::Unauthorized | AppError::Forbidden | AppError::NotFound) => {
+            guard.commit().await?;
+            return Ok(Direct::NoReceiver);
+        }
+        Err(error) => return Err(error),
+    };
+    let covered = agent_access::covering(&state.pool, grant.id).await?;
+    let mut scopes = Scopes::new(state, &grant, covered);
+    let event = match scopes.scope(project).await? {
+        Some(scope) => activity_event(scope, &subscription, entry).await?,
+        None => None,
+    };
+    guard.commit().await?;
+    let Some(event) = event else {
+        return Ok(Direct::NoReceiver);
+    };
+    match super::updates::allows(&state.pool, subscription.grant_id, &event.body).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(Direct::Filtered),
+        // A profile that cannot be read never drops an event: it is sent.
+        Err(error) => {
+            tracing::warn!(%error, "notification profile not read; event sent unfiltered");
+        }
+    }
+    if let Err(error) = crate::chat::worker::post_bridge_event(state, &event.body).await {
+        tracing::warn!(%error, "origin thread did not get the bridge event");
+    }
+    let outcome = send(
+        state.pool.clone(),
+        sender.clone(),
+        vec![event.subscription],
+        event.id,
+        event.body,
+    )
+    .await;
+    Ok(Direct::Sent(outcome))
+}
+
+/// The event a sweep would send this subscription for a new entry: `threads.entry` read under
+/// the project's grant, then the payload `observe` builds for its first observation.
+async fn activity_event(
+    scope: &Scope,
+    subscription: &Subscription,
+    entry: Uuid,
+) -> AppResult<Option<Outgoing>> {
+    let read = external_agents::execute(
+        &scope.state,
+        &scope.grant,
+        "threads.entry",
+        &json!({ "entryId": entry }),
+    )
+    .await;
+    let status = match read {
+        Ok(status) => status,
+        Err(AppError::NotFound | AppError::Forbidden) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let at: DateTime<Utc> =
+        sqlx::query_scalar("SELECT created_at FROM thread_activity WHERE id=$1")
+            .bind(entry)
+            .fetch_one(&scope.state.pool)
+            .await?;
+    let observed = ActivityKey::of(&status);
+    let Some((change, _, mut data)) =
+        <ActivityKey as Observed>::events(None, &observed, &status, at)
+            .into_iter()
+            .next()
+    else {
+        return Ok(None);
+    };
+    let id = event_id(&subscription.id, entry, 1, change);
+    data["project"] = scope.project.clone();
+    describe(&subscription.event, change, &mut data, scope.grant.actor_id);
+    if let Some(thread) = data["threadId"].as_str() {
+        data["studioUrl"] = json!(format!(
+            "{}/threads/{thread}",
+            scope.state.config.public_origin.trim_end_matches('/')
+        ));
+    }
+    finish_summary(&mut data);
+    Ok(Some(Outgoing {
+        subscription: subscription.clone(),
+        body: event_body(&id, &subscription.event, at, &data),
+        id,
+        first_submitted: false,
+    }))
 }
 
 /// One covered project a sweep observes in.
@@ -452,6 +795,51 @@ impl Scope {
     /// Whether a recorded key is of a document in this project.
     fn holds(&self, key: &DecisionKey) -> bool {
         key.project == (!self.home).then_some(self.grant.project_id)
+    }
+}
+
+/// Why a sweep skips a project: the connection no longer covers it, or its member's live
+/// policy refuses it (`forbidden`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dropped {
+    // Reached only by a caller that does not filter by coverage first: `MESSAGE_UPDATED` reads
+    // each message through the home project, which is uncovered once it is archived.
+    Uncovered,
+    Forbidden,
+}
+
+impl Dropped {
+    fn as_str(self) -> &'static str {
+        match self {
+            Dropped::Uncovered => "uncovered",
+            Dropped::Forbidden => "forbidden",
+        }
+    }
+}
+
+/// The reason each connection last logged for skipping a project. A sweep runs every
+/// [`INTERVAL`], so a skip that lasts logs when it starts or its reason changes, and once
+/// when a change in the project is next read. A project lost, regained and lost again during
+/// a quiet stretch (no change met in between) is not logged a second time. The map lives in
+/// process memory: a restart logs each lasting skip once more, and each server instance logs
+/// its own. Entries are removed on recovery, not when a grant is revoked or a project leaves
+/// coverage; it is bounded by grants x projects and tiny.
+static DROPPED: Repeats<(Uuid, Uuid)> = Repeats::new();
+
+/// What a sweep logs about one project it resolved.
+#[derive(Debug, PartialEq, Eq)]
+enum DropLog {
+    Started(Dropped),
+    Cleared,
+    Quiet,
+}
+
+fn drop_log(seen: &Repeats<(Uuid, Uuid)>, key: (Uuid, Uuid), dropped: Option<Dropped>) -> DropLog {
+    match dropped {
+        Some(dropped) if seen.failed(key, dropped.as_str()) => DropLog::Started(dropped),
+        Some(_) => DropLog::Quiet,
+        None if seen.recovered(&key) => DropLog::Cleared,
+        None => DropLog::Quiet,
     }
 }
 
@@ -497,19 +885,30 @@ impl Scopes {
     async fn scope(&mut self, project: Uuid) -> AppResult<Option<&mut Scope>> {
         if !self.resolved.contains_key(&project) {
             let scope = match self.covered.iter().find(|covered| covered.id == project) {
-                None => None,
+                None => Err(Dropped::Uncovered),
                 Some(covered) => match self
                     .state
                     .authz
                     .check(self.home.actor_id, self.home.org_id, project, "read")
                     .await
                 {
-                    Ok(()) => Some(Scope::new(&self.state, &self.home, covered)),
-                    Err(AppError::Forbidden | AppError::NotFound) => None,
+                    Ok(()) => Ok(Scope::new(&self.state, &self.home, covered)),
+                    Err(AppError::Forbidden) => Err(Dropped::Forbidden),
                     Err(error) => return Err(error),
                 },
             };
-            self.resolved.insert(project, scope);
+            let grant = self.home.id;
+            match drop_log(&DROPPED, (grant, project), scope.as_ref().err().copied()) {
+                DropLog::Started(dropped) => {
+                    tracing::warn!(%project, %grant, actor = %self.home.actor_id, reason = dropped.as_str(),
+                    "MCP Events skips a project the connection no longer covers or its member can no longer read; logged again when the reason changes")
+                }
+                DropLog::Cleared => {
+                    tracing::info!(%project, %grant, actor = %self.home.actor_id, "MCP Events reads a skipped project again")
+                }
+                DropLog::Quiet => {}
+            }
+            self.resolved.insert(project, scope.ok());
         }
         Ok(self.resolved.get_mut(&project).and_then(Option::as_mut))
     }
@@ -549,6 +948,37 @@ impl Approval {
             _ => None,
         }
     }
+}
+
+/// Session changes and silence deadlines can bring an old conversation back into the
+/// sweep. A subscription (including a re-saved webhook) may never have seen that turn.
+/// A cancellation can precede its stop confirmation or have no transcript at all.
+/// Use the recorded cancellation time for it and the transcript for answers and turn failures.
+async fn historical_outcome(
+    pool: &sqlx::PgPool,
+    resource: Uuid,
+    change: &str,
+    data: &Value,
+    since: DateTime<Utc>,
+) -> AppResult<bool> {
+    let query = match change {
+        "cancelled" => {
+            "SELECT cancelled_at FROM conversation_ask_cancellations \
+             WHERE conversation_id=$1 ORDER BY cancelled_at DESC LIMIT 1"
+        }
+        // Liveness failures can be new precisely because nothing was recorded.
+        "failed" if !data["error"]["failure"].is_object() => return Ok(false),
+        "completed" | "failed" => {
+            "SELECT recorded_at FROM conversation_events WHERE conversation_id=$1 \
+             ORDER BY generation DESC,harness_index DESC LIMIT 1"
+        }
+        _ => return Ok(false),
+    };
+    let outcome_at: Option<DateTime<Utc>> = sqlx::query_scalar(query)
+        .bind(resource)
+        .fetch_optional(pool)
+        .await?;
+    Ok(outcome_at.is_some_and(|at| at < since))
 }
 
 /// One changed resource: its project, when it changed, and its status when it is already read.
@@ -628,7 +1058,8 @@ pub(super) async fn observe<K: Observed>(
             .await?,
             now,
         ),
-        // Entries on threads the member follows, or addressed to them, never their own.
+        // Entries on threads the member follows, or addressed to them; of their own, only
+        // outcomes and the comments meant for their agent.
         THREAD_ACTIVITY => paged(
             if subscription.origin == super::thread_list_feed::ORIGIN {
                 crate::thread_conversation::changed_for_mirror(
@@ -649,6 +1080,10 @@ pub(super) async fn observe<K: Observed>(
                     only,
                     since,
                     store::CHANGED_LIMIT as i64,
+                    // The member's own comments meant for their agent reach an agent
+                    // connection, never their chat direct messages.
+                    (subscription.origin != super::chat::ORIGIN)
+                        .then_some((subscription.grant_id, subscription.id.as_str())),
                 )
                 .await?
             }
@@ -748,10 +1183,11 @@ pub(super) async fn observe<K: Observed>(
             }
         };
         // A message from before the subscription existed is news only while it still waits
-        // for the member: one already answered, or an acknowledgement, is history.
+        // for the member and never reached a client of theirs: one already answered or
+        // delivered, or an acknowledgement, is history.
         if offer.name == MESSAGE_UPDATED
             && at < subscription.created_at
-            && status["yourState"] != "pending"
+            && (status["yourState"] != "pending" || !status["deliveredAt"].is_null())
         {
             continue;
         }
@@ -788,6 +1224,11 @@ pub(super) async fn observe<K: Observed>(
         if progress_held(&pool, subscription, resource, &observed, &status, now).await? {
             continue;
         }
+        let previous_row = store::peek(&pool, &subscription.id, resource).await?;
+        let previous: Option<K> = previous_row
+            .as_ref()
+            .and_then(|(stored, _, _)| serde_json::from_str(stored).ok());
+        observed.carry_forward(previous.as_ref());
         let list_mirror = subscription.origin == super::thread_list_feed::ORIGIN;
         let mut key = serde_json::to_string(&observed).map_err(anyhow::Error::from)?;
         let latest_joined = if list_mirror && offer.name == THREAD_UPDATED {
@@ -798,7 +1239,6 @@ pub(super) async fn observe<K: Observed>(
         } else {
             None
         };
-        let previous_row = store::peek(&pool, &subscription.id, resource).await?;
         if previous_row
             .as_ref()
             .is_some_and(|(stored, _, _)| stored == &key)
@@ -809,13 +1249,16 @@ pub(super) async fn observe<K: Observed>(
             Some((stored, rev, observed_at)) => (Some(stored), rev + 1, Some(observed_at)),
             None => (None, 1, None),
         };
-        let previous: Option<K> = previous_raw
-            .as_deref()
-            .and_then(|p| serde_json::from_str(p).ok());
         let mut delivered = false;
         let mut deferred_to_waited = false;
         let mut events = Vec::new();
         for (change, of, mut data) in K::events(previous.as_ref(), &observed, &status, since) {
+            if offer.name == DISCOVERY_UPDATED
+                && historical_outcome(&pool, resource, change, &data, subscription.created_at)
+                    .await?
+            {
+                continue;
+            }
             if offer.name == THREAD_UPDATED
                 && change == "started"
                 && !list_mirror
@@ -848,72 +1291,41 @@ pub(super) async fn observe<K: Observed>(
             if !list_mirror {
                 if offer.name == THREAD_UPDATED {
                     data["studioUrl"] = json!(format!(
-                        "{}/#thread={resource}",
+                        "{}/threads/{resource}",
                         public_origin.trim_end_matches('/')
                     ));
                 } else if offer.name == THREAD_ACTIVITY
                     && let Some(thread) = data["threadId"].as_str()
                 {
                     data["studioUrl"] = json!(format!(
-                        "{}/#thread={thread}",
+                        "{}/threads/{thread}",
                         public_origin.trim_end_matches('/')
                     ));
                 } else if offer.name == DECISION_REQUESTED && data["standing"] != GONE {
-                    let thread_info = match crate::thread_conversation::document_thread_summary(
-                        &scope.state,
-                        grant.actor_id,
-                        grant.org_id,
+                    decision_details(
+                        state,
+                        grant,
                         resource,
+                        &status,
+                        &mut data,
+                        subscription.origin == super::chat::ORIGIN && change == "requested",
                     )
-                    .await
-                    {
-                        Ok(info) => info,
-                        Err(error) => {
-                            tracing::debug!(%resource, %error, "decision thread lookup skipped");
-                            None
-                        }
-                    };
-                    if let Some((thread_id, thread_title)) = thread_info {
-                        let thread_id_str = thread_id.to_string();
-                        data["thread"] = json!({
-                            "threadId": thread_id_str,
-                            "title": thread_title,
-                            "studioUrl": links::thread(&origin, &thread_id_str),
-                        });
-                        if let Some(untrusted) = data["untrusted"].as_array_mut() {
-                            if !untrusted.iter().any(|field| field == "thread") {
-                                untrusted.push(json!("thread"));
-                            }
-                        } else {
-                            data["untrusted"] = json!(["thread"]);
-                        }
-                        data["studioUrl"] = json!(links::thread_document(
-                            &origin,
-                            &thread_id_str,
-                            &resource.to_string()
-                        ));
-                    } else {
-                        data["studioUrl"] = json!(links::document(
-                            &origin,
-                            grant.project_id,
-                            &resource.to_string()
-                        ));
-                    }
+                    .await?;
                 }
                 finish_summary(&mut data);
             }
-            let body = json!({
-                "eventId": id,
-                "name": subscription.event,
-                "timestamp": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                "data": &data,
-                "cursor": null,
-            })
-            .to_string();
+            let first_submitted = offer.name == THREAD_UPDATED
+                && change == "submitted"
+                && K::is_first_submitted(
+                    previous.as_ref(),
+                    data["sourceChange"]["id"].as_str().unwrap_or_default(),
+                );
+            let body = event_body(&id, &subscription.event, at, &data);
             let event = Outgoing {
                 subscription: subscription.clone(),
                 id,
                 body,
+                first_submitted,
             };
             if offer.name == MESSAGE_UPDATED && at < subscription.created_at {
                 waited
@@ -946,18 +1358,12 @@ pub(super) async fn observe<K: Observed>(
                 data["summary"] = json!("");
                 data["project"] = scope.project.clone();
                 let id = event_id(&subscription.id, resource, revision, change);
-                let body = json!({
-                    "eventId": id,
-                    "name": subscription.event,
-                    "timestamp": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    "data": data,
-                    "cursor": null,
-                })
-                .to_string();
+                let body = event_body(&id, &subscription.event, at, &data);
                 events.push(Outgoing {
                     subscription: subscription.clone(),
                     id,
                     body,
+                    first_submitted: false,
                 });
             }
         }
@@ -994,14 +1400,7 @@ pub(super) async fn observe<K: Observed>(
             .collect();
         let mut data = message::digest(&items, now);
         data["project"] = items[0]["project"].clone();
-        let body = json!({
-            "eventId": id,
-            "name": subscription.event,
-            "timestamp": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "data": data,
-            "cursor": null,
-        })
-        .to_string();
+        let body = event_body(&id, &subscription.event, now, &data);
         deliveries.push(PendingDelivery {
             subscription_id: subscription.id.clone(),
             observations,
@@ -1009,6 +1408,7 @@ pub(super) async fn observe<K: Observed>(
                 subscription: subscription.clone(),
                 id,
                 body,
+                first_submitted: false,
             }],
         });
     }
@@ -1017,6 +1417,101 @@ pub(super) async fn observe<K: Observed>(
         deliveries,
         observed_through: complete.then_some(through),
     })
+}
+
+/// Read the current proposal as the person who received a previous card. A new
+/// notification requires a named decider, but refreshing their existing card only
+/// requires that the current proposal still lets them decide.
+pub(crate) async fn current_chat_proposal(
+    state: &AppState,
+    grant: &Grant,
+    resource: Uuid,
+) -> AppResult<Option<Value>> {
+    let mut status = document(state, grant, resource).await?;
+    if status["document"]["standing"] != "proposed"
+        || !named(&status, grant)
+        || acceptance::member_may(state, grant, "approve")
+            .await?
+            .is_none()
+    {
+        return Ok(None);
+    }
+    status["decider"] = json!(true);
+    status["awaited"] = json!(asks_by_name(&status, grant));
+    let mut data = decision_payload("requested", &status);
+    describe(DECISION_REQUESTED, "requested", &mut data, grant.actor_id);
+    decision_details(state, grant, resource, &status, &mut data, true).await?;
+    finish_summary(&mut data);
+    Ok(Some(data))
+}
+
+async fn decision_details(
+    state: &AppState,
+    grant: &Grant,
+    resource: Uuid,
+    status: &Value,
+    data: &mut Value,
+    chat_request: bool,
+) -> AppResult<()> {
+    let origin = state.config.origin();
+    if chat_request
+        && let Some(text) = super::observe::proposal_text(&status["document"])
+        && data["excerpt"] != text
+        && data["title"] != text
+    {
+        data["proposalText"] = json!(text.chars().take(750).collect::<String>());
+    }
+    let thread_info = match crate::thread_conversation::document_thread_summary(
+        state,
+        grant.actor_id,
+        grant.org_id,
+        resource,
+    )
+    .await
+    {
+        Ok(info) => info,
+        Err(error) => {
+            tracing::debug!(%resource, %error, "decision thread lookup skipped");
+            None
+        }
+    };
+    if let Some((thread_id, thread_title)) = thread_info {
+        if chat_request {
+            data["build"] = knowledge_files::build::choices(
+                &super::unscoped(state),
+                grant.actor_id,
+                grant.org_id,
+                grant.project_id,
+                thread_id,
+            )
+            .await?;
+        }
+        let thread_id_str = thread_id.to_string();
+        data["thread"] = json!({
+            "threadId": thread_id_str,
+            "title": thread_title,
+            "studioUrl": links::thread(origin, &thread_id_str),
+        });
+        if let Some(untrusted) = data["untrusted"].as_array_mut() {
+            if !untrusted.iter().any(|field| field == "thread") {
+                untrusted.push(json!("thread"));
+            }
+        } else {
+            data["untrusted"] = json!(["thread"]);
+        }
+        data["studioUrl"] = json!(links::thread_document(
+            origin,
+            &thread_id_str,
+            &resource.to_string()
+        ));
+    } else {
+        data["studioUrl"] = json!(links::document(
+            origin,
+            grant.project_id,
+            &resource.to_string()
+        ));
+    }
+    Ok(())
 }
 
 /// The projects a `decision.requested` subscription observes this sweep, once each one it has
@@ -1121,6 +1616,10 @@ pub(super) fn with_last_source(mut key: Value, last: Option<String>) -> Value {
         .as_ref()
         .map(|last| last["sources"].clone())
         .filter(Value::is_object);
+    let seen_submissions = last
+        .as_ref()
+        .map(|last| last["seen_submissions"].clone())
+        .filter(Value::is_array);
     if let Some(key) = key.as_object_mut() {
         match source {
             Some(source) => key.insert("source".into(), source),
@@ -1129,6 +1628,10 @@ pub(super) fn with_last_source(mut key: Value, last: Option<String>) -> Value {
         match sources {
             Some(sources) => key.insert("sources".into(), sources),
             None => key.remove("sources"),
+        };
+        match seen_submissions {
+            Some(seen) => key.insert("seen_submissions".into(), seen),
+            None => key.remove("seen_submissions"),
         };
     }
     key
@@ -1191,6 +1694,21 @@ async fn decision_statuses(
         if DecisionKey::of(status).waiting() && status.get("proposedBy").is_none() {
             let read = document(state, grant, *resource).await;
             read_in_full(status, read, *resource);
+        }
+        if subscription.origin == super::chat::ORIGIN {
+            status["refreshCard"] = json!(true);
+            // No new request is emitted for unnamed approvers. Keep any existing
+            // card current, including after the last named decider is removed.
+            let now = DecisionKey::of(status);
+            if now.waiting()
+                && !now.awaited
+                && keys
+                    .get(resource)
+                    .and_then(|key| serde_json::from_str::<DecisionKey>(key).ok())
+                    .is_some_and(|old| now.edited_since(&old))
+            {
+                crate::chat::prompts::refresh_unnamed(state, grant, *resource).await?;
+            }
         }
     }
     Ok(Some(statuses.into_iter().collect()))
@@ -1289,15 +1807,19 @@ async fn document(state: &AppState, grant: &Grant, resource: Uuid) -> AppResult<
     }
 }
 
-/// Whether a proposal asks this member to decide: it names no deciders (every approver), or
-/// names them. A proposal that names others is not this member's request, so it stays quiet.
+/// Whether a proposal asks this member to decide: it names no deciders (every approver),
+/// names the `"team"` sentinel (case-insensitive), or names them. A proposal that names others
+/// is not this member's request, so it stays quiet.
 fn named(status: &Value, grant: &Grant) -> bool {
     let deciders = status["document"]["deciders"].as_array();
     deciders.is_none_or(|ids| {
         ids.is_empty()
-            || ids
-                .iter()
-                .any(|id| id.as_str() == Some(grant.actor_id.to_string().as_str()))
+            || ids.iter().any(|id| {
+                id.as_str().is_some_and(|raw| {
+                    raw.trim().eq_ignore_ascii_case("team")
+                        || raw == grant.actor_id.to_string().as_str()
+                })
+            })
     })
 }
 
@@ -1438,6 +1960,25 @@ async fn progress_held<K: Observed>(
         && now - at < PROGRESS_GAP)
 }
 
+/// The teammates' messages an event delivered to `subscription`'s member reached their client:
+/// `read /` no longer counts them. A failed record is logged; the delivery stands.
+pub(super) async fn messages_delivered(
+    pool: &sqlx::PgPool,
+    subscription: &Subscription,
+    body: &str,
+) {
+    if subscription.event != MESSAGE_UPDATED {
+        return;
+    }
+    let messages = crate::team_messages::delivery::in_event(body);
+    if let Err(error) =
+        crate::team_messages::delivery::mark_for_connection(pool, subscription.grant_id, &messages)
+            .await
+    {
+        tracing::warn!(subscription = %subscription.id, %error, "delivered messages not recorded");
+    }
+}
+
 /// Send one delivery, a single event or a batch, signed as the first of `subscriptions`, the
 /// subscriptions whose events it carries. Each records the outcome; 410 ends every one of them,
 /// 413 drops only this delivery.
@@ -1447,13 +1988,13 @@ pub(super) async fn send(
     subscriptions: Vec<Subscription>,
     id: String,
     body: String,
-) {
+) -> Delivery {
     let Some(subscription) = subscriptions.first() else {
-        return;
+        return Delivery::Failed(Failure::Refused);
     };
     let Ok(mut secret) = Secret::parse(&subscription.secret) else {
         tracing::warn!(subscription = %subscription.id, "stored webhook secret is invalid");
-        return;
+        return Delivery::Failed(Failure::Refused);
     };
     // Within the rotation window the secret a refresh replaced signs as well.
     if let Some(previous) = subscription.previous_secret.as_deref() {
@@ -1497,11 +2038,18 @@ pub(super) async fn send(
     let error = match &outcome {
         Delivery::Delivered | Delivery::Gone => None,
         Delivery::TooLarge => Some("The receiver refused an event's size (413).".to_owned()),
-        Delivery::Failed(failure) => Some(format!(
-            "Not delivered after retries. {}",
-            failure.describe()
-        )),
+        Delivery::Failed(failure) => Some(if failure.is_retryable() {
+            format!("Not delivered after retries. {}", failure.describe())
+        } else {
+            format!("Not delivered. {}", failure.describe())
+        }),
     };
+    if outcome == Delivery::Delivered {
+        // A batch may carry several subscriptions' events; each marks its own member's.
+        for subscription in &subscriptions {
+            messages_delivered(&pool, subscription, &body).await;
+        }
+    }
     for subscription in &subscriptions {
         if outcome != Delivery::Gone
             && let Err(failure) = store::delivered(&pool, &subscription.id, error.as_deref()).await
@@ -1518,9 +2066,47 @@ pub(super) async fn send(
             Delivery::TooLarge => {
                 tracing::warn!(subscription = %subscription.id, event = %id, "subscriber refused the event size; dropped");
             }
-            Delivery::Failed(_) => {
-                tracing::warn!(subscription = %subscription.id, event = %id, "event undeliverable after retries");
+            Delivery::Failed(failure) => {
+                tracing::warn!(
+                    subscription = %subscription.id,
+                    event = %id,
+                    retryable = failure.is_retryable(),
+                    "event undeliverable"
+                );
             }
         }
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod drop_log_tests {
+    use super::{DropLog, Dropped, drop_log};
+    use crate::repeated_warning::Repeats;
+    use uuid::Uuid;
+
+    /// A project skipped on every sweep logs once, again when the reason changes, and once
+    /// when it is read again; another connection's skip of the same project logs on its own.
+    #[test]
+    fn a_lasting_skip_logs_when_it_starts_changes_and_clears() {
+        static SEEN: Repeats<(Uuid, Uuid)> = Repeats::new();
+        let (grant, other, project) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let at = |grant, dropped| drop_log(&SEEN, (grant, project), dropped);
+        assert_eq!(at(grant, None), DropLog::Quiet);
+        assert_eq!(
+            at(grant, Some(Dropped::Forbidden)),
+            DropLog::Started(Dropped::Forbidden)
+        );
+        assert_eq!(at(grant, Some(Dropped::Forbidden)), DropLog::Quiet);
+        assert_eq!(
+            at(other, Some(Dropped::Forbidden)),
+            DropLog::Started(Dropped::Forbidden)
+        );
+        assert_eq!(
+            at(grant, Some(Dropped::Uncovered)),
+            DropLog::Started(Dropped::Uncovered)
+        );
+        assert_eq!(at(grant, None), DropLog::Cleared);
+        assert_eq!(at(grant, None), DropLog::Quiet);
     }
 }

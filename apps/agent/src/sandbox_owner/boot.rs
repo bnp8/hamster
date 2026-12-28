@@ -242,7 +242,7 @@ fn model_relay_environment(config: &ExecutionConfig) -> String {
 /// Public material the private ingress uses to verify Studio for one generation.
 pub fn verifier(activation: &Value) -> Result<(String, system_identity::Principal)> {
     let key = activation["key"].as_str().context("activation key")?;
-    let session = system_identity::proof::SigningKey::derive(key, "system-to-agent")?;
+    let session = system_identity::proof::SigningKey::derive_p384(key, "system-to-agent")?;
     Ok((
         session.public_key(),
         serde_json::from_value(activation["systemPrincipal"].clone())?,
@@ -349,13 +349,24 @@ fn project_environment(activation: &Value) -> Result<String> {
 }
 
 pub fn prepare(config: &Config, binding: &Binding, activation: &Value) -> Result<Files> {
+    let execution = std::fs::read(config.root.join("execution.json")).context("execution.json")?;
+    prepare_with_execution(config, binding, activation, &execution)
+}
+
+/// Prepare from the same immutable grant bytes checked by explicit maintenance.
+pub(super) fn prepare_with_execution(
+    config: &Config,
+    binding: &Binding,
+    activation: &Value,
+    execution: &[u8],
+) -> Result<Files> {
     let key = activation["key"].as_str().context("activation key")?;
     let system: system_identity::Principal =
         serde_json::from_value(activation["systemPrincipal"].clone())?;
     let agent: system_identity::Principal =
         serde_json::from_value(activation["agentPrincipal"].clone())?;
-    let session = system_identity::proof::SigningKey::derive(key, "system-to-agent")?;
-    let callback = system_identity::proof::SigningKey::derive(key, "agent-to-system")?;
+    let session = system_identity::proof::SigningKey::derive_p384(key, "system-to-agent")?;
+    let callback = system_identity::proof::SigningKey::derive_p384(key, "agent-to-system")?;
     let directory = config
         .root
         .join(format!(".boot-{}", uuid::Uuid::new_v4().simple()));
@@ -368,8 +379,7 @@ pub fn prepare(config: &Config, binding: &Binding, activation: &Value) -> Result
         directory,
         names: vec![],
     };
-    let execution = std::fs::read(config.root.join("execution.json")).context("execution.json")?;
-    let execution: Value = serde_json::from_slice(&execution)?;
+    let execution: Value = serde_json::from_slice(execution)?;
     let mut environment = [
         ("SYSTEM_SESSION_VERIFY_KEY", session.public_key()),
         ("SYSTEM_SESSION_PRINCIPAL", serde_json::to_string(&system)?),
@@ -902,6 +912,18 @@ mod tests {
         ] {
             assert!(!environment.contains(forbidden), "{forbidden}");
         }
+        let bedrock =
+            ExecutionConfig::parse("studio", "bedrock", Some("us.anthropic.claude-sonnet-5-5"))
+                .unwrap();
+        let bedrock_environment = model_relay_environment(&bedrock);
+        assert!(bedrock_environment.contains("SYSTEM_AGENT_MODEL_PROVIDER='bedrock'\n"));
+        assert!(
+            bedrock_environment
+                .contains("SYSTEM_AGENT_MODEL_ID='us.anthropic.claude-sonnet-5-5'\n")
+        );
+        assert_eq!(bedrock_environment.lines().count(), 6);
+        assert!(!bedrock_environment.contains("AWS_"));
+        assert!(!bedrock_environment.contains("GOOGLE_"));
         let explicit = ExecutionConfig::parse("studio", "openai", Some("gpt-exact-model")).unwrap();
         let environment = model_relay_environment(&explicit);
         assert!(environment.contains("SYSTEM_AGENT_MODEL_PROVIDER='openai'\n"));

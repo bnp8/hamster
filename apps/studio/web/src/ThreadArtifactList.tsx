@@ -16,6 +16,7 @@ import { knowledgeIcon } from "./knowledge-icon";
 import { pausedDeliveries, spendLine, threadPullRequest, workRecoveryNotice } from "./work-summary-text.mjs";
 import type { TeamWorkAttention, TeamWorkStatus, ThreadDetail } from "./thread-shapes";
 import { TeamQuestionAnswer, type QuestionAnswering } from "./TeamQuestionAnswer";
+import { SettingsText } from "./components/SettingsText";
 import "./lifecycle-panel.css";
 
 /** Why the work is waiting, derived by Studio from stored state. */
@@ -48,19 +49,21 @@ export function ThreadQuestions({ work, members = [], answering }: { work?: Team
 }
 
 /** Everything produced by the thread, followed by its related artifact rows. */
-export function ThreadArtifactList({ thread, onOpenArtifact, onStartDelivery, children, hasRelated = false }: {
+export function ThreadArtifactList({ thread, onOpenArtifact, onStartDelivery, children, hasRelated = false, working = false }: {
   thread: Pick<ThreadDetail, "id" | "projectId" | "records" | "knowledgeProposals" | "teamWork" | "title">;
   onOpenArtifact: (id: string) => void;
   onStartDelivery?: () => void;
   children?: ReactNode;
   hasRelated?: boolean;
+  /** The thread's work is moving now, so its delivery sandbox's status shimmers. */
+  working?: boolean;
 }) {
   const changes = threadChanges(thread);
   const artifacts = threadArtifacts(thread);
   return <section className="min-w-0" aria-label="Artifacts">
     {changes.length || artifacts.length || hasRelated ? <DividedList aria-label="Artifacts">
       {changes.map(change => <li key={change.key}><ChangeRow change={change} /></li>)}
-      {artifacts.map(artifact => <ArtifactRow key={artifact.key} artifact={artifact} thread={thread} onOpenArtifact={onOpenArtifact} />)}
+      {artifacts.map(artifact => <ArtifactRow key={artifact.key} artifact={artifact} thread={thread} onOpenArtifact={onOpenArtifact} working={working} />)}
       {children}
     </DividedList> : <EmptyList message="Nothing produced yet." action={onStartDelivery ? { label: "Start delivery", onClick: onStartDelivery } : undefined} />}
   </section>;
@@ -71,10 +74,11 @@ function ChangeRow({ change }: { change: ChangeArtifact }) {
     href={change.href} trailing={<StatusPill tone={change.tone ?? undefined}>{change.label}</StatusPill>} />;
 }
 
-function ArtifactRow({ artifact, thread, onOpenArtifact }: {
+function ArtifactRow({ artifact, thread, onOpenArtifact, working }: {
   artifact: ThreadArtifact;
   thread: Pick<ThreadDetail, "projectId" | "teamWork">;
   onOpenArtifact: (id: string) => void;
+  working: boolean;
 }) {
   if (artifact.kind === "knowledge") {
     const Icon = knowledgeIcon(artifact.type);
@@ -85,12 +89,13 @@ function ArtifactRow({ artifact, thread, onOpenArtifact }: {
         onClick={artifact.artifactId ? () => onOpenArtifact(artifact.artifactId!) : undefined} href={artifact.href ?? undefined} />
     </li>;
   }
-  return <SandboxRow artifact={artifact} work={thread.teamWork} />;
+  return <SandboxRow artifact={artifact} work={thread.teamWork} working={working} />;
 }
 
 /** A preview has its own destination; otherwise stored details stay behind the shared disclosure. */
-function SandboxRow({ artifact, work }: { artifact: Extract<ThreadArtifact, { kind: "sandbox" }>; work?: TeamWorkStatus }) {
-  const status = artifact.status ? <StatusPill>{artifact.status}</StatusPill> : undefined;
+function SandboxRow({ artifact, work, working }: { artifact: Extract<ThreadArtifact, { kind: "sandbox" }>; work?: TeamWorkStatus; working: boolean }) {
+  const running = working && work?.state === "running" && work.workspace?.phase !== "suspended";
+  const status = artifact.status ? <StatusPill working={running}>{artifact.status}</StatusPill> : undefined;
   // Its size and whether it can run Docker, as Settings > Delivery names them: "Large, with Docker".
   const shape = artifact.shape ?? undefined;
   if (artifact.href) return <li><ListRow icon={<Box size={18} aria-hidden="true" />} title={artifact.title}
@@ -114,14 +119,14 @@ function SandboxDetail({ work, summary, report }: { work?: TeamWorkStatus; summa
   const details = Boolean(report || repositories.length || work?.scopeBinding);
   if (!summary && !notice && !spend && !pullRequest && !waiting && !details && !exhausted.length) return null;
   return <>
-    {summary && <p className="text-foreground">{summary}</p>}
+    {summary && <p className="text-foreground"><SettingsText text={summary} /></p>}
     {notice && <p role="status" className={notice.quiet ? "recovery-notice recovery-notice-quiet" : "recovery-notice"}><strong>{notice.title}.</strong> {notice.detail}</p>}
     {waiting && <p>{waiting}</p>}
     {spend && <p>{spend}</p>}
     {pullRequest && <p><Button variant="link" size="sm" render={<a href={pullRequest.href} target="_blank" rel="noreferrer" />} nativeButton={false}>{pullRequest.label}</Button></p>}
     {exhausted.map(delivery => <p key={delivery.id}>Message delivery paused after {delivery.attempts} {delivery.attempts === 1 ? "attempt" : "attempts"}. An authorized teammate can retry this delivery through their connected agent.</p>)}
     {details && <>
-      {report && <MarkdownView compact content={report} />}
+      {report && <MarkdownView compact linkifySettings content={report} />}
       {repositories.length > 0 && <ul className="m-0 my-2 grid list-none gap-1 p-0 [&_code]:text-xs" aria-label="Repositories">
         {repositories.map(repository => <li key={`${repository.name}:${repository.branch}`}>
           {repository.name} · <code>{repository.branch}</code> · <code title={repository.commit}>{repository.commit.slice(0, 7)}</code>

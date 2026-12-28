@@ -8,7 +8,7 @@ import { lifecycleFor } from "./lifecycle.mjs";
 import { PanelContentHeader } from "./components/PanelContentHeader";
 import { PageContent } from "./components/PageContent";
 import { EmptyList } from "./components/EmptyList";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronRight, FileCode2, RotateCw, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PageTabs } from "./components/PageTabs";
@@ -25,9 +25,13 @@ export function PrototypePanel({thread,command,currentUserId}:{thread:ThreadDeta
   const [error,setError]=useState("");
   const [acceptError,setAcceptError]=useState("");
   const [pending,setPending]=useState(false);
+  // Only while the command runs: its answer brings the thread, which then says whether the preview is accepted.
+  // An acceptance can lapse later, and the button must then offer it again.
+  const [optimisticAccepted,setOptimisticAccepted]=useState(false);
   const lifecycle=lifecycleFor(thread);
   const [selectedVersion,setSelectedVersion]=useVersionSelection(`${thread.id}:prototype`,"");
   const version:any=lifecycle.versions.find((v:any)=>v.id===selectedVersion)||lifecycle.versions.find((v:any)=>v.id===lifecycle.currentVersionId);
+  useEffect(()=>{setOptimisticAccepted(false);},[thread.id,version?.id]);
   const [revisionText,setRevisionText,clearRevision]=useLocalDraft([thread.id,"prototype",version?.id||"none","revision"]);
   const repository=jobsFor(thread).build.repository;
   const record=thread.records.prototypes.find((p:any)=>p.revision===version?.number);
@@ -56,7 +60,7 @@ export function PrototypePanel({thread,command,currentUserId}:{thread:ThreadDeta
       </div>
     </div>
     <div hidden={view!=="preview"} className="prototype-running">
-      {activeUrl ? <iframe key={`${version.id}:${refresh}`} src={activeUrl} title={`Preview version ${version.number}`} referrerPolicy="no-referrer" sandbox="allow-scripts allow-forms allow-same-origin allow-popups" style={{width:"100%",minHeight:520,border:0}}/> : <p className="prototype-summary" role="status">{version.preview?.status === "failed" ? "Preview failed." : "This version’s preview is unavailable."}</p>}
+      {activeUrl ? <iframe key={`${version.id}:${refresh}`} src={activeUrl} title={`Preview version ${version.number}`} referrerPolicy="no-referrer" sandbox="allow-scripts allow-forms allow-same-origin allow-popups" style={{width:"100%",minHeight:520,border:0}}/> : <PreviewMissing failed={version.preview?.status === "failed"} current={currentSelection} canRevise={!!command&&currentExecution} onShowChanges={()=>setView("changes")} onShowCurrent={()=>setSelectedVersion("")}/>}
       {(version.preview?.checks||[]).length>0&&<section className="lifecycle-section" aria-label="Acceptance checks"><PanelContentHeader title="Acceptance checks"/><DividedList>{version.preview.checks.map((check:any)=><CheckEvidenceRow key={check.id} label={check.label||check.name} status={check.status} evidence={check.evidence}/>)}</DividedList></section>}
     </div>
     <section hidden={view!=="changes"} className="prototype-changes" aria-label="Prototype changes">
@@ -64,10 +68,21 @@ export function PrototypePanel({thread,command,currentUserId}:{thread:ThreadDeta
       {repository&&<p className="prototype-summary"><a href={repository} target="_blank" rel="noreferrer">Source repository</a></p>}
       {changes.length===0 ? <p className="prototype-summary">Changes are unavailable for this version.</p> : <div className="prototype-change-list">{changes.map((change:any,index:number)=><article className="prototype-change" key={change.id||index}><h3>{change.title||change.path}</h3>{change.summary&&<p>{change.summary}</p>}{change.diff&&<SourceFile filename={change.path||change.title} source={change.diff}/>} {(change.files||[]).map((file:any)=><SourceFile key={file.path} filename={file.path} source={file.diff||file.content||""}/>)}</article>)}</div>}
     </section>
-    {validUrl && command && thread.permissions?.approve && <Button disabled={pending||!activePreview||acceptedPreview} onClick={async()=>{setPending(true);setAcceptError("");await runAction(()=>command("accept",{commit:version.commit,validationId:version.id,previewId:version.previewId,artifactDigest:version.artifactDigest}),{toastId:"prototype:accept",onUncertain:setAcceptError});setPending(false);}}>{acceptedPreview?"Accepted":"Accept preview"}</Button>}
+    {validUrl && command && thread.permissions?.approve && <Button disabled={pending||!activePreview||acceptedPreview||optimisticAccepted} onClick={async()=>{setPending(true);setAcceptError("");setOptimisticAccepted(true);await runAction(()=>command("accept",{commit:version.commit,validationId:version.id,previewId:version.previewId,artifactDigest:version.artifactDigest}),{toastId:"prototype:accept",onUncertain:setAcceptError});setOptimisticAccepted(false);setPending(false);}}>{(acceptedPreview||optimisticAccepted)?"Accepted":"Accept preview"}</Button>}
     {acceptError&&<p role="alert">{acceptError}</p>}
     <LifecyclePanel thread={thread} command={command} currentUserId={currentUserId} versionId={version.id}/>
   </PageContent>;
+}
+/** Why no live preview shows, with the step that exists in that state: only the current version runs one,
+ * a failed start leaves the built changes to read (and Revise, when it can run), and a starting preview appears
+ * here by itself. */
+function PreviewMissing({failed,current,canRevise,onShowChanges,onShowCurrent}:{failed:boolean;current:boolean;canRevise:boolean;onShowChanges:()=>void;onShowCurrent:()=>void}) {
+  const [message,action,onAction]=!current
+    ? ["Only the current version has a live preview.","Show the current version",onShowCurrent]
+    : failed
+      ? [`The preview didn’t start. See what was built${canRevise?", or use Revise to describe a fix":""}.`,"See the changes",onShowChanges]
+      : ["The preview isn’t ready yet. It shows here when it starts.","See the changes",onShowChanges];
+  return <div className="prototype-summary flex flex-wrap items-center gap-2" role="status"><span>{message}</span><Button size="sm" variant="outline" onClick={onAction}>{action}</Button></div>;
 }
 function SourceFile({filename,source}:{filename:string;source:string}) {
  return <details className="prototype-source-file"><summary><ChevronRight size={13} className="prototype-file-chevron"/><FileCode2 size={14}/><span>{filename}</span></summary><div className="prototype-code" role="region" aria-label={`${filename} changes`} tabIndex={0}><pre><code>{source}</code></pre></div></details>;

@@ -93,6 +93,22 @@ impl Session {
         (status, serde_json::from_slice(&body).unwrap_or_default())
     }
 
+    pub(crate) async fn post(
+        &self,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        self.send("POST", uri, body).await
+    }
+
+    pub(crate) async fn put(
+        &self,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        self.send("PUT", uri, body).await
+    }
+
     async fn upload(&self, path: &str, bytes: Vec<u8>) -> StatusCode {
         let request = Request::put(path).body(Body::from(bytes)).unwrap();
         self.app.clone().oneshot(request).await.unwrap().status()
@@ -171,7 +187,7 @@ pub(crate) async fn thread(pool: &sqlx::PgPool, org: Uuid, project: Uuid, creato
     thread
 }
 
-fn new(
+pub(crate) fn new(
     org: Uuid,
     project: Uuid,
     uploader: Uuid,
@@ -192,7 +208,7 @@ fn new(
     }
 }
 
-fn on(thread: Uuid) -> Target {
+pub(crate) fn on(thread: Uuid) -> Target {
     Target::new(TargetRef::Thread(thread), Source::Local)
 }
 
@@ -263,6 +279,58 @@ async fn postgres_media_lives_while_attached_and_is_served_to_target_readers() -
         let (status, _, _) = as_outsider.get(&format!("/api/v1/media/{}", Uuid::new_v4()), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
+        // Unauthenticated requests: non-document clients get 401; browser document navigations
+        // redirect to sign-in with canonical `next` (preserving theme and lifting OIDC error/MFA
+        // params so sign-in cannot loop); `/preview` always returns 401.
+        let anon = |uri: &str, headers: &[(&str, &str)]| {
+            let app = app.clone();
+            let mut req = Request::get(uri);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            async move {
+                let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                (resp.status(), resp.headers().clone())
+            }
+        };
+        let (status, _) = anon(&uri, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = anon(&uri, &[("Accept", "*/*")]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, headers) = anon(&uri, &[("Sec-Fetch-Dest", "document")]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            headers["location"],
+            format!("/?next=%2Fapi%2Fv1%2Fmedia%2F{}", item.id)
+        );
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["referrer-policy"], "no-referrer");
+        let (status, headers) = anon(
+            &format!("{uri}?theme=dark"),
+            &[("Sec-Fetch-Dest", "document")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            headers["location"],
+            format!("/?next=%2Fapi%2Fv1%2Fmedia%2F{}%3Ftheme%3Ddark", item.id)
+        );
+        let (status, headers) = anon(
+            &format!("{uri}?identityError=accessDenied"),
+            &[("Sec-Fetch-Dest", "document")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            headers["location"],
+            format!(
+                "/?identityError=accessDenied&next=%2Fapi%2Fv1%2Fmedia%2F{}",
+                item.id
+            )
+        );
+        let (status, _) = anon(&format!("{uri}/preview"), &[("Sec-Fetch-Dest", "document")]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
         // An unattached item is its uploader's alone until something attaches it.
         let draft_bytes = png(320, 200);
         let draft = create(&state, new(org, project, owner, &draft_bytes, "image/png", vec![])).await?;
@@ -327,6 +395,8 @@ async fn postgres_media_lives_while_attached_and_is_served_to_target_readers() -
         let (status, headers, body) = as_reader.get(&format!("/api/v1/media/{}", video.id), None).await;
         assert_eq!((status, body), (StatusCode::OK, clip));
         assert_eq!(headers["content-type"], "video/mp4");
+        assert!(headers.get("content-security-policy").is_none(), "Chrome plays no video opened as its own tab under `sandbox`");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
         let (status, headers, _) = as_reader.get(&format!("/api/v1/media/{}/preview", video.id), None).await;
         assert_eq!((status, &headers["content-type"]), (StatusCode::OK, &"image/jpeg".parse()?));
         assert!(matches!(create(&state, NewMedia { poster: Some(video.id), ..new(org, project, owner, &mp4(), "video/mp4", vec![]) }).await, Err(AppError::Invalid(_))), "a poster is an image");
@@ -368,7 +438,23 @@ async fn postgres_media_lives_while_attached_and_is_served_to_target_readers() -
             .bind(vec![stale.id, lonely.id]).execute(&pool).await?;
         let late = finish(&state, stale.id, owner, shot.clone()).await;
         assert!(matches!(&late, Err(AppError::Invalid(message)) if message.contains("expired")), "{late:?}");
-        assert_eq!(sweep(&state).await?, sweep::Swept { expired: 2, purged: 2, links: 0 });
+        // The sweeper waits for the organization before it holds an item, so a guarded change
+        // that already has the organization can still lock those items.
+        let mut change = pool.begin().await?;
+        sqlx::query("SELECT 1 FROM organizations WHERE id=$1 FOR UPDATE").bind(org).execute(&mut *change).await?;
+        let sweeping = tokio::spawn({ let state = state.clone(); async move { sweep(&state).await } });
+        let mut waits = false;
+        for _ in 0..100 {
+            waits = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0)").fetch_one(&pool).await?;
+            if waits { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(waits, "the sweeper waits for the organization");
+        let free: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM media WHERE id=ANY($1) FOR UPDATE SKIP LOCKED")
+            .bind(vec![stale.id, lonely.id]).fetch_all(&mut *change).await?;
+        assert_eq!(free.len(), 2, "and holds none of its items meanwhile");
+        change.rollback().await?;
+        assert_eq!(sweeping.await??, sweep::Swept { expired: 2, purged: 2, links: 0 });
         assert!(attachments(&state, stale.id).await?.is_empty(), "an expired upload's attachments go with it");
         assert!(storage.read(lonely.object.as_ref().unwrap()).await.is_err());
         assert_eq!(item_state(&pool, lonely.id).await, "deleted");
@@ -558,17 +644,21 @@ async fn postgres_composer_media_attach_with_their_message_and_reach_the_agent_a
         let pending = attach_to_message(&state, &mut *pool.acquire().await?, owner, thread_id, &[item.id]).await;
         assert!(matches!(&pending, Err(AppError::Invalid(m)) if m.contains("still uploading")), "{pending:?}");
         let item = finish(&state, item.id, owner, shot).await?;
-        assert!(thread_media(&state, thread_id).await?.is_empty(), "nothing shows before the message");
+        assert!(thread_media(&state, owner, org, thread_id).await?.is_empty(), "nothing shows before the message");
         let foreign = attach_to_message(&state, &mut *pool.acquire().await?, outsider, thread_id, &[item.id]).await;
         assert!(matches!(&foreign, Err(AppError::Invalid(m)) if m.contains("missing")), "{foreign:?}");
 
         // Storing the message attaches it to the thread, once, as a composer item.
+        sqlx::query("INSERT INTO workspace_threads(id,title,brief) VALUES($1,'Plans','Pick one')")
+            .bind(thread_id).execute(&pool).await?;
+        sqlx::query("INSERT INTO workspace_messages(id,thread_id,author_id,text,operation_id,provenance) VALUES($1,$2,$3,'Look','look',$4)")
+            .bind(Uuid::new_v4()).bind(thread_id).bind(owner).bind(json!({"mediaIds": [item.id]})).execute(&pool).await?;
         for _ in 0..2 {
             let mut tx = pool.begin().await?;
             attach_to_message(&state, &mut tx, owner, thread_id, &[item.id]).await?;
             tx.commit().await?;
         }
-        let listed = thread_media(&state, thread_id).await?;
+        let listed = thread_media(&state, owner, org, thread_id).await?;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["id"], json!(item.id));
         assert_eq!(listed[0]["source"], "composer");
@@ -606,3 +696,9 @@ mod layout_db;
 
 #[path = "delivery_tests.rs"]
 mod delivery_db;
+
+#[path = "chief_layout_tests.rs"]
+mod chief_layout_db;
+
+#[path = "sent_tests.rs"]
+mod sent_db;

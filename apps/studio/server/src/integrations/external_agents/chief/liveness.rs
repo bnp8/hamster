@@ -42,6 +42,11 @@ pub(super) fn workspace_starting_summary(waited: Span) -> String {
         WORKSPACE_STARTING.to_owned()
     }
 }
+/// The summary of a queued ask whose workspace waits to start for the reason `why`
+/// (`admission::WAITING`). How long that takes is not known, so it names no time of its own.
+pub(super) fn workspace_waiting_summary(why: &str) -> String {
+    format!("{why} {PRODUCT_NAME} sends the ask when it is up.")
+}
 /// Why an ask was refused or failed; each queued one is recorded once and never sent later.
 pub(crate) const NOT_DELIVERED: &str = "Studio could not deliver this ask to Chief.";
 pub(crate) const NOT_SENT: &str =
@@ -59,16 +64,23 @@ pub(super) struct Facts {
     /// The latest session's end reason, when it ended after the ask was delivered.
     pub ended: Option<String>,
     pub last_event: Option<DateTime<Utc>>,
+    /// When a person last answered one of the conversation's questions. An answer wakes a
+    /// turn that waited on it, so silence counts from the answer, not from the question.
+    pub last_answer: Option<DateTime<Utc>>,
     /// Whether the agent has recorded receiving the ask.
     pub received: bool,
     /// Studio's dispatcher still owns the ask (`Delivery::queued`) and the agent has not
     /// recorded receiving it.
     pub queued: bool,
+    /// Why the workspace a queued ask waits for does not start yet, when that is known.
+    pub waiting: Option<String>,
     pub asked_at: DateTime<Utc>,
     /// A model or tool call of the ask's turn that has not finished.
     pub open_call: Option<Call>,
-    /// When the sandbox or session generation that ran the ask was replaced, if it was.
+    /// When the sandbox that ran the ask was replaced, if it was.
     pub replaced: Option<DateTime<Utc>>,
+    /// A newer harness session superseded this ask without a later delivery.
+    pub restarted: Option<DateTime<Utc>>,
 }
 
 /// A call the harness started and has not finished.
@@ -117,6 +129,7 @@ pub(super) fn open_call(turn: &[Value]) -> Option<Call> {
 /// One message Studio delivered (or is delivering) into the conversation.
 #[derive(Debug, Clone)]
 pub(super) struct Delivery {
+    pub actor: Uuid,
     pub operation: String,
     pub state: String,
     pub at: DateTime<Utc>,
@@ -126,9 +139,14 @@ pub(super) struct Delivery {
     /// settled, so the dispatcher sends it, or sends it again, until it is delivered or
     /// refused.
     pub queued: bool,
+    /// Why its workspace waits to start, when a send found that (`admission::WAITING`).
+    pub waiting: Option<String>,
+    /// Cancelled while queued: never sent, so the agent never received it.
+    pub withdrawn: bool,
 }
 
-/// The conversation's deliveries from its creator that Studio did not refuse, newest first.
+/// The conversation's deliveries, from its starter and any participant (`readers`), that
+/// Studio did not refuse, newest first.
 /// A refused send never reached the agent, so it neither starts a turn nor hides the
 /// answer to an earlier one.
 #[derive(Debug, Default)]
@@ -172,10 +190,14 @@ impl Deliveries {
         {
             return None;
         }
+        if delivery.withdrawn {
+            return None;
+        }
         let oldest_first = self
             .accepted
             .iter()
             .rev()
+            .filter(|d| !d.withdrawn)
             .position(|d| d.operation == delivery.operation)?;
         received.get(oldest_first).map(|id| (*id).to_owned())
     }
@@ -189,8 +211,9 @@ impl Deliveries {
 }
 
 pub(super) async fn deliveries(state: &AppState, conversation: Uuid) -> AppResult<Deliveries> {
-    let rows = sqlx::query("SELECT c.org_id,o.actor_id,o.operation_id,o.state,COALESCE(o.request->>'browserAdmission'='true',false) AND o.state IN ('pending','dispatching','unknown') AS queued,o.updated_at FROM agent_conversations c JOIN backend_operations o ON o.org_id=c.org_id AND o.actor_id=c.creator_id AND o.resource_id=c.id WHERE c.id=$1 AND o.action='agent_message' ORDER BY o.updated_at DESC LIMIT 500")
+    let rows = sqlx::query("SELECT c.org_id,o.actor_id,CASE WHEN c.thread_id IS NULL OR c.thread_id=c.org_id THEN c.creator_id ELSE o.actor_id END AS session_actor,o.operation_id,o.state,o.result->>'reason' IS NOT DISTINCT FROM 'cancelled' AS withdrawn,COALESCE(o.request->>'browserAdmission'='true',false) AND o.state IN ('pending','dispatching','unknown') AS queued,CASE WHEN o.result->>'code'=$2 THEN o.result->>'error' END AS waiting,o.updated_at FROM agent_conversations c JOIN backend_operations o ON o.org_id=c.org_id AND o.resource_id=c.id WHERE c.id=$1 AND o.action='agent_message' ORDER BY o.updated_at DESC LIMIT 500")
         .bind(conversation)
+        .bind(crate::integrations::conversations::admission::WAITING)
         .fetch_all(&state.pool)
         .await?;
     // Without a configured service identity the order of received IDs still binds deliveries.
@@ -198,28 +221,35 @@ pub(super) async fn deliveries(state: &AppState, conversation: Uuid) -> AppResul
     let mut found = Deliveries::default();
     for row in rows {
         let state: String = row.get("state");
-        if state == "rejected" {
+        // An ask its asker cancelled while it was queued stays the ask a read reports.
+        let withdrawn: bool = row.get("withdrawn");
+        if state == "rejected" && !withdrawn {
             found.refused = true;
             continue;
         }
         let operation: String = row.get("operation_id");
         found.accepted.push(Delivery {
+            actor: row.get("actor_id"),
             eve: principal
                 .as_ref()
                 .map(|principal| {
+                    // Namespaced by the session's actor, keyed by the sender's message.
                     let actor: Uuid = row.get("actor_id");
-                    crate::intelligence::presentation::eve_delivery(
+                    crate::integrations::conversations::turns::message_delivery(
                         principal,
                         row.get("org_id"),
                         conversation,
+                        row.get("session_actor"),
                         actor,
-                        &format!("{actor}:{operation}"),
+                        &operation,
                     )
                 })
                 .unwrap_or_default(),
             operation,
             state,
             queued: row.get("queued"),
+            waiting: row.get("waiting"),
+            withdrawn,
             at: row.get("updated_at"),
         });
     }
@@ -244,10 +274,10 @@ const ASK_AGAIN: &str = r#"Ask again (create discovery?key=<key>) with a new key
 const REDELIVER: &str = r#"Call the same tool again with the same path, key and body to deliver it now (it is delivered at most once), or with a new key to ask separately."#;
 
 pub(super) fn verdict(facts: &Facts, now: DateTime<Utc>) -> Verdict {
-    if let Some(reason) = &facts.ended {
+    if facts.ended.is_some() {
         return failed(
             "session_ended",
-            format!("Chief's session ended ({reason}) before it answered."),
+            "Chief's session ended before it answered.".into(),
             ASK_AGAIN,
         );
     }
@@ -269,7 +299,10 @@ pub(super) fn verdict(facts: &Facts, now: DateTime<Utc>) -> Verdict {
         return Verdict::Working {
             last_activity: (*at).max(facts.asked_at),
             stalled: Some(json!({
-                "reason": WORKSPACE_STARTING,
+                "reason": facts.waiting.as_deref().map_or_else(
+                    || WORKSPACE_STARTING.to_owned(),
+                    workspace_waiting_summary,
+                ),
                 "recovery": "Keep reading discovery/<invocationId>; do not ask again.",
             })),
         };
@@ -286,6 +319,7 @@ pub(super) fn verdict(facts: &Facts, now: DateTime<Utc>) -> Verdict {
     let last_activity = facts
         .last_event
         .into_iter()
+        .chain(facts.last_answer)
         .chain(unconfirmed)
         .chain([facts.asked_at])
         .max()
@@ -308,6 +342,13 @@ pub(super) fn verdict(facts: &Facts, now: DateTime<Utc>) -> Verdict {
         return failed(
             "sandbox_replaced",
             "Chief's sandbox was replaced after this ask's last activity, so its run stopped. The ask is treated as lost.".into(),
+            ASK_AGAIN,
+        );
+    }
+    if facts.restarted.is_some_and(|at| at >= last_activity) {
+        return failed(
+            "session_ended",
+            "Chief's session restarted before it answered this ask.".into(),
             ASK_AGAIN,
         );
     }
@@ -360,17 +401,19 @@ pub(super) async fn facts(
     created: DateTime<Utc>,
 ) -> AppResult<Facts> {
     // The ask's sandbox is the one its latest session was bound to. It was replaced when the
-    // workspace now runs another sandbox, or none: a new generation that kept the sandbox
-    // keeps the session too (`transcripts::recover_workspace_session`).
+    // workspace now runs another sandbox, or none. A lost, stopping or suspended phase
+    // alone does not prove replacement: the same sandbox can resume its session
+    // (`transcripts::recover_workspace_session`).
     let row = sqlx::query(
         "SELECT \
            s.ended_reason AS ended, s.ended_at, s.generation AS session_generation, s.created_at AS session_created, \
            (SELECT recorded_at FROM conversation_events e WHERE e.conversation_id=c.id ORDER BY e.generation DESC, e.harness_index DESC LIMIT 1) AS last_event, \
            (SELECT generation FROM conversation_events e WHERE e.conversation_id=c.id ORDER BY e.generation DESC, e.harness_index DESC LIMIT 1) AS event_generation, \
-           (SELECT o.result FROM backend_operations o WHERE o.org_id=c.org_id AND o.actor_id=c.creator_id AND o.resource_id=c.id AND o.action='agent_message' AND o.state='rejected' AND o.result ? 'reason' ORDER BY o.updated_at DESC LIMIT 1) AS refusal, \
+           (SELECT max(i.replied_at) FROM intelligence_native_inputs i WHERE i.conversation_id=c.id) AS last_answer, \
+           (SELECT o.result FROM backend_operations o WHERE o.org_id=c.org_id AND o.resource_id=c.id AND o.action='agent_message' AND o.state='rejected' AND o.result ? 'reason' ORDER BY o.updated_at DESC LIMIT 1) AS refusal, \
            EXISTS(SELECT 1 FROM model_call_permits p WHERE p.conversation_id=c.id AND p.completion IS NULL AND p.deadline>now()) AS model_open, \
            (SELECT COALESCE(GREATEST(b.revoked_at, w.updated_at), now()) FROM team_workspace_bindings b LEFT JOIN team_workspaces w ON w.project_id=b.project_id \
-              WHERE b.id=s.route_binding AND (w.project_id IS NULL OR w.phase IN ('stopping','suspended','lost') OR w.sandbox_id IS DISTINCT FROM b.sandbox_id)) AS sandbox_replaced \
+              WHERE b.id=s.route_binding AND (w.project_id IS NULL OR w.sandbox_id IS DISTINCT FROM b.sandbox_id)) AS sandbox_replaced \
          FROM agent_conversations c \
          LEFT JOIN LATERAL (SELECT * FROM conversation_sessions s WHERE s.conversation_id=c.id ORDER BY s.generation DESC LIMIT 1) s ON true \
          WHERE c.id=$1",
@@ -392,17 +435,14 @@ pub(super) async fn facts(
     // A newer session generation than the one that recorded the ask's events replaced it,
     // unless a later delivery started that generation.
     let later = ask.is_some_and(|a| !deliveries.later(a).is_empty());
-    let session_replaced = row
+    let restarted = row
         .get::<Option<i64>, _>("session_generation")
         .zip(row.get::<Option<i64>, _>("event_generation"))
         .filter(|(session, events)| received && !sending && !later && session > events)
         .and_then(|_| row.get::<Option<DateTime<Utc>>, _>("session_created"));
     let replaced = row
         .get::<Option<DateTime<Utc>>, _>("sandbox_replaced")
-        .filter(|_| !sending)
-        .into_iter()
-        .chain(session_replaced)
-        .max();
+        .filter(|_| !sending);
     let open_call =
         open_call(turn).or_else(|| row.get::<bool, _>("model_open").then_some(Call::Model));
     Ok(Facts {
@@ -411,11 +451,14 @@ pub(super) async fn facts(
         refusal: row.get("refusal"),
         ended,
         last_event: row.get("last_event"),
+        last_answer: row.get("last_answer"),
         received,
         queued: !received && ask.is_some_and(|d| d.queued),
+        waiting: ask.and_then(|d| d.waiting.clone()),
         asked_at: asked_at(ask, created),
         open_call,
         replaced,
+        restarted,
     })
 }
 
@@ -456,6 +499,22 @@ mod tests {
             ..Facts::default()
         };
         assert!(working(&facts).is_none());
+    }
+
+    #[test]
+    fn a_late_answer_restarts_the_silence_clock() {
+        let facts = Facts {
+            delivery: Some(("complete".into(), at(30))),
+            last_event: Some(at(11)),
+            last_answer: Some(at(1)),
+            received: true,
+            asked_at: at(30),
+            ..Facts::default()
+        };
+        assert!(
+            working(&facts).is_none(),
+            "a question answered a minute ago is not a silent ask"
+        );
     }
 
     #[test]
@@ -536,6 +595,22 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_ask_says_why_its_workspace_waits() {
+        let facts = Facts {
+            delivery: Some(("pending".into(), at(90))),
+            queued: true,
+            waiting: Some("Chief's workspace is waiting for space to start.".into()),
+            asked_at: at(90),
+            ..Facts::default()
+        };
+        let stalled = working(&facts).expect("a queued ask says why it waits");
+        assert_eq!(
+            stalled["reason"],
+            "Chief's workspace is waiting for space to start. Hamster sends the ask when it is up."
+        );
+    }
+
+    #[test]
     fn a_slow_workspace_start_says_so_and_never_says_it_finished() {
         assert_eq!(
             workspace_starting_summary(Span::seconds(30)),
@@ -563,7 +638,10 @@ mod tests {
         };
         let error = failure(&facts);
         assert_eq!(error["reason"], "session_ended");
-        assert!(error["message"].as_str().unwrap().contains("replaced"));
+        assert_eq!(
+            error["message"],
+            "Chief's session ended before it answered."
+        );
     }
 
     #[test]
@@ -622,6 +700,28 @@ mod tests {
         // Events recorded after the move came from the new sandbox: the run goes on.
         facts.replaced = Some(at(3));
         assert!(working(&facts).is_none());
+    }
+
+    #[test]
+    fn a_new_session_is_not_reported_as_a_replaced_sandbox() {
+        let mut facts = Facts {
+            delivery: Some(("complete".into(), at(3))),
+            last_event: Some(at(2)),
+            received: true,
+            asked_at: at(3),
+            restarted: Some(at(1)),
+            ..Facts::default()
+        };
+        let error = failure(&facts);
+        assert_eq!(error["reason"], "session_ended");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("session restarted")
+        );
+        facts.last_event = Some(Utc::now());
+        assert!(working(&facts).is_none(), "a resumed ask keeps working");
     }
 
     #[test]

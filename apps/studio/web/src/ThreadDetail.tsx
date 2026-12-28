@@ -1,3 +1,5 @@
+import { ThreadBuildGuide } from "./ThreadBuildGuide";
+import type { FirstRunStatus } from "./first-run";
 import { ThreadQuestions } from "./ThreadArtifactList";
 import { FollowsFrom, ThreadClosure } from "./ThreadClosure";
 import { ThreadWork } from "./ThreadWork";
@@ -5,13 +7,18 @@ import { ThreadActionsMenu, useTeamWorkActions, WorkStopConfirmation, type StopS
 import { AGENT_TAKES_TEXT_ONLY, canStop, deliveryAgentTakes, messagesReachChief } from "./work-summary-text.mjs";
 import { THREAD_WORDS } from "./mcp-apps-cards.mjs";
 import { ThreadActivityIndicator } from "./components/ThreadActivityIndicator";
+import { workEnded } from "./thread-activity.mjs";
 import { FailedTurn } from "./components/FailedTurn";
+import { ModelFallbackAsk } from "./components/ModelFallbackAsk";
 import type { ThreadActivityStatus } from "./useThreadActivityStatus";
 import { recoveryDividerIndex, recoveryDividerText } from "./recovery-notice.mjs";
-import { exchangeMessages, mergeJoins, shownMessages, timelineEvents, timelinePlacements, type MessageAbout, type Pickup, type TimelineEvent } from "./thread-timeline.mjs";
+import { activeHolds, exchangeMessages, helpWaiting, mergeJoins, remainingWork, shownMessages, timelineEvents, timelinePlacements, trailingSandboxStart, type HelpState, type MessageAbout, type Pickup, type TimelineEvent } from "./thread-timeline.mjs";
 import { PickupNotes } from "./components/PickupNotes";
 import { foldedNodes } from "./TimelineFold";
 import { AboutPill, ClampedText } from "./components/MessageAbout";
+import { HelpLabel } from "./components/HelpLabel";
+import { ClaimLabel, RemainingWork } from "./components/RemainingWork";
+import { ThreadStanding } from "./components/HoldBadge";
 import { inTimeOrder } from "./timeline-order.mjs";
 import { TimelineEventLine } from "./TimelineEventLine";
 import { previewPlacements } from "./preview-line.mjs";
@@ -20,9 +27,11 @@ import { walkthroughs } from "./walkthrough-line.mjs";
 import { MediaCard } from "./MediaCard";
 import { mediaCards, messageMediaCard, referencedMedia, screenshotsOutsideMedia, walkthroughCard } from "./media-card.mjs";
 import { useAgentConversation } from "./useAgentConversation";
-import { apiSession, type ThreadCommand, type Session } from "./api";
+import type { PageAgent } from "./agent-intelligence";
+import { ApiError, apiSession, type ThreadCommand, type Session } from "./api";
 import { pendingBubbles, reservationName } from "./message-outbox.mjs";
 import { threadMessages } from "./thread-message-send";
+import { wakeForThread } from "./chief-wake";
 import { runAction } from "./run-action";
 import { useMountEffect } from "./hooks/useMountEffect";
 import { UncertainLines, useThreadAction } from "./thread-action";
@@ -35,8 +44,10 @@ import {
   ThreadBackButton,
   ThreadMessageAction,
 } from "./components/ThreadNavigation";
+import { ThreadEvidence } from "./ThreadEvidence";
 import { useThreadViewState } from "./components/useThreadViewState";
 import { useFollowLatest } from "./components/useFollowLatest";
+import { useVirtualWindow, VIRTUAL_ROW } from "./hooks/useVirtualWindow";
 import { JumpToLatest } from "./components/JumpToLatest";
 import { useScrollbarSize } from "./components/useScrollbarSize";
 import { PRODUCT_NAME } from "./product-name.mjs";
@@ -71,13 +82,28 @@ import {
 import { conversationResource } from "./conversations.mjs";
 import { handoffContext } from "./jobs.mjs";
 import { normalizeThreadView } from "./thread-view.mjs";
-import { threadHash, threadRoute } from "./threads.mjs";
+import { threadRoute } from "./threads.mjs";
+import { effectiveHash, navigate as navigateUrl, threadUrl } from "./navigation.mjs";
 import { signalsHash } from "./signals.mjs";
 import { isSessionExpired, keepDraftForSignIn, takeExpiredDraft, SESSION_EXPIRED_MESSAGE } from "./session-expiry.mjs";
-import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
+import { cn } from "cn";
 import { Button } from "@/components/ui/button";
 import { WorkDrawer } from "./components/WorkDrawer";
+import { MilestoneBadge } from "./components/MilestoneBadge";
+import { ComposerMilestonePicker, type ExplicitCommentMilestone } from "./components/ComposerMilestonePicker";
+import { ThreadOverview } from "./components/ThreadOverview";
+import { deriveThreadContext, deriveVisualAids } from "./thread-overview.mjs";
+import {
+  isKeyMediaCard,
+  isKeyTimelineEvent,
+  messageMilestone,
+  resolveMilestoneMessageIndex,
+  threadMilestones,
+  type MilestoneTarget,
+} from "./thread-milestones.mjs";
+import { shortDate } from "./reader-dates.mjs";
 import type { ConversationNode, ThreadDetail } from "./thread-shapes";
 import type { UndeliveredMessage } from "./api";
 import { PrototypePanel } from "./PrototypePanel";
@@ -98,13 +124,16 @@ type View =
   | "people"
   | "journey"
   | "context"
+  | "evidence"
   | "artifacts";
 
 export function Detail({
+  firstRun, connectGuideUrl, browserOnly,
   thread,
   activity,
   command,
   currentUserId,
+  activeProjectId,
   projects,
   pinned,
   togglePin,
@@ -122,10 +151,16 @@ export function Detail({
   navigationNodes,
   inbox,
   needsYou = false,
+  agent,
 }: {
+  firstRun?: FirstRunStatus;
+  browserOnly?: boolean;
+  connectGuideUrl?: string | null;
   inbox?: ReactNode;
   /** The inbox has items waiting on the reader. */
   needsYou?: boolean;
+  /** What the page's repeated read says about the open conversation's agent. */
+  agent?: PageAgent;
   navigationNodes: { id: string; title: string; parentId: string | null }[];
   navigationKey: number;
   selectedRecordId?: string;
@@ -145,17 +180,18 @@ export function Detail({
   activity: ThreadActivityStatus;
   command: ThreadCommand;
   currentUserId: string;
+  activeProjectId?: string;
   projects: Session["projects"];
   pinned: boolean;
   togglePin: () => void;
 }) {
   const agentId=(conversation.id===thread.id || (conversation.object && conversation.object.kind!=="artifact"))?thread.conversationId:thread.records.artifacts.find((record)=>record.id===conversation.object?.recordId)?.conversationId||thread.discussions.find((discussion)=>discussion.id===conversation.id)?.conversationId;
-  const {messages:agentMessages,failedTurn,refusal:agentRefusal}=useAgentConversation(agentId ?? undefined);
+  const {messages:agentMessages,failedTurn,failedReason,refusal:agentRefusal,expectMessage}=useAgentConversation(agentId ?? undefined,agent);
   const messageArtifacts =
     conversation.id === thread.id
       ? artifactTimeline(conversation.messages, thread.records?.artifacts || [])
       : [];
-  const merged:(typeof conversation.messages[number]&{assistant?:boolean;files?:typeof messageArtifacts[number];metadata?:string|null;exchange?:boolean;outgoing?:boolean;about?:MessageAbout;pickedUp?:Pickup[]})[]=[
+  const merged:(typeof conversation.messages[number]&{assistant?:boolean;files?:typeof messageArtifacts[number];metadata?:string|null;exchange?:boolean;outgoing?:boolean;about?:MessageAbout;pickedUp?:Pickup[];help?:HelpState;claim?:string;milestone?:string})[]=[
     // Chief's opening line goes when it restates the title or the start line carries it (`shownMessages`).
     ...(conversation.id === thread.id ? shownMessages(thread, conversation.messages.map((message,index)=>({...message,files:messageArtifacts[index]})))
       : conversation.messages),
@@ -168,19 +204,55 @@ export function Detail({
   const ordered=timed?merged.sort((a,b)=>Date.parse(a.at!)-Date.parse(b.at!)):merged;
   // A person's local-session join is its own line, told at once (`mergeJoins`).
   const joined = conversation.id === thread.id ? mergeJoins(timelineEvents(thread), ordered) : { events: [], messages: ordered };
-  const displayedConversation={messages:joined.messages};
+  const [filterMode, setFilterMode] = useState<"all" | "key">("all");
+  useEffect(() => { setFilterMode("all"); }, [conversation.id]);
+  const [surfaceOverride, setSurfaceOverride] = useState<{ id: string; mode: "overview" | "timeline" } | null>(null);
+  const milestones = useMemo(
+    () => (conversation.id === thread.id ? threadMilestones(thread) : []),
+    [conversation.id, thread.id, thread.conversation, thread.media, thread.teamWork, thread.records?.artifacts, thread.knowledgeProposals, thread.holds, thread.members],
+  );
+  const visualAids = useMemo(
+    () => (conversation.id === thread.id ? deriveVisualAids(thread) : { proposed: null, asBuilt: null, totalMediaCount: 0 }),
+    [conversation.id, thread.id, thread.media, thread.conversation, thread.teamWork],
+  );
+  const hasVisualAids = Boolean(visualAids.proposed || visualAids.asBuilt);
+  const canShowOverview = conversation.id === thread.id && (milestones.length > 0 || hasVisualAids);
+  const defaultSurfaceMode: "overview" | "timeline" = canShowOverview ? "overview" : "timeline";
+  const surfaceMode: "overview" | "timeline" = !canShowOverview
+    ? "timeline"
+    : surfaceOverride?.id === conversation.id
+      ? surfaceOverride.mode
+      : defaultSurfaceMode;
+  const setSurfaceMode = useCallback(
+    (mode: "overview" | "timeline") => setSurfaceOverride({ id: conversation.id, mode }),
+    [conversation.id],
+  );
+  const mediaById = useMemo(
+    () => new Map((thread.media ?? []).filter(Boolean).map(item => [item.id, item])),
+    [thread.media],
+  );
+  const effectiveFilter = conversation.id === thread.id && milestones.length > 0 ? filterMode : "all";
+  const displayedMessages = effectiveFilter === "key"
+    ? joined.messages.filter(m => Boolean(messageMilestone(m, thread) || m.help?.state === "waiting" || m.claim))
+    : joined.messages;
+  const displayedEventsRaw = effectiveFilter === "key"
+    ? joined.events.filter(isKeyTimelineEvent)
+    : joined.events;
+  const displayedConversation={messages:displayedMessages};
   // The divider marks the thread's own timeline only, like the start images and previews below.
   const recoveryDivider = conversation.id === thread.id && timed ? recoveryDividerIndex(displayedConversation.messages, thread.teamWork?.recovery) : -1;
   // What happened around the thread (its start, sandboxes, changes, knowledge, questions and people)
   // sits at its time among the thread's own messages; an untimed conversation lists it after them.
   const events = conversation.id === thread.id
-    ? timelinePlacements(displayedConversation.messages, joined.events)
+    ? timelinePlacements(displayedConversation.messages, displayedEventsRaw)
       .map(placed => timed ? placed : { ...placed, index: displayedConversation.messages.length })
     : [];
+  // While the work moves and nothing newer is on the timeline, the sandbox's start line shimmers; once it stops, it is still.
+  const workingStart = activity.animate ? trailingSandboxStart(events, displayedConversation.messages.length) : null;
   const eventsAt = (index: number) => events.filter(placed => placed.index === index)
-    .map(placed => ({ at: placed.event.at, event: placed.event, node: <TimelineEventLine key={placed.event.key} event={placed.event} onOpenArtifact={openDocument} answering={{ threadId: thread.id, command, currentUserId }} /> }));
+    .map(placed => ({ at: placed.event.at, event: placed.event, node: <TimelineEventLine key={placed.event.key} event={placed.event} working={placed.event.key === workingStart} onOpenArtifact={openDocument} answering={{ threadId: thread.id, command, currentUserId }} /> }));
   // Each app preview the thread's agent declared sits at its time, like the start images.
-  const previews = conversation.id === thread.id
+  const previews = conversation.id === thread.id && effectiveFilter === "all"
     ? previewPlacements(thread.id, timed ? displayedConversation.messages : [], thread.teamWork?.previews)
     : [];
   const previewsAt = (index: number) => previews.filter(placed => placed.index === index)
@@ -188,13 +260,16 @@ export function Detail({
   // The thread's media sit at their attach time, one card per person's burst or walkthrough generation; items a
   // message refers to show under that message. Walkthrough screenshots not moved into media yet show the same way.
   const timedMessages = timed ? displayedConversation.messages : [];
-  const media = conversation.id === thread.id ? [
+  const allMedia = conversation.id === thread.id ? [
     // A walkthrough item already in `media` shows from there; `screenshots` would show it again.
     ...walkthroughs(thread.id, timedMessages, screenshotsOutsideMedia(thread.teamWork?.screenshots, thread.media))
       .map(placed => ({ index: placed.index, at: placed.at, card: walkthroughCard(placed.walkthrough) })),
     ...mediaCards(timedMessages, thread.media, referencedMedia(displayedConversation.messages),
       [...events.map(placed => placed.event.at), ...previews.map(placed => placed.preview.at)]),
   ] : [];
+  const media = effectiveFilter === "key"
+    ? allMedia.filter(placed => isKeyMediaCard(placed.card, mediaById))
+    : allMedia;
   const screenshotsAt = (index: number) => media.filter(placed => placed.index === index)
     .map(placed => ({ at: placed.at, node: <MediaCard key={placed.card.key} card={placed.card} /> }));
   // Lines, previews and media that share a place among the messages read in the order they happened;
@@ -234,14 +309,42 @@ export function Detail({
     () => threadMessages.snapshot(outboxScope),
   );
   const bubbles = pendingBubbles(outbox, conversation.messages, currentUserId);
+  const overviewScrollRef = useRef<HTMLDivElement>(null);
   useScrollbarSize(scrollRef);
+  useScrollbarSize(overviewScrollRef);
+  const timelineEntryCount = joined.messages.length + joined.events.length + allMedia.length;
   // The conversation reads like a chat: it opens at the latest and follows new activity only while the
   // reader is at the bottom; anything arriving while they read further up waits behind the jump button.
+  // Overview uses its own mounted scroll container so switching tabs never snaps scroll or remounts visuals.
   const latestMessage = displayedConversation.messages.at(-1);
   const follow = useFollowLatest(scrollRef, {
-    resetKey: conversation.id,
+    resetKey: `${conversation.id}:${effectiveFilter}`,
     activity: [displayedConversation.messages.length, latestMessage?.id ?? latestMessage?.at ?? "", events.length, previews.length, media.length].join(":"),
   });
+  useLayoutEffect(() => {
+    if (overviewScrollRef.current) {
+      overviewScrollRef.current.scrollTop = 0;
+    }
+  }, [conversation.id]);
+  const messageListRef = useRef<HTMLDivElement>(null);
+  const messageWindow = useVirtualWindow({
+    count: displayedConversation.messages.length,
+    threshold: 50,
+    estimateRowHeight: 120,
+    overscan: 10,
+    containerRef: messageListRef,
+    resetKey: `${conversation.id}:${effectiveFilter}`,
+    initialAnchor: "bottom",
+    // While following the latest message, the follow logic owns the scroll (and its smooth jump).
+    preserveAnchor: () => !follow.pinned.current,
+  });
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const pendingJumpRef = useRef<MilestoneTarget | null>(null);
+  useEffect(() => {
+    if (!highlightedMessageId) return;
+    const timer = window.setTimeout(() => setHighlightedMessageId(null), 1800);
+    return () => window.clearTimeout(timer);
+  }, [highlightedMessageId]);
   // A refused message's text and files go back to the field, also when it was refused while
   // elsewhere; its reason stays in the outbox (`outbox.refusal`) for every visit until the next Send.
   useMountEffect(() => {
@@ -261,7 +364,6 @@ export function Detail({
   // Send, so there (as for stoppable work that is not moving) the stop is in the thread header menu.
   const stoppable = thread.permissions?.execute === true && canStop(thread.teamWork);
   const ownConversation = conversation.id === thread.id;
-  const workEnded = thread.teamWork?.attention?.state === "Done" && !activity.animate;
   const offeredStop: StopSurface | null = !stoppable ? null
     : activity.animate && ownConversation ? (!draft.trim() && files.items.length === 0 ? "composer" : null)
     : "header";
@@ -415,6 +517,66 @@ export function Detail({
     setRecordId(id);
     setView("artifacts");
   }
+  const executeJump = useCallback((target: MilestoneTarget) => {
+    if (target.type === "artifact") {
+      openDocument(target.artifactId);
+      return;
+    }
+    if (stacked) navigate("conversation");
+    // Unpin follow-latest BEFORE programmatic scrolling so ResizeObserver does not snap back to the bottom.
+    follow.unpin();
+
+    const targetIndex = resolveMilestoneMessageIndex(target, displayedConversation.messages);
+    const targetMessageId = target.type === "message"
+      ? target.id
+      : targetIndex >= 0
+        ? displayedConversation.messages[targetIndex]?.id ?? null
+        : null;
+    if (targetMessageId) setHighlightedMessageId(targetMessageId);
+
+    if (messageWindow.virtualized && targetIndex >= 0) {
+      messageWindow.scrollToIndex(targetIndex);
+      return;
+    }
+
+    const scroller = scrollRef.current;
+    const element = (target.type === "message" && target.id ? document.getElementById(target.id) : null)
+      ?? (target.type === "media" && target.cardKey ? scroller?.querySelector<HTMLElement>(`[data-media-card="${CSS.escape(target.cardKey)}"]`) : null)
+      ?? (targetIndex >= 0 ? scroller?.querySelector<HTMLElement>(`[data-message-index="${targetIndex}"]`) : null);
+    element?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [displayedConversation.messages, follow, messageWindow, scrollRef, stacked]);
+
+  const jumpToTarget = useCallback((target: MilestoneTarget) => {
+    if (target.type === "artifact") {
+      openDocument(target.artifactId);
+      return;
+    }
+    if (target.type === "change" && target.href) {
+      navigateUrl(target.href);
+      return;
+    }
+    if (surfaceMode === "overview") {
+      pendingJumpRef.current = target;
+      if (effectiveFilter === "key") setFilterMode("all");
+      setSurfaceMode("timeline");
+      return;
+    }
+    // If the target message is hidden by the Key events filter, switch to All first and jump after commit.
+    if (effectiveFilter === "key" && target.type === "message" && !displayedConversation.messages.some(m => m.id === target.id)) {
+      pendingJumpRef.current = target;
+      setFilterMode("all");
+      return;
+    }
+    executeJump(target);
+  }, [displayedConversation.messages, effectiveFilter, executeJump, setSurfaceMode, surfaceMode]);
+
+  useEffect(() => {
+    if (!pendingJumpRef.current || surfaceMode !== "timeline") return;
+    const target = pendingJumpRef.current;
+    pendingJumpRef.current = null;
+    const frame = window.requestAnimationFrame(() => executeJump(target));
+    return () => window.cancelAnimationFrame(frame);
+  }, [surfaceMode, effectiveFilter, executeJump]);
   /** Retry of a stored message Chief did not receive. A definite failure toasts under its own id,
    * which the next good Retry dismisses; an uncertain one says so at its Retry row (`retryUncertain`,
    * keyed by its operation) until the next Retry or delivery removes the row; an expired session
@@ -424,7 +586,11 @@ export function Detail({
     if(pending)return;
     setPending(true);
     setRetryUncertain(null);
-    await runAction(() => onRetryMessage(message), {
+    const taken = expectMessage();
+    await runAction(async () => {
+      await onRetryMessage(message);
+      taken();
+    }, {
       toastId: "thread:retry-delivery",
       onUncertain: sentence => setRetryUncertain({ operationId: message.operationId, message: sentence }),
       describe: failure => {
@@ -456,13 +622,35 @@ export function Detail({
     });
   }
   /**
-   * The thread's own composer is a comment box: a person's words and images for the people on the thread,
-   * which reach its followers. It starts and steers no agent work; a running delivery is steered over MCP.
+   * Comments reach thread followers. During delivery, members with permission to steer
+   * can guide the build directly or send a specific comment from their own agent.
    */
   const commenting = ownConversation;
+  const steering = commenting && thread.permissions?.execute === true
+    && (thread.teamWork?.state === "running" || thread.teamWork?.state === "queued");
+  const agentComments = new Map(thread.conversation?.filter(entry =>
+    entry.kind === "comment" && entry.by?.memberId === currentUserId && entry.data?.agentComment
+    && entry.body?.trim()
+  ).map(entry => [`entry:${entry.entryId}`, entry]));
+  const [sendingComment, setSendingComment] = useState<string | null>(null);
+  async function sendToBuild(entryId: string) {
+    setSendingComment(entryId);
+    try {
+      await runThreadAction(() => command("steer_comment", { entryId }), { toastId: `thread:steer:${entryId}` });
+    } finally {
+      setSendingComment(null);
+    }
+  }
   /** What a comment shows: images and short videos, as thread media. */
   const COMMENT_MEDIA = "image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm";
   const [commentSending, setCommentSending] = useState(false);
+  const [commentMilestone, setCommentMilestone] = useState<ExplicitCommentMilestone | null>(null);
+  // The field stays open while a comment is posted. This is the text on its way for as long as the field
+  // still starts with it; null once the person changed or cleared it, so what they typed instead is theirs.
+  const postedDraft = useRef<string | null>(null);
+  if (postedDraft.current !== null && !draft.startsWith(postedDraft.current)) postedDraft.current = null;
+  const latestFiles = useRef(files.items);
+  latestFiles.current = files.items;
   function sendComment() {
     const text = draft.trim();
     const uploaded = files.uploaded;
@@ -472,14 +660,33 @@ export function Detail({
     }
     if ((!text && !uploaded.length) || commentSending) return;
     setCommentSending(true);
-    command("comment", { text, mediaIds: uploaded.map(file => file.id) })
+    const payload: Record<string, unknown> = { text, mediaIds: uploaded.map(file => file.id) };
+    if (commentMilestone) payload.milestone = commentMilestone;
+    const postedFiles = files.items;
+    postedDraft.current = draft.trimEnd();
+    command("comment", payload)
       .then(() => {
-        flushSync(() => { setDraft(""); files.clear(); setComposerError(null); });
+        const posted = postedDraft.current;
+        postedDraft.current = null;
+        // Only what was posted leaves: text typed and files added during the wait are the next comment.
+        flushSync(() => {
+          if (posted !== null) setDraft(current => current.startsWith(posted) ? current.slice(posted.length).trimStart() : current);
+          for (const file of postedFiles) files.remove(file.key);
+          setCommentMilestone(null);
+          setComposerError(null);
+        });
         follow.jumpToLatest("instant");
       })
       .catch(error => {
-        failed(error, text);
-        if (!isSessionExpired(error)) setComposerError({ message: userMessage(error) });
+        const inField = postedDraft.current !== null;
+        postedDraft.current = null;
+        failed(error, inField ? "" : text);
+        if (isSessionExpired(error)) return;
+        // A refused comment comes back before what was typed in its place, and so do its files.
+        if (!inField) setDraft(current => joinDrafts(text, current));
+        const missing = uploaded.filter(file => !latestFiles.current.some(item => item.id === file.id));
+        if (missing.length) files.restore(missing);
+        setComposerError({ message: userMessage(error) });
       })
       .finally(() => setCommentSending(false));
   }
@@ -492,6 +699,7 @@ export function Detail({
       setComposerError({ message: AGENT_TAKES_TEXT_ONLY });
       return;
     }
+    const taken = expectMessage();
     const sent = onMessage(text, files.uploaded);
     if (!sent) return;
     flushSync(() => {
@@ -500,11 +708,14 @@ export function Detail({
       setComposerError(null);
     });
     follow.jumpToLatest("instant");
-    sent.catch(error => failed(error, text.trim()));
+    sent.then(taken, error => failed(error, unsent(error, text.trim())));
   }
+  /** What goes back to the field for after sign-in: nothing once the message is in the thread. */
+  const unsent = (error: unknown, text: string) => error instanceof ApiError && error.stored ? "" : text;
   function resend() {
     const sentText = outbox.reserved?.value.payload.text ?? "";
-    onResend()?.catch(error => failed(error, sentText));
+    const taken = expectMessage();
+    onResend()?.then(taken, error => failed(error, unsent(error, sentText)));
   }
   // A pending message reads as its stored copy will: "You", mentions marked. `ownName` groups it with stored messages.
   const ownName = thread.members.find(member => member.id === currentUserId)?.name ?? apiSession()?.user.name ?? "You";
@@ -568,7 +779,7 @@ export function Detail({
     return true;
   }
   /** The thread's work lives in its panel, apart from the conversation. */
-  const threadWork = (panel: boolean, adding?: { initiallyOpen: boolean }) => <ThreadWork thread={thread} panel={panel} view={view === "people" ? "people" : "artifacts"}
+  const threadWork = (panel: boolean, adding?: { initiallyOpen: boolean }) => <ThreadWork thread={thread} panel={panel} view={view === "people" ? "people" : "artifacts"} working={activity.animate}
     onOpenArtifact={openDocument}
     onOpenGuidance={openDocument}
     onOpenRelease={thread.revision > 0 ? () => navigate("release") : undefined}
@@ -576,7 +787,7 @@ export function Detail({
     onStartDelivery={undefined}
     adding={{ orgId: thread.orgId, onAdd: invite, onRemove: thread.permissions?.manage_access ? removeParticipant : undefined, initiallyOpen: adding?.initiallyOpen ?? false }} />;
   const pageTitle =
-    view === "prototype"
+    view === "evidence" ? "Evidence" : view === "prototype"
         ? "Prototype"
         : view === "release"
           ? "Release"
@@ -599,12 +810,14 @@ export function Detail({
   </Button>;
   const workBody = <>
           {pageCoversChat && <UncertainLines className="thread-uncertain mb-3" />}
+          {view === "evidence" && <PageContent><ThreadEvidence key={thread.id} thread={thread} /></PageContent>}
           {view === "journey" && (
             <PageContent>
             <Journey
               showHeading={false}
               thread={thread}
               onOpenArtifact={openDocument}
+              onJumpToTarget={jumpToTarget}
             />
             </PageContent>
           )}
@@ -618,8 +831,8 @@ export function Detail({
               onOpenRecord={openDocument}
               onCloseDocument={() => {
                 setArtifactBrowsing(true);
-                if (threadRoute(window.location.hash).doc) {
-                  history.replaceState(history.state, "", `${location.pathname}${location.search}#${threadHash({ thread: thread.id })}`);
+                if (threadRoute(effectiveHash()).doc) {
+                  navigateUrl(threadUrl({ thread: thread.id }), { replace: true });
                 }
               }}
               command={command} currentUserId={currentUserId}
@@ -693,12 +906,128 @@ export function Detail({
       { value: "people", label: "People" },
       { value: "context", label: "Links" },
       { value: "journey", label: "Activity" },
+      ...(thread.projectId && (thread.teamWork?.sourceChanges?.length || thread.media?.length) ? [{ value: "evidence" as const, label: "Evidence" }] : []),
       ...(thread.revision > 0 ? [{ value: "prototype" as const, label: "Prototype" }, { value: "release" as const, label: "Release" }] : []),
       ...(view === "handoff" ? [{ value: "handoff" as const, label: "Assistant context" }] : []),
     ]}
   >
     <div className="thread-work-body flex min-h-0 flex-1 flex-col overflow-auto">{workBody}</div>
   </PageTabs></div>;
+
+  const threadContext = useMemo(
+    () => (conversation.id === thread.id ? deriveThreadContext(thread, projects) : null),
+    [conversation.id, thread, projects],
+  );
+  const headerMetaParts = useMemo(
+    () =>
+      threadContext
+        ? ([
+            threadContext.starter ? `By ${threadContext.starter}` : null,
+            threadContext.originLabel,
+            threadContext.updatedAt ? `Updated ${shortDate(threadContext.updatedAt)}` : null,
+          ].filter(Boolean) as string[])
+        : [],
+    [threadContext],
+  );
+  const matchesActiveProject = Boolean(
+    thread.projectId && activeProjectId && thread.projectId === activeProjectId,
+  );
+  const hasHeaderMeta = Boolean(threadContext?.projectName || headerMetaParts.length > 0);
+  const hasDesktopHeaderMeta = Boolean(
+    (threadContext?.projectName && !matchesActiveProject) || headerMetaParts.length > 0,
+  );
+
+  const threadViewTabs = canShowOverview ? (
+    <div
+      role="tablist"
+      aria-label="Thread view"
+      data-thread-view
+      className="inline-flex shrink-0 items-center gap-0.5 rounded-pill border border-border bg-surface-subtle p-0.5"
+    >
+      <button
+        type="button"
+        role="tab"
+        data-thread-view-tab="overview"
+        aria-selected={surfaceMode === "overview"}
+        onClick={() => setSurfaceMode("overview")}
+        className={
+          surfaceMode === "overview"
+            ? "h-6 rounded-pill bg-surface-panel px-2.5 text-xs font-medium whitespace-nowrap text-foreground shadow-xs transition-colors"
+            : "h-6 rounded-pill px-2.5 text-xs font-medium whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground"
+        }
+      >
+        Overview
+      </button>
+      <button
+        type="button"
+        role="tab"
+        data-thread-view-tab="timeline"
+        aria-selected={surfaceMode === "timeline"}
+        onClick={() => setSurfaceMode("timeline")}
+        className={
+          surfaceMode === "timeline"
+            ? "inline-flex h-6 items-center gap-1.5 rounded-pill bg-surface-panel px-2.5 text-xs font-medium whitespace-nowrap text-foreground shadow-xs transition-colors"
+            : "inline-flex h-6 items-center gap-1.5 rounded-pill px-2.5 text-xs font-medium whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground"
+        }
+      >
+        <span>Full timeline</span>
+        <span className="rounded-pill bg-secondary px-1.5 py-0.5 text-label leading-none text-muted-foreground tabular-nums">
+          {timelineEntryCount}
+        </span>
+      </button>
+    </div>
+  ) : null;
+
+  const headerRow2 = (threadViewTabs || hasHeaderMeta) ? (
+    <div
+      data-thread-header-row2
+      className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 pb-1 text-xs text-muted-foreground"
+    >
+      {threadViewTabs}
+      {threadViewTabs && hasHeaderMeta && (
+        <span
+          aria-hidden="true"
+          data-thread-header-separator
+          className={cn(
+            "hidden h-3.5 w-px shrink-0 bg-border sm:inline-block",
+            !hasDesktopHeaderMeta && "lg:hidden",
+          )}
+        />
+      )}
+      {hasHeaderMeta && (
+        <div
+          className={cn(
+            "flex flex-wrap items-center gap-x-2 gap-y-1",
+            !hasDesktopHeaderMeta && "lg:hidden",
+          )}
+        >
+          {threadContext?.projectName && (
+            <span
+              data-thread-project-chip
+              className={cn(
+                "inline-flex shrink-0 items-center rounded-pill border border-border bg-surface-subtle px-2 py-0.5 text-xs font-medium text-secondary-foreground",
+                matchesActiveProject && "lg:hidden",
+              )}
+            >
+              {threadContext.projectName}
+            </span>
+          )}
+          {headerMetaParts.map((part, index) => (
+            <Fragment key={part}>
+              {index > 0 && (
+                <span aria-hidden="true" className="text-muted-foreground/60">
+                  ·
+                </span>
+              )}
+              <span data-thread-header-meta-part className="whitespace-nowrap">
+                {part}
+              </span>
+            </Fragment>
+          ))}
+        </div>
+      )}
+    </div>
+  ) : null;
 
   return (
     <article className="thread-detail flow-detail">
@@ -709,7 +1038,7 @@ export function Detail({
         className="workspace-panes"
       >
         <Panel id="chat" label="Chat" minWidth={320} contentWidth="wide" surface="page">
-          <PageContent width="full" className="conversation-header shrink-0">
+          <PageContent width="conversation" className="conversation-header shrink-0">
           <PageHeader
             title={conversation.title}
             titleRef={heading}
@@ -729,6 +1058,9 @@ export function Detail({
                     Open incident
                   </Button>
                 )}
+                {conversation.id === thread.id && <ThreadClosure threadId={thread.id} orgId={thread.orgId} projectId={thread.projectId}
+                  status={thread.teamWork?.attention?.status} canClose={thread.closure?.canClose} command={command} />}
+                {stopSurface === "header" && <ThreadActionsMenu actions={workActions} />}
                 {view === "conversation" && (
                   <Button
                     variant="ghost"
@@ -741,48 +1073,125 @@ export function Detail({
                     <PanelOpenIcon size={17} aria-hidden="true" />
                   </Button>
                 )}
-                {conversation.id === thread.id && <ThreadClosure threadId={thread.id} orgId={thread.orgId} projectId={thread.projectId}
-                  status={thread.teamWork?.attention?.status} canClose={thread.closure?.canClose} command={command} />}
-                {stopSurface === "header" && <ThreadActionsMenu actions={workActions} />}
               </>
             }
-          />
+          >
+            {headerRow2}
+          </PageHeader>
+          {conversation.id === thread.id && <ThreadStanding help={helpWaiting(thread)} holds={activeHolds(thread)} />}
+          {conversation.id === thread.id && <RemainingWork items={remainingWork(thread)} />}
           {conversation.id === thread.id && <FollowsFrom from={thread.followsFrom} />}
           {!pageCoversChat && <UncertainLines className="thread-uncertain mb-3" />}
           </PageContent>
           <section className="conversation" aria-label="Conversation">
             <div className="relative flex min-h-0 flex-1 flex-col">
-            <div ref={scrollRef} className="messages">
+            <div
+              ref={scrollRef}
+              data-messages-surface="timeline"
+              className={surfaceMode === "timeline" ? "messages" : "messages hidden"}
+            >
               <PageContent width="conversation">
-              {inbox}
+              {surfaceMode === "timeline" && inbox}
+                <>
+                  {canShowOverview && (
+                    <div
+                      data-timeline-bar
+                      className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-panel bg-surface-subtle px-3 py-2 text-xs text-secondary-foreground"
+                    >
+                      <button
+                        type="button"
+                        data-back-to-overview
+                        onClick={() => setSurfaceMode("overview")}
+                        className="font-medium text-foreground underline underline-offset-2 transition-colors hover:text-secondary-foreground"
+                      >
+                        Back to Overview
+                      </button>
+                      {milestones.length > 0 && (
+                        <div
+                          role="group"
+                          aria-label="Conversation filter"
+                          data-conversation-filter
+                          className="inline-flex items-center rounded-pill border border-border bg-surface-panel p-0.5"
+                        >
+                          <button
+                            type="button"
+                            data-filter-mode="all"
+                            aria-pressed={effectiveFilter === "all"}
+                            onClick={() => setFilterMode("all")}
+                            className={
+                              effectiveFilter === "all"
+                                ? "h-6 rounded-pill bg-surface-subtle px-2.5 text-xs font-medium text-foreground transition-colors"
+                                : "h-6 rounded-pill px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                            }
+                          >
+                            All
+                          </button>
+                          <button
+                            type="button"
+                            data-filter-mode="key"
+                            aria-pressed={effectiveFilter === "key"}
+                            onClick={() => setFilterMode("key")}
+                            className={
+                              effectiveFilter === "key"
+                                ? "inline-flex h-6 items-center gap-1.5 rounded-pill bg-surface-subtle px-2.5 text-xs font-medium text-foreground transition-colors"
+                                : "inline-flex h-6 items-center gap-1.5 rounded-pill px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                            }
+                          >
+                            <span>Key events</span>
+                            <span className="rounded-pill bg-secondary px-1.5 text-xs text-muted-foreground tabular-nums">
+                              {milestones.length}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
               {conversation.handoff && (conversation.object?.kind !== "artifact"
                 ? <p className="mb-5 text-sm whitespace-pre-wrap text-secondary-foreground">{conversation.handoff}</p>
                 : panelRecordId !== conversation.object.recordId && <MarkdownView frontmatter={false} omitTitle={conversation.title} content={conversation.handoff} />
               )}
-              {displayedConversation.messages.map(
-                (m, index) => {
+              {(() => {
+                const renderTimelineEntry = (m: (typeof displayedConversation.messages)[number], index: number) => {
                   const previous = displayedConversation.messages[index - 1];
+                  const agentComment = m.exchange && m.id && agentComments.get(m.id);
+                  const sendable = steering && agentComment && !agentComment.data?.steering && agentComment.entryId;
                   // Untimed timelines are unsorted, so they get no separators.
                   const timestamp = timed ? timestampBefore(m.at!, previous?.at) : null;
                   const own = !m.sourceId && (m.authorId ? m.authorId === currentUserId : m.author === "You");
+                  const badge = conversation.id === thread.id ? messageMilestone(m, thread) : null;
+                  const stableId = m.id ?? (m.deliveryId ? `delivery:${m.deliveryId}` : undefined);
+                  const footerContent = badge || m.pickedUp?.length || sendable ? (
+                    <div className={m.outgoing ? "flex flex-col items-end gap-1" : "flex flex-col items-start gap-1"}>
+                      {badge ? <MilestoneBadge badge={badge} outgoing={!!m.outgoing} /> : null}
+                      {m.pickedUp?.length ? <PickupNotes pickups={m.pickedUp} outgoing={!!m.outgoing} /> : null}
+                      {sendable && <Button variant="outline" size="xs" disabled={sendingComment !== null} onClick={() => sendToBuild(sendable)}>
+                        {sendingComment === sendable ? "Sending…" : "Send to build"}
+                      </Button>}
+                    </div>
+                  ) : undefined;
                   return (
-                  <Fragment key={m.id ?? m.deliveryId ?? index}>
+                  <>
                   {placedAt(index)}
                   {index === recoveryDivider && <p className="recovery-divider" role="separator">{recoveryDividerText(thread.teamWork)}</p>}
                   {timestamp && <p className={CHAT_TIMESTAMP} role="separator"><time dateTime={m.at}>{timestamp}</time></p>}
                   <MessageBubble
-                    id={m.exchange ? m.id : undefined}
+                    id={stableId}
+                    messageIndex={index}
+                    highlighted={Boolean(stableId && highlightedMessageId === stableId)}
                     // What a comment or reply is about, as a pill above the bubble.
-                    about={m.about ? <AboutPill about={m.about} onOpenArtifact={openDocument} /> : undefined}
-                    // Which agents acted on a comment or message, quietly under its bubble.
-                    footer={m.pickedUp?.length ? <PickupNotes pickups={m.pickedUp} outgoing={!!m.outgoing} /> : undefined}
+                    about={m.about || m.help || m.claim ? <>
+                      {m.help ? <HelpLabel help={m.help} /> : null}
+                      {m.claim ? <ClaimLabel item={m.claim} /> : null}
+                      {m.about ? <AboutPill about={m.about} onOpenArtifact={openDocument} /> : null}
+                    </> : undefined}
+                    footer={footerContent}
                     showAuthor={!!timestamp || !!m.exchange || !sameMessageAuthor(previous, m)}
                     assistant={m.assistant}
                     author={
                       m.sourceId && m.sourceId !== conversation.id
                         ? conversations.find((n) => n.id === m.sourceId)
                             ?.title || "Thread"
-                        : own ? "You" : m.author
+                        : agentComment ? "Your agent" : own ? "You" : m.author
                     }
                     outgoing={
                       m.sourceId ? m.sourceId === conversation.id : own
@@ -831,14 +1240,37 @@ export function Detail({
                     />
                     </> : undefined}
                   </MessageBubble>
-                  {m.undelivered && (
-                    <RetryRow sentence="Chief has not received this message." uncertain={retryUncertain?.operationId === m.undelivered.operationId ? retryUncertain.message : undefined} disabled={pending} onRetry={() => void retry(m.undelivered!)} />
+                  {m.undelivered && (outbox.sending && outbox.reserved?.operationId === m.undelivered.operationId
+                    ? <p className={WAITING_FOR_CHIEF} role="status">Chief’s workspace is starting. Your message goes out by itself.</p>
+                    : <RetryRow sentence="Chief has not received this message." uncertain={retryUncertain?.operationId === m.undelivered.operationId ? retryUncertain.message : undefined} disabled={pending} onRetry={() => void retry(m.undelivered!)} />
                   )}
-                  </Fragment>
+                  </>
                   );
-                },
-              )}
+                };
+                if (!messageWindow.virtualized) {
+                  return displayedConversation.messages.map((m, index) => (
+                    <Fragment key={m.id ?? m.deliveryId ?? index}>{renderTimelineEntry(m, index)}</Fragment>
+                  ));
+                }
+                return (
+                  <div ref={messageListRef}>
+                    {messageWindow.topPad > 0 && <div aria-hidden="true" style={{ height: messageWindow.topPad }} />}
+                    {displayedConversation.messages
+                      .slice(messageWindow.start, messageWindow.end)
+                      .map((m, offset) => {
+                        const index = messageWindow.start + offset;
+                        return (
+                          <div key={m.id ?? m.deliveryId ?? index} data-virtual-index={index} className={VIRTUAL_ROW}>
+                            {renderTimelineEntry(m, index)}
+                          </div>
+                        );
+                      })}
+                    {messageWindow.bottomPad > 0 && <div aria-hidden="true" style={{ height: messageWindow.bottomPad }} />}
+                  </div>
+                );
+              })()}
               {placedAt(displayedConversation.messages.length)}
+              {conversation.id === thread.id && <ThreadBuildGuide browserOnly={browserOnly} orgId={thread.orgId} status={firstRun} work={thread.teamWork} connectGuideUrl={connectGuideUrl} moving={activity.animate} />}
               {/* Messages on their way are sent now; one separator covers them when the last message is older. */}
               {bubbles.length > 0 && timed && <ChatTimestamp at={new Date().toISOString()} previousAt={displayedConversation.messages.at(-1)?.at} />}
               {bubbles.map((message, index) => (
@@ -858,24 +1290,71 @@ export function Detail({
                   {message.notice && <p className={UNDELIVERED} role="status">{message.notice}</p>}
                 </Fragment>
               ))}
-              <FailedTurn message={failedTurn} />
+              <FailedTurn message={failedTurn} conversationId={agentId} />
+              <ModelFallbackAsk conversationId={agentId} reason={failedReason} reasonSentence={failedTurn} />
               {agentRefusal && <p role="alert">{agentRefusal}</p>}
               {/* The thread's own timeline shows its questions in place; a discussion lists them here. */}
               {!ownConversation && <ThreadQuestions work={thread.teamWork} members={thread.members} answering={{ threadId: thread.id, command, currentUserId }} />}
               {(conversation.parentId === null || conversation.object?.kind === "prototype") && <LifecycleQuestions thread={thread} command={command} currentUserId={currentUserId} />}
+                </>
               </PageContent>
             </div>
-            <JumpToLatest visible={follow.away} unseen={follow.unseen} onJump={() => follow.jumpToLatest()} />
+            {canShowOverview && (
+              <div
+                ref={overviewScrollRef}
+                data-messages-surface="overview"
+                className={surfaceMode === "overview" ? "overview-scroll" : "overview-scroll hidden"}
+              >
+                <PageContent width="conversation">
+                  {surfaceMode === "overview" && inbox}
+                  <ThreadOverview
+                    key={thread.id}
+                    thread={thread}
+                    projects={projects}
+                    milestones={milestones}
+                    onSelectMilestone={jumpToTarget}
+                    onOpenArtifact={openDocument}
+                  />
+                  {surfaceMode === "overview" && bubbles.map((message, index) => (
+                    <Fragment key={`pending:${message.operationId}`}>
+                      <MessageBubble
+                        showAuthor={index === 0}
+                        author="You"
+                        outgoing
+                        attachments={message.attachments.length ? <MessageAttachments files={message.attachments} /> : undefined}
+                      >
+                        {message.text ? mentionText(message.text) : undefined}
+                      </MessageBubble>
+                      {message.state === "unconfirmed" && (
+                        <RetryRow sentence={`${PRODUCT_NAME} has not confirmed this message.`} disabled={outbox.sending} onRetry={resend} />
+                      )}
+                      {message.notice && <p className={UNDELIVERED} role="status">{message.notice}</p>}
+                    </Fragment>
+                  ))}
+                  {surfaceMode === "overview" && <FailedTurn message={failedTurn} conversationId={agentId} />}
+                  {surfaceMode === "overview" && <ModelFallbackAsk conversationId={agentId} reason={failedReason} reasonSentence={failedTurn} />}
+                  {surfaceMode === "overview" && agentRefusal && <p role="alert">{agentRefusal}</p>}
+                </PageContent>
+              </div>
+            )}
+            {surfaceMode === "timeline" && <JumpToLatest visible={follow.away} unseen={follow.unseen} onJump={() => follow.jumpToLatest()} />}
             </div>
             <PageContent width="conversation" className="conversation-composer shrink-0">
             {/* Ended work's status is the timeline's last delivery line, so the bar shows only live or waiting work. */}
-            {!(ownConversation && workEnded) && <ThreadActivityIndicator {...activity} surface="conversation" work={thread.teamWork} />}
+            {!(ownConversation && workEnded(thread.teamWork, activity.animate)) && <ThreadActivityIndicator {...activity} surface="conversation" work={thread.teamWork} />}
             <ChatComposer
               liftToasts
               onFiles={commenting || !agentTakes ? files.attach : undefined}
               accept={commenting ? COMMENT_MEDIA : undefined}
               uploadLabel={commenting ? "Add images or video" : undefined}
               attachments={<ComposerAttachments items={files.items} onRemove={files.remove} />}
+              controls={commenting ? (
+                <ComposerMilestonePicker
+                  value={commentMilestone}
+                  onChange={setCommentMilestone}
+                  disabled={pending || commentSending}
+                />
+              ) : undefined}
               canSubmitEmpty={files.items.length > 0 && files.canSend(draft)}
               submitDisabled={files.busy || !!outbox.reserved || commentSending}
               submitLabel={commentSending ? "Posting…" : commenting ? "Post comment" : outbox.sending ? "Sending…" : undefined}
@@ -900,9 +1379,10 @@ export function Detail({
               value={draft}
               error={composerError?.message ?? outbox.refusal ?? undefined}
               label={commenting ? "Comment on the thread" : "Message the thread"}
-              hint={!commenting && toChief ? (hasQuestionForViewer ? "Chief cannot answer the open question. Use its Answer box." : THREAD_WORDS.askHelp) : undefined}
+              hint={steering ? "Comments guide the running build. Mention a teammate to speak to them only." : !commenting && toChief ? (hasQuestionForViewer ? "Chief cannot answer the open question. Use its Answer box." : THREAD_WORDS.askHelp) : undefined}
               textareaRef={composer}
               onSubmit={send}
+              onWriting={commenting || agentTakes ? undefined : () => wakeForThread(thread.id)}
               disabled={pending}
               textareaProps={{
                 role: "combobox",
@@ -913,7 +1393,7 @@ export function Detail({
                   ? `mention-option-${activeMention}`
                   : undefined,
                 placeholder: commenting
-                  ? "Leave a comment"
+                  ? steering ? "Comment to guide the build" : "Leave a comment"
                   : toChief
                   ? "Message Chief…"
                   : thread.phase === "discovery"
@@ -1036,6 +1516,9 @@ function signalsOpeningSummary({ operationId, text }: { operationId?: string; te
 
 /** A message's delivery notice, under its bubble at the bubble's side. */
 const UNDELIVERED = "message-undelivered mb-3 flex flex-wrap items-center justify-end gap-2 text-xs text-destructive";
+
+/** Under a message that the page sends again by itself while Chief's workspace starts. */
+const WAITING_FOR_CHIEF = "mb-3 text-right text-xs text-muted-foreground";
 
 /** Under a message whose delivery is not settled: why, what the last Retry may have done, and Retry. */
 function RetryRow({ sentence, uncertain, disabled, onRetry }: { sentence: string; uncertain?: string; disabled: boolean; onRetry: () => void }) {

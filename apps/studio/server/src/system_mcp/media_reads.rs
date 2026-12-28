@@ -10,8 +10,9 @@
 //! The model also gets image blocks: the JPEG previews of the thread's newest walkthrough and
 //! of the items people added, after their captions, within claude.ai's 150,000 characters of
 //! a tool result ([`with_images`]). A card gets every shown item in widget-only `_meta`
-//! (`mcp_apps::MEDIA_META`): images as `data:` URLs, a video as its member link, which plays
-//! in the card under the view's `media-src`. An HTML page (decision 8ca7f39e) shows to the
+//! (`mcp_apps::MEDIA_META`): images as `data:` URLs, each with its member `previewUrl`, which
+//! the card draws instead once it loads, and a video as its member link, which plays in the
+//! card under the view's `media-src`. An HTML page (decision 8ca7f39e) shows to the
 //! model and the card as its picture, when it has one; its `url` opens the page itself,
 //! isolated.
 use crate::{AppState, agent_access::Grant, media, team_work::screenshot::jpeg};
@@ -30,7 +31,13 @@ const RESULT_CHARACTERS: usize = 150_000;
 /// An item the member cannot read is left out. When Studio cannot issue links just now,
 /// the items are listed without them and the read still succeeds.
 pub(super) async fn listed(state: &AppState, grant: &Grant, target: &media::TargetRef) -> Value {
-    let items = match media::target_media(state, target).await {
+    let items = match target {
+        media::TargetRef::Thread(thread) => {
+            media::thread_media(state, grant.actor_id, grant.org_id, *thread).await
+        }
+        _ => media::target_media(state, target).await,
+    };
+    let items = match items {
         Ok(items) => items,
         Err(error) => {
             tracing::warn!(%target, ?error, "System MCP could not list the target's media");
@@ -266,6 +273,7 @@ pub(super) async fn with_images(
         });
         if let Some(data) = &data {
             card["src"] = json!(format!("data:image/jpeg;base64,{data}"));
+            card["preview"] = item["previewUrl"].clone();
         }
         if item["kind"] == "video" {
             card["video"] = item["url"].clone();

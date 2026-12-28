@@ -46,6 +46,8 @@
 //!    and also attaches to its thread. A retry returns the live attachment.
 //! 4. [`detach`] one attachment, for the uploader or anyone who may comment on the target.
 //!    [`Detached::media_deleted`] says whether that was the last one.
+//!    Inside a transaction that holds locks, use [`detach_all_in_tx`]: a second connection
+//!    would wait for them.
 //! 5. [`read`] an item's original or preview bytes ([`Rendition`]) for a member who can
 //!    read at least one target (or the uploader of an unattached item); [`readable`] for
 //!    the record alone, [`attachments`] for where it shows.
@@ -74,7 +76,8 @@
 //! `GET /api/v1/media/{id}` and `GET /api/v1/media/{id}/preview` serve a signed-in Studio
 //! session under the read rule above, and 404 to anyone else. A video's preview is its
 //! poster's preview. Responses carry the stored type, `nosniff`, `Content-Disposition:
-//! inline` and `Content-Security-Policy: sandbox`; Studio's API boundary makes them
+//! inline` and, except for a video, `Content-Security-Policy: sandbox` (Chrome does not play a
+//! video opened in its own tab under it); Studio's API boundary makes them
 //! `no-store`. Single byte ranges are served, so video can seek.
 //!
 //! `POST /api/v1/media` creates an item for Studio's composer under the signed-in session and
@@ -87,6 +90,9 @@
 // the tests do.
 #![allow(dead_code, unused_imports)]
 mod access;
+pub(crate) mod chief;
+#[cfg(test)]
+mod chief_tests;
 mod composer;
 mod html;
 #[cfg(test)]
@@ -96,16 +102,22 @@ pub(crate) mod layout;
 mod listing;
 mod member_link;
 mod read;
+mod sent;
 mod session;
-mod store;
+pub(crate) mod share_link;
+#[cfg(test)]
+mod share_link_tests;
+pub(crate) mod store;
 mod sweep;
 #[cfg(test)]
 pub(crate) mod tests;
+mod text_preview;
 mod upload;
 
 pub(crate) use access::{
-    Access, Attachment, Detached, Side, Source, Target, TargetRef, allows, attach,
-    attachment_media, attachments, detach,
+    Access, Attachment, Detached, Side, Source, Target, TargetRef, after_detach, allows, attach,
+    attach_in_tx, attachment_media, attachments, can_read, detach, detach_all_in_tx,
+    with_change_thread,
 };
 pub(crate) use composer::{
     MAX_MESSAGE_MEDIA, agent_parts, attach_to_message, change_evidence, payload_ids, target_media,
@@ -117,8 +129,15 @@ pub(crate) use member_link::{
     LIFE as MEMBER_LINK_LIFE, MemberLinks, issue as issue_member_links,
     issue_for as issue_member_links_for,
 };
-pub(crate) use read::{Rendition, Served, Streamed, read, readable, stream_original};
-pub(crate) use store::{Imported, NewMedia, create, create_with_id, finish, import};
+pub(crate) use read::{
+    Rendition, Served, SlackImageObject, Streamed, direct_slack_image_object,
+    is_document_navigation, read, readable, slack_image_object, stream_original,
+    stream_slack_image, stream_slack_image_object,
+};
+pub(crate) use sent::{Readers, withheld};
+pub(crate) use store::{
+    Imported, NewMedia, copy_for_thread, create, create_with_id, finish, import, thread_copy_id,
+};
 pub use sweep::run;
 pub(crate) use sweep::sweep;
 pub(crate) use upload::{INLINE_BYTES, LINK_LIFE, Link, inline_image, link};
@@ -136,6 +155,7 @@ pub fn router() -> axum::Router<AppState> {
     read::routes()
         .merge(upload::routes())
         .merge(member_link::routes())
+        .merge(share_link::routes())
         .merge(composer::routes())
         .merge(session::routes())
 }

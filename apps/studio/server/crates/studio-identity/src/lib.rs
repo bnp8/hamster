@@ -7,6 +7,7 @@ pub mod authz;
 pub mod coding_subscriptions;
 pub mod config;
 pub mod sandbox_access;
+pub mod settings;
 
 pub use studio_core::{error, http};
 
@@ -19,4 +20,15 @@ pub struct AppState {
     pub pool: PgPool,
     pub config: Arc<config::Config>,
     pub authz: Arc<authz::Authorization>,
+}
+
+impl AppState {
+    /// This state with [`authz::Authorization::sharing_revision`], for a transaction it allows.
+    #[must_use]
+    pub fn sharing_revision(&self) -> Self {
+        Self {
+            authz: Arc::new(self.authz.sharing_revision()),
+            ..self.clone()
+        }
+    }
 }

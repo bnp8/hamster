@@ -34,6 +34,7 @@ pub(crate) fn source_revision() -> Option<String> {
 #[derive(Default)]
 struct Capture {
     release: Option<(String, String)>,
+    managed_key: bool,
     windows: BTreeMap<DateTime<Utc>, Window>,
     sealed_before: Option<DateTime<Utc>>,
 }
@@ -57,6 +58,7 @@ impl Capture {
 
 static CAPTURE: Mutex<Capture> = Mutex::new(Capture {
     release: None,
+    managed_key: false,
     windows: BTreeMap::new(),
     sealed_before: None,
 });
@@ -104,6 +106,52 @@ pub(crate) fn record_error(
 
 pub(crate) fn sanitize_error(message: &str, limit: usize) -> String {
     capture::sanitized(message, limit)
+}
+
+/// An error message fit to leave Studio in its own telemetry: credentials removed by the
+/// build-log redactor, then by the platform error sanitizer.
+pub(crate) fn sanitize_own_error(message: &str) -> String {
+    capture::sanitized(&crate::log_redact::redact(message), 768)
+}
+
+fn is_valid_signals_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+}
+
+pub(crate) fn record_failure(error_id: &str, component: &str, error_code: &str, reason: &str) {
+    if !is_valid_signals_id(error_id) {
+        tracing::debug!(
+            error_id,
+            "skipping platform telemetry failure record with invalid error_id"
+        );
+        return;
+    }
+    let component = capture::identifier(component, 64);
+    if !component
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+    {
+        tracing::debug!(
+            component = %component,
+            "skipping platform telemetry failure record with invalid component"
+        );
+        return;
+    }
+    let mut capture = CAPTURE.lock().expect("platform telemetry capture lock");
+    if !capture.managed_key {
+        return;
+    }
+    let error = capture::failure_error_record(error_id, &component, error_code, reason);
+    let start = minute_at(error.first_seen);
+    if let Some(window) = capture.window(start) {
+        window.error(error);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -204,9 +252,24 @@ pub(crate) fn result<T>(
         code,
         result.is_ok(),
     );
-    let body = serde_json::json!({"resourceSpans":[{"resource":{"attributes":[
-        {"key":"service.name","value":{"stringValue":component}}]},"scopeSpans":[{"scope":{"name":"system.operations"},"spans":[span]}]}]});
-    crate::telemetry_http::export_system(body);
+    crate::telemetry_http::export_system(operation_request(
+        component,
+        source_revision().as_deref(),
+        span,
+    ));
+}
+
+/// The export of one operation span. Studio measures the operations of every component it
+/// names here, so the release is always Studio's own.
+fn operation_request(
+    component: &str,
+    revision: Option<&str>,
+    span: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({"resourceSpans":[{
+        "resource": crate::telemetry_http::own::resource_at(component, revision),
+        "scopeSpans":[{"scope":{"name":"system.operations"},"spans":[span]}]
+    }]})
 }
 
 fn operation_span(
@@ -284,10 +347,13 @@ pub fn start(pool: PgPool) -> Option<tokio::task::JoinHandle<()>> {
             return None;
         }
     };
-    if preference.enabled {
+    {
         let mut capture = CAPTURE.lock().expect("platform telemetry capture lock");
-        capture.release = Some(configured_release());
-        capture.window(minute());
+        capture.managed_key = settings.managed_key.is_some();
+        if preference.enabled {
+            capture.release = Some(configured_release());
+            capture.window(minute());
+        }
     }
     let client = Client::builder()
         .no_proxy()
@@ -295,27 +361,36 @@ pub fn start(pool: PgPool) -> Option<tokio::task::JoinHandle<()>> {
         .timeout(Duration::from_secs(4))
         .build()
         .ok()?;
-    Some(tokio::spawn(async move {
-        let mut last_preference = if preference.enabled {
-            Some(preference)
-        } else {
-            None
-        };
-        loop {
-            if run(&pool, &settings, &client, &mut last_preference)
-                .await
-                .is_err()
-            {
-                tracing::warn!("Platform telemetry is waiting to resume");
+    Some(studio_core::db_pool::spawn(
+        "platform telemetry",
+        async move {
+            let mut last_preference = if preference.enabled {
+                Some(preference)
+            } else {
+                None
+            };
+            loop {
+                if run(&pool, &settings, &client, &mut last_preference)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("Platform telemetry is waiting to resume");
+                }
+                tokio::time::sleep(RETRY_DELAY).await;
             }
-            tokio::time::sleep(RETRY_DELAY).await;
-        }
-    }))
+        },
+    ))
 }
 
 /// Persist this process's final contribution before graceful service shutdown.
 pub async fn flush(pool: &PgPool) -> Result<()> {
     let mut connection = pool.acquire().await?;
+    persistence::flush(&mut connection).await
+}
+
+/// As [`flush`], over a connection of its own, for a pool that has none to give.
+pub async fn flush_beside(pool: &PgPool) -> Result<()> {
+    let mut connection = crate::db_lock::dedicated(pool, "studio-telemetry").await?;
     persistence::flush(&mut connection).await
 }
 
@@ -342,7 +417,10 @@ async fn run(
     loop {
         let preference = settings.preference()?;
         if last_preference.as_ref() != Some(&preference) {
-            *CAPTURE.lock().expect("platform telemetry capture lock") = Capture::default();
+            *CAPTURE.lock().expect("platform telemetry capture lock") = Capture {
+                managed_key: settings.managed_key.is_some(),
+                ..Capture::default()
+            };
             if !preference.enabled {
                 sqlx::query("DELETE FROM platform_telemetry_windows")
                     .execute(&mut connection)

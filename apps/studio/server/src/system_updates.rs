@@ -9,8 +9,18 @@ use crate::{
     error::{AppError, AppResult},
 };
 use axum::{Json, Router, extract::State, routing::get};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use uuid::Uuid;
+
+#[derive(Serialize)]
+struct UpdateReport {
+    status: Option<wire::Status>,
+    pending: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supported_actions: Option<&'static [&'static str]>,
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -92,21 +102,29 @@ async fn release_details(_user: CurrentUser) -> AppResult<Json<Value>> {
     let status = installed_status().await?;
     Ok(Json(features::release_details(status.as_ref())?))
 }
-async fn status(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Value>> {
+async fn status(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<UpdateReport>> {
     authorize(&state, &user).await?;
+    Ok(Json(update_report().await?))
+}
+
+async fn update_report() -> AppResult<UpdateReport> {
     if let Some(inbox) = kubernetes::Inbox::from_env().await? {
-        return Ok(Json(inbox.status().await?));
+        return inbox.status().await;
     }
     let installation = installation()?;
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<UpdateReport> {
         let dir = wire::inbox(&installation)?;
         let status = wire::read::<wire::Status>(&dir, "status.json")?;
         let pending = wire::read::<wire::Request>(&dir, "request.json")?;
-        Ok(json!({"status":status,"pending":pending.map(|r|r.id)}))
+        Ok(UpdateReport {
+            status,
+            pending: pending.map(|request| request.id),
+            supported_actions: None,
+        })
     })
     .await
     .map_err(anyhow::Error::from)??;
-    Ok(Json(result))
+    Ok(result)
 }
 async fn submit(
     State(state): State<AppState>,

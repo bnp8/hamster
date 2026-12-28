@@ -2,27 +2,36 @@
 mod admin;
 mod admin_policy;
 mod identity_roles;
+mod invited_access;
 mod people_access;
+mod request_cache;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_roles;
 mod tier_guard;
 mod tiers;
+mod turn;
 use crate::error::{AppError, AppResult};
 pub use admin::router;
 pub use admin::{
     GrantInput, ProjectInput, RenameInput, UnitInput, change_group_membership_as,
     change_membership_as, create_grant_as, create_project_in_tx, create_unit_in_tx,
-    remove_grant_as, rename_in_tx,
+    name as resource_name, remove_grant_as, rename_in_tx,
 };
 pub(crate) use admin::{InvitedRestore, SET_MEMBERSHIP_ACTIVE, restore_invited_in_tx};
+pub use invited_access::{InvitedAccess, parse_tier, tier_name};
 pub use people_access::{
     LISTING_STATEMENT_TIMEOUT, MEMBER_ACCESS, MemberListing, listing_failure, listing_snapshot,
     managed_resources, member_listing, tiers as tier_role_list,
 };
-pub use tiers::{
-    ADMIN_TIER, CONTRIBUTOR_TIER, READ_ONLY_TIER, TIER_SOURCE, converge_tier_roles,
-    delegated_actions, tier_roles,
+pub use request_cache::{
+    RequestAuthzStats, ensure_request_cache, invalidate_request_cache, request_cache_stats,
+    with_request_cache, without_request_cache,
 };
+pub use tiers::{
+    ADMIN_ONLY_ACTIONS, ADMIN_TIER, CONTRIBUTOR_TIER, READ_ONLY_TIER, TIER_SOURCE,
+    converge_tier_roles, delegated_actions, tier_roles,
+};
+pub use turn::{ORGANIZATION_LINE, lock_organization, share_organization};
 /// Project scope, resource scope, approved read sources and their revisions.
 type QueryScopes = (Option<Uuid>, Option<Uuid>, Vec<Uuid>, Vec<i64>);
 
@@ -102,7 +111,7 @@ pub struct Authorization {
     external_grant: Option<Uuid>,
     resource_scope: Option<(Uuid, Uuid)>,
     approved_read_sources: Option<(Uuid, Vec<(Uuid, i64)>)>,
-    callback_reads: bool,
+    shares_revision: bool,
 }
 /// Decisions on the actions asked of one resource. Serializes as a map of action to whether
 /// it is allowed, the shape API projections expose.
@@ -158,7 +167,7 @@ impl Authorization {
             external_grant: None,
             resource_scope: None,
             approved_read_sources: None,
-            callback_reads: false,
+            shares_revision: false,
         })
     }
     /// An external grant narrows every owning API's policy checks, including
@@ -170,7 +179,7 @@ impl Authorization {
             external_grant: Some(grant),
             resource_scope: self.resource_scope,
             approved_read_sources: self.approved_read_sources.clone(),
-            callback_reads: self.callback_reads,
+            shares_revision: self.shares_revision,
         }
     }
     /// The same policy and scopes, read over `pool`: a path with a pool of its own checks its
@@ -190,16 +199,23 @@ impl Authorization {
             ..self.clone()
         }
     }
-    /// A side-effect-free authority callback must coexist with its caller's guarded dispatch.
-    /// This private view must never be used to execute a mutation handler.
-    pub fn for_callback_reads(&self) -> Self {
+    /// The same policy, whose [`check_in_tx`](Self::check_in_tx) shares the organization's
+    /// revision row with other checks. A change of access still waits for the transaction's
+    /// commit, and a check still waits for a change of access, so a withdrawal is seen as early
+    /// as with the exclusive lock.
+    ///
+    /// For a transaction that only reads, or whose writes are guarded by a row of their own. Not
+    /// for one that changes access later (`bump_in_tx`): two of those would wait for each other.
+    /// Nor for one that relies on being the organization's only guarded change, such as a count
+    /// followed by an insert.
+    pub fn sharing_revision(&self) -> Self {
         Self {
-            callback_reads: true,
+            shares_revision: true,
             ..self.clone()
         }
     }
-    pub fn callback_reads(&self) -> bool {
-        self.callback_reads
+    pub fn shares_revision(&self) -> bool {
+        self.shares_revision
     }
     /// A durable automation grant cannot escape its named resource subtree.
     pub fn within_resource(&self, org: Uuid, resource: Uuid) -> Self {
@@ -287,6 +303,26 @@ impl Authorization {
             Err(AppError::Forbidden)
         }
     }
+    /// [`check`](Self::check) read over `conn`, for a caller that already holds a connection of
+    /// this policy's pool: taking a second one while it holds the first can wait for itself.
+    /// It takes no lock and answers as `check` does.
+    pub async fn check_on(
+        &self,
+        conn: &mut PgConnection,
+        actor: Uuid,
+        org: Uuid,
+        resource: Uuid,
+        action: &str,
+    ) -> AppResult<()> {
+        if self
+            .allowed_on(Some(conn), actor, org, resource, &[action])
+            .await?[0]
+        {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
+    }
     /// Each of `actions` on one resource, allowed or not, read from one policy snapshot. A
     /// permission set costs one evaluation of the actor's grants, not one per action.
     pub async fn permissions<'a>(
@@ -306,10 +342,84 @@ impl Authorization {
         resource: Uuid,
         actions: &[&str],
     ) -> AppResult<Vec<bool>> {
+        self.allowed_on(None, actor, org, resource, actions).await
+    }
+    /// `allowed` over `held`, or over a connection of the pool.
+    async fn allowed_on(
+        &self,
+        held: Option<&mut PgConnection>,
+        actor: Uuid,
+        org: Uuid,
+        resource: Uuid,
+        actions: &[&str],
+    ) -> AppResult<Vec<bool>> {
+        if let Some(cache) = request_cache::current_cache() {
+            let denied = vec![false; actions.len()];
+            let resource_scope = match self.resource_scope {
+                Some((scope_org, _)) if scope_org != org => return Ok(denied),
+                Some((_, scope)) => Some(scope),
+                None => None,
+            };
+            let project_scope = match self.project_scope {
+                Some((scope_org, _)) if scope_org != org => return Ok(denied),
+                Some((_, project)) => Some(project),
+                None => None,
+            };
+            let approved_version = if resource_scope.is_some() {
+                self.approved_read_sources
+                    .as_ref()
+                    .filter(|(scope_org, _)| *scope_org == org)
+                    .and_then(|(_, sources)| sources.iter().find(|(id, _)| *id == resource))
+                    .map(|(_, version)| *version)
+            } else {
+                None
+            };
+            let key = request_cache::RequestAuthzKey {
+                actor,
+                org,
+                resource,
+                project_scope,
+                resource_scope,
+                approved_version,
+            };
+            let (generation, mask) = cache.lookup(&key);
+            let cached: Option<Vec<bool>> = actions
+                .iter()
+                .map(|&action| match request_cache::action_bit(action) {
+                    Some(bit) => mask.get(bit),
+                    None => Some(false),
+                })
+                .collect();
+            if let Some(results) = cached {
+                cache.record_hit();
+                return Ok(results);
+            }
+            // Any miss evaluates the whole requested set, so one call still reads one snapshot.
+            let mut pooled;
+            let conn = match held {
+                Some(conn) => conn,
+                None => {
+                    pooled = self.pool.acquire().await?;
+                    &mut *pooled
+                }
+            };
+            let evaluated = self
+                .evaluate_all(conn, actor, org, resource, actions, false)
+                .await?;
+            cache.record_sql_and_insert(generation, key, actions, &evaluated);
+            return Ok(evaluated);
+        }
         // `evaluate_all` runs one read-only SQL statement over STABLE/IMMUTABLE functions,
         // which executes on a single PostgreSQL MVCC snapshot without BEGIN/REPEATABLE READ/COMMIT.
-        let mut conn = self.pool.acquire().await?;
-        self.evaluate_all(&mut conn, actor, org, resource, actions, false)
+        let mut pooled;
+        let conn = match held {
+            Some(conn) => conn,
+            None => {
+                pooled = self.pool.acquire().await?;
+                &mut *pooled
+            }
+        };
+        self.evaluate_all(conn, actor, org, resource, actions, false)
             .await
     }
     /// `check` inside a listing's snapshot (`listing_snapshot`): the check and the rows read
@@ -327,6 +437,11 @@ impl Authorization {
         self.evaluate(conn, actor, org, resource, action, false)
             .await
     }
+    /// `check` in a transaction whose changes depend on it: access cannot change until the
+    /// commit. It locks the organization's revision row, exclusively unless this policy
+    /// [shares it](Self::sharing_revision), and every other exclusive check in the organization
+    /// waits meanwhile, each on a connection of its own. Keep the transaction short: load from
+    /// storage, Git or the network before it.
     pub async fn check_in_tx(
         &self,
         conn: &mut PgConnection,
@@ -335,16 +450,14 @@ impl Authorization {
         resource: Uuid,
         action: &str,
     ) -> AppResult<()> {
+        invalidate_request_cache();
         // Hold the revision row until commit, making revocation and guarded mutations linearizable.
-        sqlx::query(if self.callback_reads {
-            "SELECT auth_revision FROM organizations WHERE id=$1 FOR SHARE"
+        let revision = if self.shares_revision {
+            share_organization(conn, org).await?
         } else {
-            "SELECT auth_revision FROM organizations WHERE id=$1 FOR UPDATE"
-        })
-        .bind(org)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(AppError::Forbidden)?;
+            lock_organization(conn, org).await?
+        };
+        revision.ok_or(AppError::Forbidden)?;
         self.evaluate(conn, actor, org, resource, action, false)
             .await
     }
@@ -732,14 +845,27 @@ impl Authorization {
         source: Uuid,
         destination: Uuid,
     ) -> AppResult<()> {
-        let unsafe_audience:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memberships m WHERE m.org_id=$1 AND m.active AND authz_permission_valid($1,m.user_id,$3,'read',false,ARRAY[]::uuid[]) AND NOT authz_permission_valid($1,m.user_id,$2,'read',false,ARRAY[]::uuid[]))").bind(org).bind(source).bind(destination).fetch_one(&mut *conn).await?;
-        if unsafe_audience {
+        if self
+            .audience_is_subset_in_tx(conn, org, source, destination)
+            .await?
+        {
+            Ok(())
+        } else {
             Err(AppError::Conflict(
                 "The destination includes people without access to this source.".into(),
             ))
-        } else {
-            Ok(())
         }
+    }
+    /// Whether every member who may read `destination` may also read `source`.
+    pub async fn audience_is_subset_in_tx(
+        &self,
+        conn: &mut PgConnection,
+        org: Uuid,
+        source: Uuid,
+        destination: Uuid,
+    ) -> AppResult<bool> {
+        let unsafe_audience:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memberships m WHERE m.org_id=$1 AND m.active AND authz_permission_valid($1,m.user_id,$3,'read',false,ARRAY[]::uuid[]) AND NOT authz_permission_valid($1,m.user_id,$2,'read',false,ARRAY[]::uuid[]))").bind(org).bind(source).bind(destination).fetch_one(&mut *conn).await?;
+        Ok(!unsafe_audience)
     }
     pub async fn accessible_resource_ids(
         &self,
@@ -766,6 +892,9 @@ impl Authorization {
         let ids=sqlx::query_scalar("SELECT r.id FROM resources r WHERE r.org_id=$1 AND r.kind=$3 AND ($5::uuid IS NULL OR r.project_id=$5) AND ($6::uuid IS NULL OR r.project_id=$6 OR (r.id=$6 AND r.kind='project')) AND ($7::uuid IS NULL OR EXISTS(SELECT 1 FROM unnest($8::uuid[],$9::bigint[]) s(id,version) WHERE s.id=r.id AND s.version=r.version) OR EXISTS(WITH RECURSIVE a AS (SELECT r.id,r.parent_id,ARRAY[r.id] seen UNION ALL SELECT p.id,p.parent_id,a.seen||p.id FROM resources p JOIN a ON p.id=a.parent_id WHERE p.org_id=$1 AND NOT p.id=ANY(a.seen) AND cardinality(a.seen)<128) SELECT 1 FROM a WHERE a.id=$7)) AND authz_permission_valid($1,$2,r.id,'read',false,ARRAY[]::uuid[]) ORDER BY r.updated_at DESC,r.id LIMIT $4").bind(org).bind(actor).bind(kind).bind(limit).bind(project).bind(project_scope).bind(scope).bind(sources).bind(versions).fetch_all(&self.pool).await?;
         Ok(ids)
     }
+    /// Records an access change: moves the organization's access-rule revision, which every
+    /// agent read, stored approval and Chief file index compares, and audits the action. Only
+    /// for an action that changes who may do what; anything else is [`Self::audit_in_tx`].
     pub async fn bump_in_tx(
         conn: &mut PgConnection,
         org: Uuid,
@@ -774,12 +903,26 @@ impl Authorization {
         action: &str,
         data: Value,
     ) -> AppResult<()> {
+        invalidate_request_cache();
         let revision:i64=sqlx::query_scalar("UPDATE organizations SET auth_revision=auth_revision+1 WHERE id=$1 RETURNING auth_revision").bind(org).fetch_one(&mut *conn).await?;
         sqlx::query("INSERT INTO authz_invalidation_outbox(org_id,revision) VALUES($1,$2)")
             .bind(org)
             .bind(revision)
             .execute(&mut *conn)
             .await?;
+        Self::audit_in_tx(conn, org, actor, resource, action, data).await
+    }
+    /// Audits an action that changes nobody's access, such as raising or deciding a source
+    /// change, and leaves the access-rule revision where it is. Moving it would refuse agent
+    /// reads in flight and make Chief load every document of the project again.
+    pub async fn audit_in_tx(
+        conn: &mut PgConnection,
+        org: Uuid,
+        actor: Uuid,
+        resource: Uuid,
+        action: &str,
+        data: Value,
+    ) -> AppResult<()> {
         sqlx::query("INSERT INTO audit_events(org_id,actor_id,resource_id,action,data) VALUES($1,$2,$3,$4,$5)").bind(org).bind(actor).bind(resource).bind(action).bind(data).execute(&mut *conn).await?;
         Ok(())
     }
@@ -796,8 +939,7 @@ impl Authorization {
         .await?
         .unwrap_or(false))
     }
-    /// [`Self::bump_in_tx`] when `bump`; otherwise only the audit event, leaving the
-    /// access-rule revision where it is.
+    /// [`Self::bump_in_tx`] when `bump`; otherwise [`Self::audit_in_tx`].
     async fn record_in_tx(
         conn: &mut PgConnection,
         bump: bool,
@@ -807,11 +949,11 @@ impl Authorization {
         action: &str,
         data: Value,
     ) -> AppResult<()> {
+        invalidate_request_cache();
         if bump {
             return Self::bump_in_tx(conn, org, actor, resource, action, data).await;
         }
-        sqlx::query("INSERT INTO audit_events(org_id,actor_id,resource_id,action,data) VALUES($1,$2,$3,$4,$5)").bind(org).bind(actor).bind(resource).bind(action).bind(data).execute(&mut *conn).await?;
-        Ok(())
+        Self::audit_in_tx(conn, org, actor, resource, action, data).await
     }
     /// Working access for a member who accepted an invitation: without it an invited
     /// person signs in to an organization in which they can do nothing until an
@@ -821,6 +963,23 @@ impl Authorization {
         conn: &mut PgConnection,
         org: Uuid,
         user: Uuid,
+    ) -> AppResult<()> {
+        self.grant_invited_access_in_tx(conn, org, user, &InvitedAccess::default())
+            .await
+    }
+    /// The access an accepted invitation names, in the transaction that admits the person, so
+    /// they never hold more, even briefly. A workspace invitation gives its role on the
+    /// organization, Contributor by default, as before. A project invitation gives its role on
+    /// each named project and nothing on the organization: the person sees no other project.
+    /// A project where the person already holds every action of the invited role keeps the
+    /// access they have; a lower role there is raised to the invited one. Accepting never
+    /// lowers anyone. A suspended membership gains nothing.
+    pub async fn grant_invited_access_in_tx(
+        &self,
+        conn: &mut PgConnection,
+        org: Uuid,
+        user: Uuid,
+        access: &InvitedAccess,
     ) -> AppResult<()> {
         let active: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM memberships WHERE org_id=$1 AND user_id=$2 AND active)",
@@ -832,16 +991,50 @@ impl Authorization {
         if !active {
             return Ok(());
         }
-        self.internal_tier_grant(
-            conn,
-            org,
-            org,
-            user,
-            INVITED_MEMBER_TIER,
-            "invitation",
-            false,
-        )
-        .await
+        let tier = access.tier.unwrap_or(INVITED_MEMBER_TIER);
+        if access.projects.is_empty() {
+            return self
+                .internal_tier_grant(conn, org, org, user, tier, "invitation", false)
+                .await;
+        }
+        for &project in &access.projects {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM resources WHERE org_id=$1 AND id=$2 AND kind='project')",
+            )
+            .bind(org)
+            .bind(project)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !exists {
+                tracing::warn!(organization = %org, %project, "An invitation named a project that no longer exists");
+                continue;
+            }
+            // Tiers nest, so access that already holds every action of the invited tier keeps
+            // what it has; anything less is raised to the invited tier, never lowered.
+            let invited = tier_actions(tier);
+            let held = self
+                .evaluate_all(conn, user, org, project, &invited, false)
+                .await?;
+            if held.iter().all(|held| *held) {
+                continue;
+            }
+            // A lower project role the person holds there gives way to the invited one.
+            sqlx::query(
+                "DELETE FROM authz_grants g USING authz_roles r WHERE r.org_id=g.org_id AND r.id=g.role_id \
+                 AND g.org_id=$1 AND g.resource_id=$2 AND g.subject_type='user' AND g.subject_id=$3 \
+                 AND g.source=$4 AND r.tier IS NOT NULL AND r.tier<$5",
+            )
+            .bind(org)
+            .bind(project)
+            .bind(user)
+            .bind(TIER_SOURCE)
+            .bind(tier)
+            .execute(&mut *conn)
+            .await?;
+            self.internal_tier_grant(conn, org, project, user, tier, TIER_SOURCE, false)
+                .await?;
+        }
+        Ok(())
     }
     pub async fn grant_owner_in_tx(
         &self,
@@ -862,10 +1055,9 @@ impl Authorization {
                 .fetch_one(&mut *conn)
                 .await?;
         let parent = parent.unwrap_or(org);
-        sqlx::query("SELECT auth_revision FROM organizations WHERE id=$1 FOR UPDATE")
-            .bind(org)
-            .fetch_one(&mut *conn)
-            .await?;
+        lock_organization(conn, org)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
         let valid: bool = sqlx::query_scalar("SELECT authz_member_valid($1,$2)")
             .bind(org)
             .bind(creator)
@@ -1221,33 +1413,169 @@ impl Authorization {
         Ok(())
     }
     pub async fn accessible_organizations(&self, user: Uuid) -> AppResult<Vec<Value>> {
-        let rows=sqlx::query("SELECT o.id,o.name,m.kind FROM organizations o JOIN memberships m ON m.org_id=o.id WHERE m.user_id=$1 AND m.active AND authz_member_valid(o.id,m.user_id) ORDER BY o.name").bind(user).fetch_all(&self.pool).await?;
-        let mut values = Vec::new();
+        let has_project_scope = self.project_scope.is_some();
+        let resource_scope_org = self.resource_scope.map(|(org, _)| org);
+        let resource_scope_id = self.resource_scope.map(|(_, id)| id);
+        let rows = sqlx::query(
+            "SELECT o.id, o.name, m.kind, \
+                    CASE \
+                      WHEN $2::boolean THEN false \
+                      WHEN $3::uuid IS NOT NULL AND (o.id <> $3 OR o.id <> $4) THEN false \
+                      ELSE authz_permission_valid(o.id, m.user_id, o.id, 'manage_org', false, ARRAY[]::uuid[]) \
+                    END AS can_manage_org \
+             FROM organizations o \
+             JOIN memberships m ON m.org_id = o.id \
+             JOIN users u ON u.id = m.user_id \
+             WHERE m.user_id = $1 AND m.active AND u.active AND authz_member_valid(o.id, m.user_id) \
+             ORDER BY o.name",
+        )
+        .bind(user)
+        .bind(has_project_scope)
+        .bind(resource_scope_org)
+        .bind(resource_scope_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut values = Vec::with_capacity(rows.len());
         for r in rows {
-            let id = r.get::<Uuid, _>("id");
-            let manages = self.check(user, id, id, "manage_org").await.is_ok();
-            values.push(json!({"id":id,"name":r.get::<String,_>("name"),"membershipKind":r.get::<String,_>("kind"),"canManageOrganization":manages}));
+            values.push(json!({
+                "id": r.get::<Uuid, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "membershipKind": r.get::<String, _>("kind"),
+                "canManageOrganization": r.get::<bool, _>("can_manage_org"),
+            }));
         }
         Ok(values)
     }
     pub async fn accessible_projects(&self, user: Uuid) -> AppResult<Vec<Value>> {
-        let rows=sqlx::query(&format!("SELECT p.id,p.org_id,p.name,p.archived_at IS NOT NULL AS archived,authz_permission_valid(p.org_id,m.user_id,p.id,'git_read',false,ARRAY[]::uuid[]) AS can_read_git,{} JOIN memberships m ON m.org_id=p.org_id WHERE m.user_id=$1 AND m.active AND authz_member_valid(p.org_id,m.user_id) AND authz_permission_valid(p.org_id,m.user_id,p.id,'read',false,ARRAY[]::uuid[]) ORDER BY p.name LIMIT 500",studio_core::project_bindings::SCOPE_COLUMNS)).bind(user).fetch_all(&self.pool).await?;
+        let project_scope_org = self.project_scope.map(|(org, _)| org);
+        let project_scope_id = self.project_scope.map(|(_, id)| id);
+        let resource_scope_org = self.resource_scope.map(|(org, _)| org);
+        let resource_scope_id = self.resource_scope.map(|(_, id)| id);
+        let (approved_org, approved_ids, approved_versions) =
+            match self.approved_read_sources.as_ref() {
+                Some((org, sources)) => (
+                    Some(*org),
+                    sources.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    sources.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+                ),
+                None => (None, Vec::new(), Vec::new()),
+            };
+        // Batch all project permission checks (`read`, `git_read`, `manage_access`, `git_merge`)
+        // in one read-only SQL query using the exact same grant/lineage/archive/guest/scope rules
+        // as `evaluate_all`, eliminating the N+1 sequential `self.permissions()` loop.
+        // Note: `can_read_git` preserves the pre-existing `authz_permission_valid(..., 'git_read')`
+        // semantics; `can_manage_access` and `can_manage_source` enforce `NOT archived` and
+        // `within_resource_scope` exactly as `evaluate_all` does.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
+        let rows = sqlx::query(&format!(
+            "WITH base AS MATERIALIZED ( \
+                SELECT p.id, p.org_id, p.name, p.archived_at IS NOT NULL AS archived, \
+                       r.version AS resource_version, m.user_id, \
+                       ($4::uuid IS NULL OR ( \
+                           p.org_id = $4 AND EXISTS ( \
+                               WITH RECURSIVE ancestors AS ( \
+                                   SELECT r2.id, r2.parent_id, ARRAY[r2.id] AS seen \
+                                   FROM resources r2 \
+                                   WHERE r2.id = p.id AND r2.org_id = p.org_id \
+                                   UNION ALL \
+                                   SELECT r3.id, r3.parent_id, a.seen || r3.id \
+                                   FROM resources r3 \
+                                   JOIN ancestors a ON r3.id = a.parent_id \
+                                   WHERE r3.org_id = p.org_id AND NOT r3.id = ANY(a.seen) AND cardinality(a.seen) < 128 \
+                               ) \
+                               SELECT 1 FROM ancestors WHERE id = $5 \
+                           ) \
+                       )) AS within_resource_scope, \
+                       ($4::uuid IS NOT NULL AND $6::uuid IS NOT NULL AND p.org_id = $6 AND EXISTS ( \
+                           SELECT 1 FROM unnest($7::uuid[], $8::bigint[]) s(id, version) \
+                           WHERE s.id = p.id AND s.version = r.version \
+                       )) AS approved_read, \
+                       {} \
+                JOIN resources r ON r.id = p.id AND r.org_id = p.org_id AND r.kind = 'project' \
+                JOIN memberships m ON m.org_id = p.org_id \
+                JOIN users u ON u.id = m.user_id \
+                WHERE m.user_id = $1 AND m.active AND u.active \
+                  AND m.kind <> 'guest' \
+                  AND authz_member_valid(p.org_id, m.user_id) \
+                  AND ($2::uuid IS NULL OR (p.org_id = $2 AND p.id = $3)) \
+                  AND ($4::uuid IS NULL OR p.org_id = $4) \
+            ), scoped AS MATERIALIZED ( \
+                SELECT * FROM base WHERE within_resource_scope OR approved_read \
+            ), grants AS MATERIALIZED ( \
+                SELECT b.id AS project_id, b.org_id, b.archived, b.within_resource_scope, \
+                       g.id AS grant_id, g.resource_id, g.effect, g.actions, g.blocked, g.overflow \
+                FROM scoped b \
+                CROSS JOIN LATERAL authz_scope_grants(b.org_id, b.user_id, b.id) g \
+                WHERE g.overflow OR (g.expires_at IS NULL OR g.expires_at > now()) \
+            ), candidates AS MATERIALIZED ( \
+                SELECT g.project_id, q.action, g.grant_id, g.effect, \
+                       CASE WHEN q.action = ANY(g.actions) THEN q.action ELSE 'manage_org' END AS checked \
+                FROM grants g \
+                CROSS JOIN unnest(ARRAY['read', 'git_read', 'manage_access', 'git_merge']) q(action) \
+                WHERE NOT g.overflow \
+                  AND (q.action IN ('read', 'git_read') OR (NOT g.archived AND g.within_resource_scope)) \
+                  AND (q.action = ANY(g.actions) \
+                       OR (authz_org_admin_implies(q.action, false) \
+                           AND g.resource_id = g.org_id \
+                           AND g.effect = 'allow' \
+                           AND 'manage_org' = ANY(g.actions))) \
+                  AND (g.effect = 'deny' OR NOT g.blocked) \
+            ), valid_grants AS MATERIALIZED ( \
+                SELECT grant_id \
+                FROM (SELECT DISTINCT ON (grant_id) grant_id, checked FROM candidates ORDER BY grant_id) c \
+                WHERE authz_grant_valid(grant_id, checked, ARRAY[]::uuid[]) \
+            ), effects AS MATERIALIZED ( \
+                SELECT c.project_id, c.action, \
+                       bool_or(c.effect = 'allow') AS has_allow, \
+                       bool_or(c.effect = 'deny') AS has_deny \
+                FROM candidates c \
+                JOIN valid_grants v ON v.grant_id = c.grant_id \
+                GROUP BY c.project_id, c.action \
+            ), overflowed AS MATERIALIZED ( \
+                SELECT DISTINCT project_id FROM grants WHERE overflow \
+            ) \
+            SELECT b.id, b.org_id, b.name, b.archived, \
+                   b.backend_tenant_id, b.backend_project_id, \
+                   b.stored_tenant_id, b.stored_project_id, \
+                   COALESCE(e_git_read.has_allow AND NOT e_git_read.has_deny, false) AS can_read_git, \
+                   COALESCE(e_manage_access.has_allow AND NOT e_manage_access.has_deny, false) AS can_manage_access, \
+                   COALESCE(e_git_merge.has_allow AND NOT e_git_merge.has_deny, false) AS can_manage_source \
+            FROM scoped b \
+            JOIN effects e_read ON e_read.project_id = b.id AND e_read.action = 'read' \
+                 AND e_read.has_allow AND NOT e_read.has_deny \
+            LEFT JOIN effects e_git_read ON e_git_read.project_id = b.id AND e_git_read.action = 'git_read' \
+            LEFT JOIN effects e_manage_access ON e_manage_access.project_id = b.id AND e_manage_access.action = 'manage_access' \
+            LEFT JOIN effects e_git_merge ON e_git_merge.project_id = b.id AND e_git_merge.action = 'git_merge' \
+            WHERE NOT EXISTS (SELECT 1 FROM overflowed o WHERE o.project_id = b.id) \
+            ORDER BY b.name \
+            LIMIT 500",
+            studio_core::project_bindings::SCOPE_COLUMNS
+        ))
+        .bind(user)
+        .bind(project_scope_org)
+        .bind(project_scope_id)
+        .bind(resource_scope_org)
+        .bind(resource_scope_id)
+        .bind(approved_org)
+        .bind(&approved_ids)
+        .bind(&approved_versions)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
         // Sign-in never depends on telemetry configuration: an unreadable value only leaves
         // projects without a telemetry scope from the instance.
         let instance = InstanceSignals::configured().unwrap_or_else(|error| {
             tracing::warn!(%error, "Studio could not read this instance's Signals connection");
             None
         });
-        let mut values = Vec::new();
+        let mut values = Vec::with_capacity(rows.len());
         for r in rows {
             let id = r.get::<Uuid, _>("id");
             let org = r.get::<Uuid, _>("org_id");
-            let permissions = self
-                .permissions(user, org, id, &["read", "manage_access", "git_merge"])
-                .await?;
-            if !permissions.allows("read") {
-                continue;
-            }
             let backend_project: Option<String> = r.get("backend_project_id");
             let tenant = r.get("backend_tenant_id");
             let telemetry = InstanceSignals::scope(
@@ -1258,9 +1586,18 @@ impl Authorization {
                 tenant,
                 backend_project.clone(),
             );
-            let can_manage_access = permissions.allows("manage_access");
-            let can_manage_source = permissions.allows("git_merge");
-            values.push(json!({"id":id,"orgId":org,"name":r.get::<String,_>("name"),"executionConfigured":backend_project.is_some(),"backendProjectId":backend_project,"telemetryConfigured":telemetry.is_ok(),"canReadGit":r.get::<bool,_>("can_read_git"),"canManageAccess":can_manage_access,"canManageSource":can_manage_source,"archived":r.get::<bool,_>("archived")}))
+            values.push(json!({
+                "id": id,
+                "orgId": org,
+                "name": r.get::<String, _>("name"),
+                "executionConfigured": backend_project.is_some(),
+                "backendProjectId": backend_project,
+                "telemetryConfigured": telemetry.is_ok(),
+                "canReadGit": r.get::<bool, _>("can_read_git"),
+                "canManageAccess": r.get::<bool, _>("can_manage_access"),
+                "canManageSource": r.get::<bool, _>("can_manage_source"),
+                "archived": r.get::<bool, _>("archived"),
+            }));
         }
         Ok(values)
     }
@@ -1283,6 +1620,17 @@ fn bootstrap_organization_id(existing: Option<Uuid>, configured: Option<&str>) -
     }
 }
 
+/// The actions tier `tier` holds on a project (`manage_org` stays at the organization).
+fn tier_actions(tier: i16) -> Vec<&'static str> {
+    tier_roles()
+        .into_iter()
+        .find(|(_, number, _)| *number == tier)
+        .map(|(_, _, actions)| actions)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|action| *action != "manage_org")
+        .collect()
+}
 /// The tier an accepted invitation grants at the organization.
 const INVITED_MEMBER_TIER: i16 = CONTRIBUTOR_TIER;
 /// The tier a thread participant holds on the thread.
@@ -1309,6 +1657,8 @@ pub(crate) async fn tier_role(
 
 #[cfg(test)]
 mod listing_smoke;
+#[cfg(test)]
+mod managed_smoke;
 #[cfg(test)]
 mod members_smoke;
 #[cfg(test)]

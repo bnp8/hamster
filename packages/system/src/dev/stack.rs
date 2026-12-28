@@ -5,13 +5,16 @@ use super::{
     build::{self, Artifacts},
     gateway, identity,
     layout::{Layout, Slot, ports, slot},
-    leftovers, login, secrets,
+    leftovers, login,
+    model_broker::{self, ModelPath, Prepared as PreparedBroker},
+    model_choice, secrets,
     secrets::Secrets,
     services::{self, listening},
     supervise::{self, Supervisor, stopping},
+    tls_proxy,
 };
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     env,
     ffi::OsString,
@@ -21,9 +24,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-/// The local model profile for Chief and the environment images it compiles.
-pub(super) const MODEL: &str = "gemini-4-hydrogen";
 
 /// How a machine reaches the internet, which a child needs to download anything. A
 /// Docker-capable delivery sandbox has no DNS: its programs reach allowed hosts only
@@ -142,7 +142,12 @@ fn openshell_env(command: &mut Command, layout: &Layout) {
     command.env("OPENSHELL_WORKSPACE", slot().gateway());
 }
 
-fn chief(layout: &Layout, secrets: &Secrets, artifacts: &Artifacts) -> Result<Command> {
+fn chief(
+    layout: &Layout,
+    secrets: &Secrets,
+    artifacts: &Artifacts,
+    model: Option<(&ModelPath, &PreparedBroker)>,
+) -> Result<Command> {
     let mut chief = command(&artifacts.agent);
     for name in ["SYSTEM_SESSION_PRINCIPAL", "SYSTEM_STUDIO_IDENTITY_FILE"] {
         if let Some(value) = env::var_os(name) {
@@ -158,13 +163,19 @@ fn chief(layout: &Layout, secrets: &Secrets, artifacts: &Artifacts) -> Result<Co
         ("ADAM_COMPATIBLE_DEPLOYMENTS_JSON", "[]".into()),
         (
             "SYSTEM_SESSION_VERIFY_KEY",
-            system_identity::proof::SigningKey::derive(&secrets.service_secret, "system-to-agent")?
-                .public_key(),
+            system_identity::proof::SigningKey::derive_p384(
+                &secrets.service_secret,
+                "system-to-agent",
+            )?
+            .public_key(),
         ),
         (
             "SYSTEM_CALLBACK_SIGNING_KEY",
-            system_identity::proof::SigningKey::derive(&secrets.service_secret, "agent-to-system")?
-                .encoded_seed(),
+            system_identity::proof::SigningKey::derive_p384(
+                &secrets.service_secret,
+                "agent-to-system",
+            )?
+            .encoded_seed(),
         ),
         (
             "ADAM_STUDIO_TOOLS_URL",
@@ -177,10 +188,6 @@ fn chief(layout: &Layout, secrets: &Secrets, artifacts: &Artifacts) -> Result<Co
         ),
         ("SYSTEM_AGENT_PROFILE", "local".into()),
         ("SYSTEM_AGENT_NATIVE_BUDGETS", "1".into()),
-        ("SYSTEM_AGENT_MODEL_PROVIDER", "vertex".into()),
-        ("SYSTEM_AGENT_MODEL_ID", MODEL.into()),
-        // The local profile names the Vertex endpoint at startup, so it needs the project.
-        ("GOOGLE_CLOUD_PROJECT", gateway::vertex_project()?),
         // The host bridge holds no model credential; Chief reasons in its workspace sandbox.
         (
             "SYSTEM_OBSERVATION_SPOOL",
@@ -191,13 +198,43 @@ fn chief(layout: &Layout, secrets: &Secrets, artifacts: &Artifacts) -> Result<Co
             secrets.service_secret.clone(),
         ),
     ]);
+    model_environment(&mut chief, model);
     Ok(chief)
 }
 
-fn compile_chief(layout: &Layout, secrets: &Secrets, artifacts: &Artifacts) -> Result<()> {
+/// The model settings Chief and the lifecycle owner share: the stack's installation model,
+/// reached only through the local broker over the loopback TLS proxy, as hosted reaches its
+/// broker. With none, they start as a Standalone install's agent does and use the provider
+/// the person connects in Studio.
+fn model_environment(command: &mut Command, model: Option<(&ModelPath, &PreparedBroker)>) {
+    let (provider, model_id) = model_broker::agent_model(model.map(|(path, _)| path));
+    command
+        .env("SYSTEM_AGENT_MODEL_PROVIDER", provider)
+        .env("SYSTEM_AGENT_MODEL_ID", model_id);
+    let Some((_, broker)) = model else {
+        return;
+    };
+    command
+        .env(
+            "SYSTEM_AGENT_MODEL_BROKER_URL",
+            format!("https://127.0.0.1:{}/", ports().model_broker_tls),
+        )
+        .env(
+            "SYSTEM_AGENT_MODEL_BROKER_TOKEN_FILE",
+            &broker.ingress_token_file,
+        )
+        .env("SYSTEM_AGENT_MODEL_BROKER_CA_FILE", &broker.ca_file);
+}
+
+fn compile_chief(
+    layout: &Layout,
+    secrets: &Secrets,
+    artifacts: &Artifacts,
+    model: Option<(&ModelPath, &PreparedBroker)>,
+) -> Result<()> {
     let source = layout.system.join("apps/agent");
     eprintln!("==> Compile Chief's definitions");
-    let status = chief(layout, secrets, artifacts)?
+    let status = chief(layout, secrets, artifacts, model)?
         .arg("adam-compile")
         .arg(&source)
         .status()?;
@@ -245,18 +282,6 @@ fn local_model_policy() -> String {
     .to_string()
 }
 
-/// Studio's native Vertex binding. The service account is the binding's public identity
-/// only: the local agent authenticates with the developer's Google ADC through the
-/// `vertex-local` provider.
-fn vertex_binding() -> Result<Value> {
-    let project = gateway::vertex_project()?;
-    let account = env::var("SYSTEM_VERTEX_SERVICE_ACCOUNT")
-        .unwrap_or_else(|_| format!("supabuild-dev-models@{project}.iam.gserviceaccount.com"));
-    Ok(json!({"tenant_id": slot().tenant(), "binding": {
-        "project_id": project, "location": "global", "model_id": MODEL, "service_account": account,
-    }}))
-}
-
 fn studio(layout: &Layout, secrets: &Secrets, artifacts: &Artifacts) -> Result<Command> {
     let mut studio = command(&artifacts.studio);
     studio.env("STUDIO_DEV_WEBHOOKS", "loopback");
@@ -273,31 +298,15 @@ fn studio(layout: &Layout, secrets: &Secrets, artifacts: &Artifacts) -> Result<C
     if let Some(path) = env::var_os("SYSTEM_TEAM_IMPORT_CODEX") {
         studio.env("SYSTEM_TEAM_IMPORT_CODEX", path);
     }
-    let model_settings = [
+    // The installation model and its broker authority are the stack's own
+    // (`model_broker::studio_environment`); only the budget policies may be overridden.
+    studio.env(
         "STUDIO_PROVIDER_INTERACTIVE_POLICY_JSON",
-        "STUDIO_MODEL_TENANT_ID",
-        "STUDIO_MODEL_BROKER_AUTHORITY",
-        "STUDIO_MODEL_INTERACTIVE_POLICY_JSON",
-        "STUDIO_VERTEX_BINDING_JSON",
-        "STUDIO_VERTEX_POLICY_JSON",
-    ];
-    if !model_settings
-        .iter()
-        .any(|name| env::var_os(name).is_some())
-    {
-        // A Chief conversation with no provider default set in Settings > Providers still
-        // calls `vertex-local`, and the agent rejects an unmetered policy for Vertex. Native
-        // Vertex lets Studio grant that conversation a bounded budget.
-        studio.envs([
-            (
-                "STUDIO_PROVIDER_INTERACTIVE_POLICY_JSON",
-                local_model_policy(),
-            ),
-            ("STUDIO_VERTEX_BINDING_JSON", vertex_binding()?.to_string()),
-            ("STUDIO_VERTEX_POLICY_JSON", local_model_policy()),
-        ]);
-    }
-    for name in model_settings.into_iter().chain([
+        env::var("STUDIO_PROVIDER_INTERACTIVE_POLICY_JSON")
+            .unwrap_or_else(|_| local_model_policy()),
+    );
+    for name in [
+        "STUDIO_OPENAI_COMPATIBLE_ENDPOINTS",
         "STUDIO_BACKEND_CREDENTIALS_JSON",
         "STUDIO_PROJECT_SECRETS_GCLOUD",
         "STUDIO_PROJECT_SECRETS_PROJECT",
@@ -315,6 +324,7 @@ fn studio(layout: &Layout, secrets: &Secrets, artifacts: &Artifacts) -> Result<C
         "STUDIO_MANAGED_RELEASES_ORGANIZATIONS",
         "STUDIO_SIGNALS_DIAGNOSIS_BINDINGS_JSON",
         "STUDIO_SIGNALS_DISCOVERY_GRANTS_JSON",
+        "STUDIO_SIGNALS_GITHUB_GRANTS_JSON",
         "STUDIO_FEEDBACK_MAINTENANCE_PROJECT_ID",
         "STUDIO_HOSTED_FEEDBACK_SENDERS_JSON",
         "STUDIO_VOCABULARY_SOURCES_JSON",
@@ -332,7 +342,15 @@ fn studio(layout: &Layout, secrets: &Secrets, artifacts: &Artifacts) -> Result<C
         "SYSTEM_OWNER_SUBJECT",
         "SYSTEM_TOKEN_EXCHANGE_CLIENT_ID",
         "SYSTEM_TOKEN_EXCHANGE_CLIENT_SECRET_FILE",
-    ]) {
+    ] {
+        if let Some(value) = env::var_os(name) {
+            studio.env(name, value);
+        }
+    }
+    for name in [
+        "STUDIO_GITHUB_WEBHOOK_SECRET",
+        "STUDIO_GITHUB_WEBHOOK_SECRET_FILE",
+    ] {
         if let Some(value) = env::var_os(name) {
             studio.env(name, value);
         }
@@ -440,7 +458,12 @@ fn studio(layout: &Layout, secrets: &Secrets, artifacts: &Artifacts) -> Result<C
 /// The lifecycle owner (`system-agent minion-owner`): the only component that
 /// places sandboxes. It reaches OpenShell through sandbox access with the
 /// sandbox-owner principal and serves Studio through its private ingress.
-fn owner(layout: &Layout, _secrets: &Secrets, artifacts: &Artifacts) -> Command {
+fn owner(
+    layout: &Layout,
+    _secrets: &Secrets,
+    artifacts: &Artifacts,
+    model: Option<(&ModelPath, &PreparedBroker)>,
+) -> Result<Command> {
     let mut owner = command(&artifacts.agent);
     if let Some(deployments) = env::var_os("ADAM_COMPATIBLE_DEPLOYMENTS_JSON") {
         owner.env("ADAM_COMPATIBLE_DEPLOYMENTS_JSON", deployments);
@@ -463,8 +486,9 @@ fn owner(layout: &Layout, _secrets: &Secrets, artifacts: &Artifacts) -> Command 
         .arg("--policy")
         .arg(layout.path("policies/thread-minion.yaml"))
         .arg("--workspace-policy")
-        .arg(layout.path("policies/team-workspace.yaml"))
-        .args(["--model-provider", "vertex-local"])
+        .arg(layout.path("policies/team-workspace.yaml"));
+    model_environment(&mut owner, model);
+    owner
         .arg("--sandbox-agent")
         .arg(&artifacts.sandbox_agent)
         .args(["--retain-replaced-workspaces", "true"])
@@ -481,7 +505,7 @@ fn owner(layout: &Layout, _secrets: &Secrets, artifacts: &Artifacts) -> Command 
             "--relay-first-port",
             &ports().relays.to_string(),
         ]);
-    owner
+    Ok(owner)
 }
 
 fn web(layout: &Layout) -> Result<Command> {
@@ -530,15 +554,8 @@ pub fn fixture(layout: &Layout) -> Result<Value> {
     .context("read fixture clients")
 }
 
-fn banner(layout: &Layout, secrets: &Secrets, model: bool) -> Result<String> {
+fn banner(layout: &Layout, secrets: &Secrets) -> Result<String> {
     let (founder, page) = login::sign_in(layout, secrets, login::FOUNDER);
-    if !model {
-        eprintln!(
-            "\n\x1b[33mModel access is not configured: Chief and minions cannot reason.\x1b[0m \
-             Run `gcloud auth application-default login` and restart. Settings file: {}.",
-            layout.dotenv().display()
-        );
-    }
     eprintln!(
         "{}",
         running_page(
@@ -579,17 +596,16 @@ pub fn up(layout: &Layout, open_browser: bool, sandboxes: bool) -> Result<()> {
     super::preparation::retire_legacy(layout)?;
     check_ports()?;
     layout.load_dotenv()?;
-    // Settings of the developer's own cloud: stop before any build when one is missing.
-    gateway::vertex_project()?;
-    if sandboxes {
-        access::provisioner()?;
+    // The developer's own model sign-in: stop before any build when it cannot work. With
+    // none, the person chooses a provider in Studio's first-run setup.
+    let model = model_broker::selected()?;
+    if let Some(model) = &model {
+        model_broker::preflight(model)?;
     }
     let integrations = super::integrations::environment(layout)?;
     let secrets = secrets::ensure(layout)?;
     super::orphans::record(layout)?;
     secrets::write_runtime_files(layout, &secrets)?;
-    // gcloud takes a few seconds to mint the token; do it while the builds run.
-    let token = sandboxes.then(|| std::thread::spawn(access::provisioner_token));
     let started = Instant::now();
     let artifacts = build::all(layout, sandboxes)?;
     let built = started.elapsed();
@@ -618,8 +634,7 @@ pub fn up(layout: &Layout, open_browser: bool, sandboxes: bool) -> Result<()> {
     timed("identity service", || identity::ensure(layout))?;
     supervise::install_signal_handlers();
     let mut supervisor = Supervisor::new(&layout.path("logs"))?;
-    let mut model = true;
-    if let Some(token) = token {
+    if sandboxes {
         gateway::ensure_pki(layout)?;
         gateway::write_config(layout)?;
         let mut gateway_process = command(&layout.openshell_gateway);
@@ -642,25 +657,52 @@ pub fn up(layout: &Layout, open_browser: bool, sandboxes: bool) -> Result<()> {
         supervisor.spawn("access", &mut access_process)?;
         wait_for(&mut supervisor, "access", access::ready)?;
         eprintln!("==> Enroll the local workspace with sandbox access");
-        let token = token
-            .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("minting the provisioner token panicked")))?;
-        timed("enrollment", || access::enroll(&token))?;
+        timed("enrollment", || access::enroll(layout))?;
         gateway::ensure_profiles(layout)?;
-        model = timed("model access", || gateway::ensure_vertex(layout))?;
     }
+    {
+        // Loopback TLS for the agent's broker transport and the broker's Studio callbacks,
+        // which both require HTTPS as they do hosted.
+        let (cert, key) = tls_proxy::ensure_cert(layout)?;
+        let forwards = [
+            (ports().model_broker_tls, ports().model_broker),
+            (ports().studio_tls, ports().studio),
+        ];
+        let mut proxy = tls_proxy::command(&cert, &key, &forwards)?;
+        supervisor.spawn("tls-proxy", &mut proxy)?;
+        wait_for(&mut supervisor, "tls-proxy", || {
+            listening(ports().model_broker_tls) && listening(ports().studio_tls)
+        })?;
+    }
+    let prepared_broker = match &model {
+        Some(model) => {
+            let (mut broker, prepared) = model_broker::prepare(
+                layout,
+                &artifacts.model_broker,
+                &secrets.organization,
+                model,
+            )?;
+            supervisor.spawn("model-broker", &mut broker)?;
+            wait_for(&mut supervisor, "model-broker", || {
+                listening(ports().model_broker)
+            })?;
+            Some(prepared)
+        }
+        None => None,
+    };
+    let installation_model = model.as_ref().zip(prepared_broker.as_ref());
     timed("Chief's definitions", || {
-        compile_chief(layout, &secrets, &artifacts)
+        compile_chief(layout, &secrets, &artifacts, installation_model)
     })?;
     let mut studio = studio(layout, &secrets, &artifacts)?;
     studio.envs(integrations);
-    if let Some(binary) = &artifacts.model_broker {
-        let (mut broker, authority) = super::model_broker::prepare(layout, binary)?;
-        supervisor.spawn("model-broker", &mut broker)?;
-        wait_for(&mut supervisor, "model-broker", || {
-            listening(ports().model_broker)
-        })?;
-        studio.envs(super::model_broker::studio_environment(authority));
+    if let Some((model, broker)) = installation_model {
+        studio.envs(model_broker::studio_environment(
+            &broker.authority,
+            model,
+            &env::var("STUDIO_MODEL_INTERACTIVE_POLICY_JSON")
+                .unwrap_or_else(|_| local_model_policy()),
+        ));
     }
     let mut preparation_ready = false;
     if let Some(preparation) = &preparation {
@@ -691,7 +733,7 @@ pub fn up(layout: &Layout, open_browser: bool, sandboxes: bool) -> Result<()> {
             &mut preparation.controller(layout, &secrets),
         )?;
     }
-    let mut chief_process = chief(layout, &secrets, &artifacts)?;
+    let mut chief_process = chief(layout, &secrets, &artifacts, installation_model)?;
     chief_process
         .env("ADAM_FROZEN_ARTIFACTS", "1")
         .arg("serve")
@@ -705,12 +747,32 @@ pub fn up(layout: &Layout, open_browser: bool, sandboxes: bool) -> Result<()> {
     supervisor.spawn("chief", &mut chief_process)?;
     wait_for(&mut supervisor, "chief", || listening(ports().chief))?;
     if sandboxes {
-        supervisor.spawn("owner", &mut owner(layout, &secrets, &artifacts))?;
+        supervisor.spawn(
+            "owner",
+            &mut owner(layout, &secrets, &artifacts, installation_model)?,
+        )?;
     }
     supervisor.spawn("web", &mut vite)?;
     wait_for(&mut supervisor, "web", || listening(ports().web))?;
     // Studio requests the fixture project's team workspace itself; the owner places it.
-    let link = banner(layout, &secrets, model)?;
+    let link = banner(layout, &secrets)?;
+    if let Some(notice) = model_choice::remember(&layout.path(model_choice::FILE), model.as_ref()) {
+        eprintln!("{notice}\n");
+    }
+    if model.is_none() {
+        eprintln!(
+            "No installation model: Studio asks you to connect a provider and choose Chief's \
+             model on first sign-in. To run on Bedrock or OpenRouter instead, see \
+             apps/cli/README.md.\n"
+        );
+        if model_broker::openrouter_key_present() {
+            eprintln!(
+                "{} is set but unused: add {}=openrouter to run on it.\n",
+                model_broker::KEY,
+                model_broker::DEV_MODEL_PROVIDER
+            );
+        }
+    }
     eprintln!(
         "Ready in {:.0}s: builds {:.0}s, then startup {:.0}s.\n",
         started.elapsed().as_secs_f64(),

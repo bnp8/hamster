@@ -13,8 +13,10 @@ mod portable_install;
 mod portable_launcher;
 mod portable_poller;
 mod portable_source;
+mod portable_trust;
 mod settings;
 mod source;
+mod source_s3;
 mod stage;
 mod state;
 mod verify;
@@ -25,11 +27,17 @@ pub(crate) use engine::NativeHost;
 pub(crate) use initial::verify_protected_installation;
 pub(crate) use initial::{prepare_initial_catalog, record_initial_catalog, verify_initial_catalog};
 pub use model::{ArtifactKind, ArtifactPin, Compatibility, ReleaseManifest, SignedEnvelope};
-pub(crate) use portable::{acquire_track_install, refresh_install, register_install};
+pub(crate) use portable::{PUBLIC_KEY, acquire_track_install, refresh_install, register_install};
 pub(crate) use source::{MetadataStorage, Storage};
 pub(crate) use state::MaintenanceLease;
 pub use verify::verify_envelope;
-pub(crate) use verify::verify_payload;
+pub(crate) use verify::{verify_active_envelope, verify_active_payload};
+
+/// Fingerprint the exact trust bundle used for portable catalog verification.
+pub fn release_trust_sha384() -> String {
+    use sha2::{Digest, Sha384};
+    format!("{:x}", Sha384::digest(PUBLIC_KEY.as_bytes()))
+}
 
 pub(crate) fn fetch_track_manifest() -> anyhow::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();

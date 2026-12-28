@@ -25,6 +25,14 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     // Host-side provider lifecycle for delivery sandboxes and team workspaces.
     match arguments.first().map(String::as_str) {
+        Some("check-p384-session") => {
+            if let Err(error) = system_agent::conversation_auth::check_p384_session() {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+            println!("P-384 Studio session verified");
+            return;
+        }
         Some("source-credential" | "source-restore") => {
             let result = if arguments[0] == "source-credential" {
                 system_agent::source_checkout::credential(&arguments[1..])
@@ -54,6 +62,7 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("web-tools") => std::process::exit(system_agent::web_research::main()),
         Some("system-relay") => std::process::exit(system_agent::system_relay::main()),
         // A delivery's coding session reads and searches knowledge on demand.
         Some("knowledge") => {
@@ -135,6 +144,7 @@ fn main() {
         runtime_role::Role::Delivery => {
             if arguments.first().map(String::as_str) == Some("serve") {
                 system_agent::preview_runtime::start();
+                system_agent::validation::review::start();
             }
             delivery_runtime::main()
         }
@@ -204,7 +214,7 @@ mod tests {
             };
             assert!(matches!(sandbox.as_ref(), adam::SandboxDefinition::Own(_)));
             // Chief reads and writes its OKF knowledge tree as files (ADR 0007) and runs
-            // journaled shell commands (#507); it never spawns child agents or fetches the web.
+            // journaled shell commands (#507). Web tools run through Studio; raw web_fetch stays absent.
             for prohibited in ["agent", "web_fetch"] {
                 let path = format!("tools/{prohibited}.rs");
                 assert!(

@@ -17,16 +17,18 @@ use uuid::Uuid;
 pub const MEMBERS: &str = "members.list";
 pub const INVITE: &str = "invitations.create";
 pub const REVOKE_INVITATION: &str = "invitations.revoke";
+pub const EDIT_INVITATION: &str = "invitations.update";
 pub const GRANT: &str = "grants.create";
 pub const REMOVE_GRANT: &str = "grants.remove";
 pub const SUSPEND: &str = "members.suspend";
 pub const RESTORE: &str = "members.restore";
 pub const ADD_TO_GROUP: &str = "members.groups.add";
 pub const REMOVE_FROM_GROUP: &str = "members.groups.remove";
-pub const OPERATIONS: [&str; 9] = [
+pub const OPERATIONS: [&str; 10] = [
     MEMBERS,
     INVITE,
     REVOKE_INVITATION,
+    EDIT_INVITATION,
     GRANT,
     REMOVE_GRANT,
     SUSPEND,
@@ -55,6 +57,12 @@ pub(super) async fn execute(
     operation: &str,
     args: &Value,
 ) -> AppResult<Value> {
+    if matches!(
+        operation,
+        SUSPEND | RESTORE | ADD_TO_GROUP | REMOVE_FROM_GROUP
+    ) {
+        whole_organization(state, grant).await?;
+    }
     match operation {
         MEMBERS => members(state, grant)
             .await
@@ -71,9 +79,36 @@ pub(super) async fn execute(
             .await?;
             Ok(json!({"invitationId": id, "revoked": true}))
         }
+        EDIT_INVITATION => {
+            let id = id(args, "invitationId")?;
+            identity_admin(state, grant).await?;
+            let (actor, org) = (grant.actor_id, grant.org_id);
+            let terms = crate::auth::identity_admin::InviteTerms::resolve(
+                state,
+                org,
+                &projects(args),
+                args["role"].as_str(),
+                args["note"].as_str(),
+            )
+            .await?;
+            crate::auth::identity_admin::edit_invitation_as(state, actor, org, id, &terms).await
+        }
         GRANT => create_grant(state, grant, args).await,
         REMOVE_GRANT => {
             let id = id(args, "grantId")?;
+            let target: Option<(String, Uuid, Uuid)> = sqlx::query_as(
+                "SELECT subject_type,subject_id,resource_id FROM authz_grants WHERE org_id=$1 AND id=$2",
+            )
+            .bind(grant.org_id)
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await?;
+            if let Some((subject_type, subject_id, resource)) = target {
+                within_reach(state, grant, resource).await?;
+                if subject_type == "user" {
+                    not_own(grant, subject_id)?;
+                }
+            }
             crate::authz::remove_grant_as(state, grant.actor_id, grant.org_id, id).await?;
             Ok(json!({"grantId": id, "removed": true}))
         }
@@ -86,6 +121,7 @@ pub(super) async fn execute(
                     "Use another administrator to suspend your membership in this instance.".into(),
                 ));
             }
+            not_own(grant, member)?;
             let org = grant.org_id;
             crate::authz::change_membership_as(state, grant.actor_id, org, member, restore).await?;
             let listed = concat!(
@@ -102,6 +138,7 @@ pub(super) async fn execute(
         }
         ADD_TO_GROUP | REMOVE_FROM_GROUP => {
             let (member, group) = (id(args, "memberId")?, id(args, "groupId")?);
+            not_own(grant, member)?;
             let remove = operation == REMOVE_FROM_GROUP;
             let (actor, org) = (grant.actor_id, grant.org_id);
             crate::authz::change_group_membership_as(state, actor, org, group, member, remove)
@@ -121,6 +158,40 @@ pub(super) async fn execute(
     }
 }
 
+/// Refuses a change whose direct subject is the connection's own person, as the Settings rows
+/// do. Groups the person belongs to are left alone.
+fn not_own(grant: &Grant, member: Uuid) -> AppResult<()> {
+    if member == grant.actor_id {
+        Err(AppError::Invalid(crate::settings::OWN_ACCESS.into()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Why a connection limited to some projects is refused People's changes and organization-wide
+/// grants.
+pub const NARROW: &str = "This connection doesn't cover every project in the organization, so this stays with the person in Studio.";
+
+/// People's changes span the organization, so only a connection covering every project may
+/// make them, as Settings > People asks.
+async fn whole_organization(state: &AppState, grant: &Grant) -> AppResult<()> {
+    if crate::settings::covers_organization(state, grant).await? {
+        Ok(())
+    } else {
+        Err(AppError::ForbiddenBecause(NARROW.into()))
+    }
+}
+
+/// A grant on a project the connection covers stays within its reach; a grant anywhere else
+/// needs a connection covering every project.
+async fn within_reach(state: &AppState, grant: &Grant, resource: Uuid) -> AppResult<()> {
+    if crate::agent_access::covers(&state.pool, grant.id, resource).await? {
+        Ok(())
+    } else {
+        whole_organization(state, grant).await
+    }
+}
+
 /// What the agent tells the person when the result carries a join link: no email went out.
 const JOIN_LINK_GUIDANCE: &str = concat!(
     studio_core::product_name!(),
@@ -130,16 +201,21 @@ const JOIN_LINK_GUIDANCE: &str = concat!(
     Do not open the link."
 );
 
+/// Most addresses one `create invitations` takes.
+const MAX_EMAILS: usize = 50;
+
 /// `create invitations?email=`: People's invitation by email (`invite_by_email_as`), with the
 /// teammate's name if given (`member_name`). Only an invitation that needs the person's own
-/// step comes back as more than `Created`.
+/// step comes back as more than `Created`. Several addresses, separated by commas, are each
+/// invited with the same access; the result lists each, and one refused address does not stop
+/// the others.
 pub(super) async fn invite(
     state: &AppState,
     grant: &Grant,
     args: &Value,
 ) -> AppResult<crate::auth::identity_admin::Invitation> {
     use crate::auth::identity_admin::Invitation;
-    let email = text(args, "email")?;
+    let emails = addresses(text(args, "email")?)?;
     if !can_invite(state, grant).await? {
         return Err(AppError::Forbidden);
     }
@@ -151,10 +227,69 @@ pub(super) async fn invite(
                 .into(),
         ));
     }
-    let name = crate::auth::identity::member_name(given, email);
+    let org = grant.org_id;
+    let terms = crate::auth::identity_admin::InviteTerms::resolve(
+        state,
+        org,
+        &projects(args),
+        args["role"].as_str(),
+        args["note"].as_str(),
+    )
+    .await?;
+    let access = {
+        let mut conn = state.pool.acquire().await?;
+        terms.access.describe(&mut conn, org).await?
+    };
+    if let [email] = emails.as_slice() {
+        let name = crate::auth::identity::member_name(given, email);
+        return Ok(match invite_one(state, grant, email, name, &terms).await? {
+            Invitation::Created(mut result) => {
+                result["access"] = access;
+                Invitation::Created(result)
+            }
+            other => other,
+        });
+    }
+    // A name names one person: several addresses are each named from their address.
+    let mut listed = Vec::with_capacity(emails.len());
+    let mut invited = 0;
+    for email in &emails {
+        let name = crate::auth::identity::member_name(None, email);
+        let entry = match invite_one(state, grant, email, name, &terms).await {
+            Ok(Invitation::Created(result)) => {
+                invited += 1;
+                result
+            }
+            Ok(Invitation::NeedsPrivateLink | Invitation::NeedsLocalPasswords) => json!({
+                "email": email,
+                "sent": false,
+                "error": "This address has no account, and this instance cannot email a new one. An admin invites it from Settings > People with a private link.",
+            }),
+            Err(error) => json!({"email": email, "sent": false, "error": error.to_string()}),
+        };
+        listed.push(entry);
+    }
+    Ok(Invitation::Created(json!({
+        "invitations": listed,
+        "invited": invited,
+        "access": access,
+        "guidance": "Each address is listed with its own result. Tell the person which were invited and which were not, and why.",
+    })))
+}
+
+/// One invitation by email, with the join link guidance when the result carries one.
+async fn invite_one(
+    state: &AppState,
+    grant: &Grant,
+    email: &str,
+    name: &str,
+    terms: &crate::auth::identity_admin::InviteTerms,
+) -> AppResult<crate::auth::identity_admin::Invitation> {
+    use crate::auth::identity_admin::Invitation;
     let (actor, org) = (grant.actor_id, grant.org_id);
     let invited =
-        crate::auth::identity_admin::invite_by_email_as(state, actor, org, email, name).await?;
+        crate::auth::identity_admin::invite_by_email_as(state, actor, org, email, name, terms)
+            .await?;
     Ok(match invited {
         Invitation::Created(mut result) if result.get("joinUrl").is_some() => {
             result["guidance"] = json!(JOIN_LINK_GUIDANCE);
@@ -162,6 +297,29 @@ pub(super) async fn invite(
         }
         other => other,
     })
+}
+
+/// The addresses in `value`, separated by commas, semicolons or white space, each once.
+pub(super) fn addresses(value: &str) -> AppResult<Vec<String>> {
+    let mut emails: Vec<String> = Vec::new();
+    for email in value
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+    {
+        if !emails.iter().any(|known| known.eq_ignore_ascii_case(email)) {
+            emails.push(email.to_owned());
+        }
+    }
+    if emails.is_empty() {
+        return Err(AppError::Invalid("Give ?email=.".into()));
+    }
+    if emails.len() > MAX_EMAILS {
+        return Err(AppError::Invalid(format!(
+            "One call invites at most {MAX_EMAILS} addresses. Split the list."
+        )));
+    }
+    Ok(emails)
 }
 
 /// Whether this caller can create an invitation by email here: an admin of this instance, with
@@ -202,6 +360,16 @@ fn identity_service() -> AppResult<()> {
         ));
     }
     Ok(())
+}
+
+/// The `projects` an invitation names: project names or IDs.
+fn projects(args: &Value) -> Vec<String> {
+    args["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|project| project.as_str().map(str::to_owned))
+        .collect()
 }
 
 fn text<'a>(args: &'a Value, name: &str) -> AppResult<&'a str> {
@@ -284,6 +452,10 @@ async fn create_grant(state: &AppState, grant: &Grant, args: &Value) -> AppResul
         Some(_) => id(args, "resourceId")?,
         None => grant.project_id,
     };
+    within_reach(state, grant, resource).await?;
+    if subject_type == "user" {
+        not_own(grant, subject_id)?;
+    }
     let existing: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM authz_grants WHERE org_id=$1 AND resource_id=$2 AND subject_type=$3 AND subject_id=$4 AND role_id=$5 AND effect='allow' AND (expires_at IS NULL OR expires_at>now()) ORDER BY id LIMIT 1",
     )

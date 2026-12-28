@@ -8,7 +8,7 @@ use hmac::{Hmac, Mac};
 use studio_core::PRODUCT_NAME;
 
 const KEY_CONTEXT: &[u8] = b"system-team-workspace:v1:";
-const WAKING: &str = "The team workspace is waking; retry shortly.";
+pub(super) const WAKING: &str = "The team workspace is waking; retry shortly.";
 /// No active generation yet: the sandbox is starting, which can take minutes (the owner
 /// gives the sandbox four minutes and its agent 150 s more). A Chief pane message and a
 /// bot's new ask stay queued meanwhile; a thread message or a follow-up ask is not
@@ -17,15 +17,21 @@ pub(crate) const STARTING: &str = "Chief's workspace is starting. This takes abo
 const RECOVERING: &str =
     "Chief's workspace is recovering. An automatic start attempt is in progress.";
 /// A workspace that has never started: `phase` is `requested` only before the first start,
-/// so no message has reached it.
-pub(crate) const REQUESTED: &str =
-    "Chief's workspace is waiting for a start attempt. It has not started yet.";
+/// so no message has reached it. People read this in Web Chief while the first start is
+/// queued, so it says what they see, not the internal phase.
+pub(crate) const REQUESTED: &str = "Starting Chief…";
 
 /// The sandbox budget has no free slot (`capacity::hold_workspaces`).
 pub(crate) const NO_ROOM: &str = "All sandboxes are in use. Chief's workspace starts when one is free. This can take some minutes.";
-/// Whether a message waits because the sandbox budget has no free slot.
-pub(crate) fn waits_for_room(error: &AppError) -> bool {
-    matches!(error, AppError::Unavailable(message) if message == NO_ROOM)
+/// The owner keeps retrying a start that finds no free machine capacity. The workspace
+/// keeps its sandbox and disk meanwhile (`sandbox_owner/workspace/start_wait.rs`).
+pub(crate) const NO_SPACE: &str = "Chief's workspace is waiting for space to start. It starts by itself when space is free. This can take some minutes.";
+/// The owner starts the same workspace again after a start that did not finish in time.
+pub(crate) const START_SLOW: &str = "Chief's workspace took too long to start. The next attempt starts by itself. This can take some minutes.";
+/// Whether a message waits for the workspace to start for a reason people are told.
+pub(crate) fn waits_to_start(error: &AppError) -> bool {
+    matches!(error, AppError::Unavailable(message)
+        if matches!(message.as_str(), NO_ROOM | NO_SPACE | START_SLOW))
 }
 /// A background copy or an event stream found the workspace asleep and left it asleep.
 const SLEEPING: &str = "Chief's workspace is asleep. Send Chief a message to wake it.";
@@ -38,7 +44,14 @@ pub fn is_starting(error: &AppError) -> bool {
         AppError::Unavailable(message) => {
             matches!(
                 message.as_str(),
-                WAKING | STARTING | RECOVERING | REQUESTED | SLEEPING | NO_ROOM
+                WAKING
+                    | STARTING
+                    | RECOVERING
+                    | REQUESTED
+                    | SLEEPING
+                    | NO_ROOM
+                    | NO_SPACE
+                    | START_SLOW
             )
         }
         _ => false,
@@ -68,10 +81,27 @@ pub(crate) fn binding_key(secret: &str, binding: Uuid) -> AppResult<String> {
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
+/// Canonical SQL predicate selecting Chief conversations placed in a project's team workspace
+/// (table alias `c` for `agent_conversations`). Excludes `team_work` delivery conversations and
+/// non-`system-agent` conversations so workspace placement (`chief_project`) and workspace
+/// transcript sync (`transcripts::active_workspace_conversations`) stay locked 1:1.
+macro_rules! workspace_conversation_predicate {
+    () => {
+        "c.application_id = 'system-agent' AND NOT EXISTS (SELECT 1 FROM team_work tw WHERE tw.conversation_id = c.id)"
+    };
+}
+pub(crate) use workspace_conversation_predicate;
+
 /// Chief conversation's project when it is eligible for workspace placement.
 async fn chief_project(state: &AppState, conversation: Uuid) -> AppResult<Option<(Uuid, Uuid)>> {
-    Ok(sqlx::query("SELECT c.project_id,c.org_id FROM agent_conversations c WHERE c.id=$1 AND c.application_id='system-agent' AND c.project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM team_work w WHERE w.conversation_id=c.id)")
-        .bind(conversation).fetch_optional(&state.pool).await?
+    const QUERY: &str = concat!(
+        "SELECT c.project_id, c.org_id FROM agent_conversations c WHERE c.id = $1 AND c.project_id IS NOT NULL AND ",
+        workspace_conversation_predicate!()
+    );
+    Ok(sqlx::query(QUERY)
+        .bind(conversation)
+        .fetch_optional(&state.pool)
+        .await?
         .map(|r| (r.get("project_id"), r.get("org_id"))))
 }
 
@@ -85,6 +115,52 @@ pub(crate) async fn placed(state: &AppState, conversation: Uuid) -> AppResult<bo
             .fetch_one(&state.pool)
             .await?,
     )
+}
+
+/// Best-effort pre-warm of an active project's Chief team workspace (for example when a linked
+/// member opens Slack's agent split pane). Wakes a sleeping/stopping workspace or activates an
+/// idle one without starting any Chief turn; returns `Ok(true)` when a wake/activation was
+/// recorded.
+pub(crate) async fn prewarm_project(pool: &sqlx::PgPool, project_id: Uuid) -> AppResult<bool> {
+    let mut tx = pool.begin().await?;
+    let Some((phase, archived, has_failure)) = sqlx::query_as::<_, (String, bool, bool)>(
+        "SELECT w.phase, p.archived_at IS NOT NULL, w.start_failure_class IS NOT NULL \
+         FROM team_workspaces w JOIN projects p ON p.id = w.project_id \
+         WHERE w.project_id = $1 FOR UPDATE OF w",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(false);
+    };
+    if archived || has_failure {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let warmed = match phase.as_str() {
+        "idle" => {
+            sqlx::query(
+                "UPDATE team_workspaces SET phase='active', last_activity_at=now(), updated_at=now() WHERE project_id=$1",
+            )
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?;
+            true
+        }
+        "suspended" | "stopping" => {
+            sqlx::query(
+                "UPDATE team_workspaces SET wake_requested_at=COALESCE(wake_requested_at,now()), updated_at=now() WHERE project_id=$1",
+            )
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?;
+            true
+        }
+        _ => false,
+    };
+    tx.commit().await?;
+    Ok(warmed)
 }
 
 /// Active binding and key for a verified workspace callback.
@@ -235,9 +311,14 @@ pub(super) fn start_failed(
     lost_reason: Option<&str>,
     hosted: bool,
 ) -> AppError {
-    // A scheduled replacement keeps accepted messages queued while the owner retries.
+    // A scheduled attempt keeps accepted messages queued while the owner retries.
     if retry_at.is_some() || class.is_none() {
-        return AppError::Unavailable(RECOVERING.into());
+        let waiting = match class {
+            Some("capacity") => NO_SPACE,
+            Some("provisioning_timeout") => START_SLOW,
+            _ => RECOVERING,
+        };
+        return AppError::Unavailable(waiting.into());
     }
     // The owner stopped trying: say how often, why, and the one step that can help.
     if let Some((tries, cause)) = super::minion::stopped_restarting(lost_reason.unwrap_or_default())
@@ -288,6 +369,26 @@ pub(crate) async fn ensure(state: &AppState, project: Uuid) -> AppResult<()> {
         .bind(principal.id)
         .execute(&state.pool)
         .await?;
+    Ok(())
+}
+
+/// A linked member opened chat. Ask the normal lifecycle owner to resume a sleeping
+/// workspace once, without keeping an active workspace alive on repeated view events.
+pub(crate) async fn prewarm(state: &AppState, project: Uuid) -> AppResult<()> {
+    // Provisioning and principal registration belong to ensure_all. A view can wake
+    // an existing workspace, never create a new principal or extend an active lease.
+    sqlx::query(
+        "UPDATE team_workspaces w SET
+            phase=CASE WHEN w.phase='idle' THEN 'active' ELSE w.phase END,
+            last_activity_at=CASE WHEN w.phase='idle' THEN now() ELSE w.last_activity_at END,
+            wake_requested_at=CASE WHEN w.phase='idle' THEN NULL ELSE now() END,
+            updated_at=now()
+         FROM projects p WHERE w.project_id=$1 AND p.id=w.project_id AND p.archived_at IS NULL
+           AND (w.phase='idle' OR (w.phase IN ('suspended','stopping') AND w.wake_requested_at IS NULL))",
+    )
+    .bind(project)
+    .execute(&state.pool)
+    .await?;
     Ok(())
 }
 
@@ -355,11 +456,28 @@ pub(crate) async fn lifecycle(state: &AppState, action: &str, input: &Value) -> 
     if row.get::<bool, _>("archived")
         && !matches!(action, "workspace_acknowledge" | "workspace_stopped")
     {
+        // The owner created this workspace's first sandbox while the project was being
+        // archived. It never serves, but it is recorded as stopping, so the owner stops
+        // it and a restore wakes it.
+        if action == "workspace_activate"
+            && generation > row.get::<i64, _>("generation")
+            && row.get::<Option<String>, _>("sandbox_id").is_none()
+        {
+            let name = text(input, "sandboxName", 256)?;
+            let route = text(input, "routeUrl", 256)?;
+            super::minion::owner_route(route, name)?;
+            sqlx::query("UPDATE team_workspaces SET phase='stopping',generation=$2,sandbox_id=$3,sandbox_name=$4,route_url=$5,start_attempt_at=NULL,start_failure_class=NULL,start_retry_at=NULL,wake_requested_at=NULL,updated_at=now() WHERE project_id=$1")
+                .bind(project).bind(generation).bind(text(input, "sandboxId", 256)?).bind(name).bind(route).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
         return Err(AppError::NotFound);
     }
     let phase: String = row.get("phase");
     let current: i64 = row.get("generation");
     let result = match action {
+        "workspace_proof_rotation_status" => {
+            super::proof_rotation::Rotation::status(&mut tx, true, project, current, input).await?
+        }
         "workspace_start_status" => {
             if current != generation || input["phase"].as_str() != Some(phase.as_str()) {
                 return Err(AppError::Conflict("Stale workspace start report.".into()));
@@ -423,13 +541,32 @@ pub(crate) async fn lifecycle(state: &AppState, action: &str, input: &Value) -> 
                 .bind(project).bind(generation).bind(revision).execute(&mut *tx).await?;
             json!({"updated":true})
         }
-        "workspace_activate" => {
+        "workspace_activate" | "workspace_rotate_proof" => {
             let sandbox = text(input, "sandboxId", 256)?;
             let name = text(input, "sandboxName", 256)?;
             let route = text(input, "routeUrl", 256)?;
             super::minion::owner_route(route, name)?;
+            let rotation = if action == "workspace_rotate_proof" {
+                Some(
+                    super::proof_rotation::Rotation::check(
+                        &mut tx, true, project, current, &phase, input,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            if let Some(rotation) = &rotation
+                && generation == current
+            {
+                let binding = rotation.binding;
+                // The original transaction committed but its reply was lost.
+                tx.commit().await?;
+                return minion::activation_identity(state, json!({"bindingId":binding,"key":binding_key(&secret()?, binding)?,"projectId":project,"generation":generation})).await;
+            }
             if generation <= current
-                || !matches!(phase.as_str(), "requested" | "lost" | "suspended")
+                || (rotation.is_none()
+                    && !matches!(phase.as_str(), "requested" | "lost" | "suspended"))
             {
                 return Err(AppError::Conflict(
                     "Stale or concurrent workspace owner.".into(),
@@ -454,9 +591,12 @@ pub(crate) async fn lifecycle(state: &AppState, action: &str, input: &Value) -> 
             let revision = text(input, "applicationRevision", 256)
                 .ok()
                 .filter(|revision| !revision.chars().any(char::is_control));
-            let binding = Uuid::new_v4();
-            sqlx::query("UPDATE team_workspace_bindings SET state='revoked',revoked_at=now(),revoke_reason='superseded' WHERE project_id=$1 AND state='active'")
-                .bind(project).execute(&mut *tx).await?;
+            let binding = rotation.as_ref().map_or_else(Uuid::new_v4, |r| r.binding);
+            let reason = rotation
+                .as_ref()
+                .map_or("superseded", |r| r.reason.as_str());
+            sqlx::query("UPDATE team_workspace_bindings SET state='revoked',revoked_at=now(),revoke_reason=$2 WHERE project_id=$1 AND state='active'")
+                .bind(project).bind(reason).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO team_workspace_bindings(id,project_id,generation,sandbox_id,sandbox_name,route_url,application_revision) VALUES($1,$2,$3,$4,$5,$6,$7)")
                 .bind(binding).bind(project).bind(generation).bind(sandbox).bind(name).bind(route).bind(revision).execute(&mut *tx).await?;
             sqlx::query("UPDATE team_workspaces SET phase='starting',generation=$2,sandbox_id=$3,sandbox_name=$4,route_url=$5,lost_reason=NULL,start_attempt_at=now(),start_failure_class=NULL,start_retry_at=NULL,wake_requested_at=NULL,last_activity_at=now(),replaced_sandbox_ids=CASE WHEN phase IN ('lost','suspended') AND sandbox_id IS NOT NULL AND sandbox_id<>$3 THEN array_append(replaced_sandbox_ids,sandbox_id) ELSE replaced_sandbox_ids END,updated_at=now() WHERE project_id=$1")
@@ -464,7 +604,7 @@ pub(crate) async fn lifecycle(state: &AppState, action: &str, input: &Value) -> 
             json!({"bindingId":binding,"key":binding_key(&secret()?, binding)?,"projectId":project,"generation":generation})
         }
         "workspace_ready" => {
-            if current != generation || phase != "starting" {
+            if current != generation || !matches!(phase.as_str(), "starting" | "active") {
                 return Err(AppError::Conflict(
                     "Only the starting generation can become ready.".into(),
                 ));
@@ -542,10 +682,13 @@ pub(crate) async fn lifecycle(state: &AppState, action: &str, input: &Value) -> 
 
 /// Archive compute through the existing stop flow, retaining its files and identity.
 /// Called in the archive transaction and by desired-state reconciliation for older archives.
+/// The workspace is `stopping`, not `idle`: its binding is revoked, so a message after a quick
+/// restore must record a wake and not set it `active` with nothing to serve it.
+/// A failed start ends with the wake it belonged to; kept, it would refuse every later message.
 pub(crate) async fn archive_in_tx(tx: &mut sqlx::PgConnection, projects: &[Uuid]) -> AppResult<()> {
     sqlx::query("UPDATE team_workspace_bindings b SET state='revoked',revoked_at=now(),revoke_reason='project_archived' FROM projects p WHERE b.project_id=p.id AND p.id=ANY($1) AND p.archived_at IS NOT NULL AND b.state='active'")
         .bind(projects).execute(&mut *tx).await?;
-    sqlx::query("UPDATE team_workspaces w SET phase=CASE WHEN w.sandbox_id IS NULL THEN 'suspended' WHEN w.phase IN ('stopping','suspended') THEN w.phase ELSE 'idle' END,wake_requested_at=NULL,updated_at=now() FROM projects p WHERE w.project_id=p.id AND p.id=ANY($1) AND p.archived_at IS NOT NULL AND (w.wake_requested_at IS NOT NULL OR w.phase NOT IN ('idle','stopping','suspended') OR (w.phase='idle' AND w.sandbox_id IS NULL))")
+    sqlx::query("UPDATE team_workspaces w SET phase=CASE WHEN w.sandbox_id IS NULL THEN 'suspended' WHEN w.phase='suspended' THEN w.phase ELSE 'stopping' END,wake_requested_at=NULL,start_failure_class=NULL,start_retry_at=NULL,start_attempt_at=NULL,updated_at=now() FROM projects p WHERE w.project_id=p.id AND p.id=ANY($1) AND p.archived_at IS NOT NULL AND (w.wake_requested_at IS NOT NULL OR w.start_failure_class IS NOT NULL OR w.phase NOT IN ('stopping','suspended'))")
         .bind(projects).execute(&mut *tx).await?;
     Ok(())
 }
@@ -564,6 +707,10 @@ pub(crate) async fn desired(state: &AppState) -> AppResult<Vec<Value>> {
     let archived: Vec<Uuid> = sqlx::query_scalar("SELECT w.project_id FROM team_workspaces w JOIN projects p ON p.id=w.project_id WHERE p.archived_at IS NOT NULL")
         .fetch_all(&mut *tx).await?;
     archive_in_tx(&mut tx, &archived).await?;
+    // A restored project's workspace that was archived before it had a sandbox has nothing
+    // to wake: it starts for the first time, on the sandbox its owner created meanwhile if any.
+    sqlx::query("UPDATE team_workspaces w SET phase='requested',start_attempt_at=NULL,start_failure_class=NULL,start_retry_at=NULL,updated_at=now() FROM projects p WHERE p.id=w.project_id AND p.archived_at IS NULL AND w.phase='suspended' AND w.sandbox_id IS NULL")
+        .execute(&mut *tx).await?;
     tx.commit().await?;
     let mut environments: Vec<Value> = sqlx::query("SELECT w.project_id,w.org_id,w.phase,w.generation,w.provider_revision,w.applied_provider_revision,w.sandbox_id,w.sandbox_name,GREATEST(0,EXTRACT(EPOCH FROM now()-w.last_activity_at))::bigint AS quiet,(SELECT b.application_revision FROM team_workspace_bindings b WHERE b.project_id=w.project_id AND b.generation=w.generation AND b.state='active') AS application_revision,CASE WHEN w.phase IN ('requested','lost') THEN w.wake_requested_at END AS resume,CASE WHEN p.archived_at IS NULL AND (w.phase IN ('requested','starting','active','lost') OR (w.phase='suspended' AND w.wake_requested_at IS NOT NULL)) THEN 'run' ELSE 'stop' END AS want FROM team_workspaces w JOIN projects p ON p.id=w.project_id WHERE p.archived_at IS NULL OR w.phase IN ('idle','stopping') OR (w.phase='suspended' AND w.sandbox_id IS NOT NULL) ORDER BY w.updated_at")
         .fetch_all(&state.pool).await?.iter().map(|r| json!({"kind":"workspace",
@@ -731,18 +878,70 @@ pub(crate) async fn touch_conversation<'e>(
     Ok(())
 }
 
+/// Maximum interval between `last_activity_at` refreshes on workspace callbacks so parallel
+/// Chief tool calls do not contend on one `team_workspaces` row lock.
+const MAX_TOUCH_THROTTLE_SECONDS: i64 = 30;
+
+fn touch_throttle_seconds(idle: Option<Idle>) -> i64 {
+    match idle {
+        Some(rule) => (rule.seconds / 2).clamp(1, MAX_TOUCH_THROTTLE_SECONDS),
+        None => MAX_TOUCH_THROTTLE_SECONDS,
+    }
+}
+
 /// A verified workspace callback is activity for idle accounting.
+/// Throttled to `min(30s, idle_seconds / 2)` (at least 1s) so parallel Chief callbacks do not
+/// contend on one row lock while custom short idle TTLs cannot expire during active callbacks.
 pub(crate) async fn touch(state: &AppState, project: Uuid) -> AppResult<()> {
-    sqlx::query("UPDATE team_workspaces SET last_activity_at=now() WHERE project_id=$1 AND phase IN ('active','idle')")
-        .bind(project)
-        .execute(&state.pool)
-        .await?;
+    let throttle = touch_throttle_seconds(idle_after()) as f64;
+    sqlx::query(
+        "UPDATE team_workspaces SET last_activity_at=now() \
+         WHERE project_id=$1 AND phase IN ('active','idle') \
+         AND (last_activity_at IS NULL OR last_activity_at < now() - make_interval(secs=>$2))",
+    )
+    .bind(project)
+    .bind(throttle)
+    .execute(&state.pool)
+    .await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_throttle_respects_short_idle_ttls_and_caps_at_30s() {
+        assert_eq!(touch_throttle_seconds(None), 30);
+        assert_eq!(
+            touch_throttle_seconds(Some(Idle {
+                seconds: BUDGETED_IDLE_SECONDS,
+                keep_latest: true,
+            })),
+            30
+        );
+        assert_eq!(
+            touch_throttle_seconds(Some(Idle {
+                seconds: 20,
+                keep_latest: false,
+            })),
+            10
+        );
+        assert_eq!(
+            touch_throttle_seconds(Some(Idle {
+                seconds: 5,
+                keep_latest: false,
+            })),
+            2
+        );
+        assert_eq!(
+            touch_throttle_seconds(Some(Idle {
+                seconds: 1,
+                keep_latest: false,
+            })),
+            1
+        );
+    }
 
     #[test]
     fn workspaces_sleep_by_default_only_under_a_sandbox_budget() {

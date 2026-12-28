@@ -5,7 +5,8 @@ import {PanelContentHeader} from '../../../apps/studio/web/src/components/PanelC
 import {StatusRegion} from '../../../apps/studio/web/src/components/StatusRegion';
 import {Button} from '../../../apps/studio/web/src/components/ui/button';
 import {Input} from '../../../apps/studio/web/src/components/ui/input';
-import {Choice,Field} from '../../../apps/studio/web/src/admin/AdminControls';
+import {Choice} from '../../../apps/studio/web/src/components/Choice';
+import {SettingsField as Field} from '../../../apps/studio/web/src/components/SettingsSection';
 import '../../../apps/studio/web/src/index.css';
 
 type Named={id:string;name:string};
@@ -108,9 +109,9 @@ function OpenPreview({thread,port}:{thread:string;port:number}){
   },[thread,port,attempt]);
   const retry=()=>{setOpening({phase:'starting'});setAttempt(value=>value+1);};
   return <PageContent width="conversation" className="grid gap-3" aria-label="Open preview">
-    {opening.phase==='starting'&&<><PanelContentHeader title="Starting the app"/><StatusRegion className="text-sm text-muted-foreground">The thread's sandbox is waking. This can take several minutes.</StatusRegion></>}
+    {opening.phase==='starting'&&<><PanelContentHeader title="Starting the app"/><StatusRegion className="text-sm text-muted-foreground">The thread's sandbox is waking. It takes longer when it must wait for a free machine.</StatusRegion></>}
     {opening.phase==='opening'&&<><PanelContentHeader title="Opening the app"/><StatusRegion className="text-sm text-muted-foreground">The app is ready.</StatusRegion></>}
-    {opening.phase==='stalled'&&<><PanelContentHeader title="The app did not start" actions={<a href="/">Back to System</a>}/><p className="text-sm text-muted-foreground">The sandbox is still waking. Try again in a moment.</p><Button className="justify-self-start" onClick={retry}>Try again</Button></>}
+    {opening.phase==='stalled'&&<><PanelContentHeader title="The app did not start" actions={<a href="/">Back to System</a>}/><p className="text-sm text-muted-foreground">The app has not started yet. The sandbox may be waiting for a free machine. Try again later.</p><Button className="justify-self-start" onClick={retry}>Try again</Button></>}
     {opening.phase==='failed'&&<><PanelContentHeader title="The preview could not open" actions={<a href="/">Back to System</a>}/><p role="alert" className="text-sm text-destructive">{opening.message}</p><Button variant="ghost" className="justify-self-start" onClick={retry}>Try again</Button></>}
   </PageContent>;
 }

@@ -2,6 +2,7 @@
 // only with `type: "json"`; the bundler accepts it as well.
 import refusals from "./model-refusals.json" with { type: "json" };
 import turnFailures from "./turn-failures.json" with { type: "json" };
+import { settingsParts } from "./markdown.mjs";
 
 /** Studio's sentence for each model refusal a person can act on, by its code. Studio's tests
  * check that it matches Studio's own refusals and the agent's allow-list. */
@@ -30,6 +31,8 @@ function refusal(data) {
     return { code: reason, reason: MODEL_REFUSALS[reason], next: "", retryable: refusals.retryable[reason] === true };
   if (data?.message === MODEL_ACCESS_UNAVAILABLE)
     return { code: MODEL_ACCESS_UNAVAILABLE, ...READER_SENTENCES[MODEL_ACCESS_UNAVAILABLE], retryable: true };
+  const known = Object.keys(MODEL_REFUSALS).find((code) => MODEL_REFUSALS[code] === data?.message);
+  if (known) return { code: known, reason: data.message, next: "", retryable: refusals.retryable[known] === true };
   if (STUDIO_SENTENCES.has(data?.message))
     return { code: "model_access_refused", reason: data.message, next: "", retryable: false };
   return undefined;
@@ -51,7 +54,7 @@ function envelope(failure) {
     code,
     reason: known?.reason ?? plain(failure.reason) ?? UNKNOWN.reason,
     next: known?.next ?? plain(failure.next) ?? UNKNOWN.next,
-    retryable: failure.retryable === true,
+    retryable: code !== "session_effect_outcome_unknown" && failure.retryable === true,
   };
 }
 
@@ -60,7 +63,7 @@ function uncoded(data) {
   const lower = typeof data?.code === "string" ? data.code.toLowerCase() : "";
   const code = CODE.test(lower) ? lower : UNKNOWN.code;
   const known = READER_SENTENCES[code] ?? UNKNOWN;
-  return { code, reason: known.reason, next: known.next, retryable: true };
+  return { code, reason: known.reason, next: known.next, retryable: code !== "session_effect_outcome_unknown" };
 }
 
 /** A failed turn as every reader shows it, the same as Studio's `TurnFailure`: a code, what
@@ -105,6 +108,86 @@ export function agentDeliveryError(events, actorId) {
   return "";
 }
 
+/** How a rate-limit sentence names the model when its reader has only the failed event. */
+const SELECTED_MODEL = "the selected model";
+const MODEL_ID = /^[A-Za-z0-9._:/@-]{1,120}$/;
+
+/** A model reference without its outer router (`openrouter/particle-ai/particle-1` is
+ * `particle-ai/particle-1`): the model id a reply shows under it. */
+export function modelId(reference) {
+  return reference.includes("/") ? reference.slice(reference.indexOf("/") + 1) : reference;
+}
+
+/** The model the failed turn last asked, as its `step.started` recorded it with its outer router.
+ * The agent writes the event, so only a plain model reference is ever read. */
+function turnModel(events, before, turnId) {
+  for (let index = before - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event?.type !== "step.started" || (turnId !== undefined && event.data?.turnId !== turnId)) continue;
+    const reference = typeof event.data?.modelId === "string" ? event.data.modelId : "";
+    const model = modelId(reference);
+    return model && model !== "dynamic" && MODEL_ID.test(reference) ? reference : undefined;
+  }
+  return undefined;
+}
+
+/** A turn's failure, its rate limit naming the model the turn asked by its id; `model` is that
+ * model's reference, for a reader that looks up its display name (`namedModel`). */
+function failureOfTurn(events, index) {
+  const failure = turnFailure(events[index]);
+  if (failure?.code !== "model_provider_rate_limited") return failure;
+  const model = turnModel(events, index, events[index].data?.turnId);
+  return model ? { ...failure, reason: failure.reason.replace(SELECTED_MODEL, modelId(model)), model } : failure;
+}
+
+/** `sentence` with the model's id replaced by `name`, the display name Settings shows for it,
+ * without the provider's part (`Anthropic: Claude Sonnet 4.6` is `Claude Sonnet 4.6`). A name
+ * that is not one short plain line leaves the id. */
+export function namedModel(sentence, reference, name) {
+  if (typeof name !== "string" || !reference) return sentence;
+  const shown = (name.includes(": ") ? name.slice(name.indexOf(": ") + 2) : name).trim();
+  if (!shown || [...shown].length > 80 || /[\u0000-\u001f\u007f<>`*_[\]]/.test(shown)) return sentence;
+  return sentence.replace(modelId(reference), shown);
+}
+
+/** The words of a rate limit's sentence that link to the model choice in Settings. */
+const SETTINGS_LINK_TEXT = "choose another model in Settings";
+/** Every step that links to the model choice: its words in a sentence (`link`), and what a person
+ * who cannot change the model reads in their place (`ask`). */
+const SETTINGS_STEPS = [{ link: SETTINGS_LINK_TEXT, ask: "" },
+  ...Object.values(READER_SENTENCES).flatMap(sentence => "settings" in sentence ? [sentence.settings] : [])];
+const settingsStep = sentence => SETTINGS_STEPS.find(step => sentence.includes(step.link));
+
+/** Whether the sentence names the model choice in Settings. */
+export function offersSettings(sentence) {
+  return Boolean(settingsStep(sentence));
+}
+
+/** The sentence for a person who cannot change the model: it names an administrator in place of
+ * the Settings step. A rate limit has no such words and stays as it is. */
+export function askAdministrator(sentence) {
+  const step = settingsStep(sentence);
+  return step?.ask ? sentence.replace(step.link, step.ask) : sentence;
+}
+
+/** The model choice a member's link opens; an administrator's opens the instance's (Studio
+ * answers which with the model's name). */
+export const PERSONAL_MODELS = "#settings/personal-inference?tab=models";
+
+/** A failure sentence in parts, each a plain `text` or a link with its `href`: its Settings step
+ * links to `href`, the person's model choice, and a Settings page another failure names links to
+ * that page. */
+export function failureParts(sentence, href = PERSONAL_MODELS) {
+  const link = settingsStep(sentence)?.link;
+  if (!link) return settingsParts(sentence);
+  const at = sentence.indexOf(link);
+  return [
+    { text: sentence.slice(0, at) },
+    { text: link, href },
+    { text: sentence.slice(at + link.length) },
+  ].filter(part => part.text);
+}
+
 /** The failure a list of events ends on: the last `turn.failed`, or the last `session.failed`
  * when the turn recorded none. A later turn boundary makes an earlier failure stale. */
 export function latestTurnFailure(events) {
@@ -112,8 +195,12 @@ export function latestTurnFailure(events) {
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     if (["turn.started", "turn.completed", "turn.cancelled", "session.completed"].includes(event.type)) break;
-    if (event.type === "turn.failed") return turnFailure(event);
-    if (event.type === "session.failed") session ??= event;
+    if (event.type === "turn.failed") return failureOfTurn(events, index);
+    if (event.type === "session.failed") {
+      const failure = turnFailure(event);
+      if (failure?.code === "session_effect_outcome_unknown") return failure;
+      session ??= event;
+    }
   }
   return session && turnFailure(session);
 }

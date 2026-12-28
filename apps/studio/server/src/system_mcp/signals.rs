@@ -5,7 +5,7 @@ use crate::{
     AppState,
     agent_access::Grant,
     error::{AppError, AppResult},
-    telemetry::{self, Browse, Search},
+    telemetry::{self, Browse, KnownCredentials, Search},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -13,9 +13,11 @@ use uuid::Uuid;
 pub const SOURCES: &str = "signals.sources";
 pub const TRACES: &str = "signals.traces";
 pub const TRACE: &str = "signals.trace";
+pub const TRACE_ERRORS: &str = "signals.trace_errors";
 pub const METRICS: &str = "signals.metrics";
 pub const SERIES: &str = "signals.series";
 pub const ERRORS: &str = "signals.errors";
+pub const ERROR: &str = "signals.error";
 pub const INFERENCE: &str = "signals.inference";
 pub const ISSUES: &str = "signals.issues";
 pub const ISSUE: &str = "signals.issue";
@@ -38,16 +40,18 @@ const CREDENTIAL_FIELDS: [&str; 6] = [
     "last_received_at",
 ];
 
-pub const OPERATIONS: [&str; 16] = [
+pub const OPERATIONS: [&str; 18] = [
     ISSUES,
     CREDENTIALS,
     REVOKE,
     SOURCES,
     TRACES,
     TRACE,
+    TRACE_ERRORS,
     METRICS,
     SERIES,
     ERRORS,
+    ERROR,
     INFERENCE,
     ISSUE,
     SUGGESTIONS,
@@ -87,13 +91,26 @@ pub(super) const ENDPOINT_PARITY: &[(&str, Parity)] = &[
     ("/sources", Parity::Mcp(&[SOURCES])),
     ("/traces", Parity::Mcp(&[TRACES])),
     ("/traces/{trace}", Parity::Mcp(&[TRACE])),
+    ("/traces/{trace}/errors", Parity::Mcp(&[TRACE_ERRORS])),
     ("/metrics", Parity::Mcp(&[METRICS])),
     ("/metrics/series", Parity::Mcp(&[SERIES])),
-    ("/errors", Parity::Mcp(&[ERRORS])),
+    ("/errors", Parity::Mcp(&[ERRORS, ERROR])),
     ("/issues/{issue}", Parity::Mcp(&[ISSUE])),
     ("/incidents/{incident}", Parity::Mcp(&[INCIDENT])),
     ("/incidents/{incident}/work", Parity::Mcp(&[INCIDENT])),
     ("/incidents/{incident}/close", Parity::Mcp(&[CLOSE])),
+    (
+        "/error-mutes",
+        Parity::Excluded(
+            "mute actions are available on the incident page; agents read mute status on the incident",
+        ),
+    ),
+    (
+        "/github",
+        Parity::Excluded(
+            "a project manager enables GitHub intake in Settings under their own identity",
+        ),
+    ),
     ("/suggestions", Parity::Mcp(&[SUGGESTIONS])),
     ("/suggestions/{id}/start", Parity::Mcp(&[START])),
     (
@@ -149,8 +166,11 @@ pub(super) async fn execute(
     operation: &str,
     args: &Value,
 ) -> AppResult<Value> {
+    // No chat-origin guard is needed here: `/mcp` authenticates a member's own OAuth Grant
+    // with no chat origin, whereas Chief and delivery agents call Studio via `ExecutionContext`
+    // (`/internal/agent/conversations/{id}/operations`), which enforces the chat-origin guard.
     let (actor, org, project) = (grant.actor_id, grant.org_id, grant.project_id);
-    if ![SUGGESTIONS, START].contains(&operation) {
+    if ![SUGGESTIONS, START, ERROR, SOURCES].contains(&operation) {
         require_signals(state, grant).await?;
     }
     let id = |name: &str| {
@@ -172,15 +192,23 @@ pub(super) async fn execute(
         Ok::<_, AppError>(json!({ "items": items }))
     };
     match operation {
-        SOURCES => telemetry::sources_for(state, actor, org, project).await,
+        SOURCES => sources(state, grant, args["repository"].as_str()).await,
         TRACES => browse(Browse::Traces).await,
         TRACE => {
             let trace = args["traceId"].as_str().unwrap_or_default();
             browse(Browse::Trace(trace)).await
         }
+        TRACE_ERRORS => {
+            let trace = args["traceId"].as_str().unwrap_or_default();
+            browse(Browse::TraceErrors(trace)).await
+        }
         METRICS => browse(Browse::Metrics).await,
         SERIES => browse(Browse::MetricSeries).await,
         ERRORS => browse(Browse::Errors).await,
+        ERROR => {
+            let error_id = args["errorId"].as_str().unwrap_or_default();
+            crate::failure_records::lookup_for_mcp(state, grant, error_id).await
+        }
         INFERENCE => items("inference").await,
         ISSUES => items("issues").await,
         ISSUE => telemetry::issue(state, actor, org, project, id("issueId")?).await,
@@ -201,7 +229,13 @@ pub(super) async fn execute(
             let incident = id("incidentId")?;
             let record = telemetry::read_incident(state, actor, org, project, incident).await?;
             let work = telemetry::work_for(state, actor, org, project, incident, &record).await?;
-            Ok(json!({ "incident": record, "work": work }))
+            let (mute, unavailable) =
+                telemetry::incident_error_mute(state, actor, org, project, &record).await?;
+            let mut result = json!({ "incident": record, "work": work, "error_mute": mute });
+            if unavailable {
+                result["error_mute_unavailable"] = json!(true);
+            }
+            Ok(result)
         }
         CLOSE => {
             let incident = id("incidentId")?;
@@ -233,6 +267,54 @@ pub(super) async fn execute(
     }
 }
 
+/// The observed fields remain at the top level for existing clients. The configured
+/// sources come from the credential list, whose public projection never includes tokens.
+fn setup_receipt(origin: &str, project: Uuid, configured: Option<(Value, Vec<Value>)>) -> Value {
+    let is_configured = configured.is_some();
+    let (mut result, credentials) =
+        configured.unwrap_or_else(|| (json!({"items": [], "scopes": []}), vec![]));
+    let sources: Vec<Value> = credentials
+        .iter()
+        .map(|record| {
+            let mut source = credential(record);
+            source["state"] = json!(
+                if !record["revoked_at"].is_null() && record["revoked_at"] != "" {
+                    "revoked"
+                } else if !record["last_received_at"].is_null() && record["last_received_at"] != ""
+                {
+                    "sending"
+                } else {
+                    "waiting-first-batch"
+                }
+            );
+            source
+        })
+        .collect();
+    let active = sources.iter().any(|source| source["state"] != "revoked");
+    let link = crate::system_mcp::links::project_settings(
+        origin,
+        project,
+        crate::system_mcp::links::ProjectSettingsPage::Telemetry,
+    );
+    result["configured"] = json!(is_configured);
+    result["sources"] = json!(sources);
+    result["types"] = json!([
+        {"type":"product-telemetry", "description":"Finds application errors from telemetry.", "needs":"An application credential and telemetry from the application.", "owner":"project"},
+        {"type":"controller-events", "description":"Finds problems in controller events.", "needs":"An operator-configured detection rule and observation grant.", "owner":"operator"},
+        {"type":"clickstack", "description":"Finds problems from configured logs and metrics.", "needs":"An operator-configured source or metric rule.", "owner":"operator"},
+        {"type":"platform-fleet", "description":"Finds problems in platform telemetry.", "needs":"An operator-configured platform source.", "owner":"operator"},
+        {"type":"inference", "description":"Finds inference issues.", "needs":"Model broker telemetry.", "owner":"operator"}
+    ]);
+    result["nextStep"] = if !is_configured {
+        json!({"action": format!("An installation administrator connects Signals. [Settings → Telemetry]({link}) shows the state."), "studioUrl": link})
+    } else if !active {
+        json!({"action": format!("Add an application in [Settings → Telemetry]({link}). Last received confirms its first batch."), "studioUrl": link})
+    } else {
+        json!({"action": format!("Check Last received on [Settings → Telemetry]({link}) to confirm telemetry is arriving."), "studioUrl": link})
+    };
+    result
+}
+
 /// A project with no Signals binding, or an installation with no Signals connection for it,
 /// is not set up: say so as `not_configured`, so the agent tells the person instead of
 /// retrying or following the binding's generic refusal.
@@ -243,7 +325,7 @@ async fn require_signals(state: &AppState, grant: &Grant) -> AppResult<()> {
         match crate::integrations::telemetry_scope(&state.pool, org, project).await {
             Ok(scope) => scope,
             Err(AppError::NotFound) => return Err(AppError::NotFound),
-            Err(_) => return Err(not_set_up()),
+            Err(_) => return Err(not_set_up(state, project)),
         };
     let connected = crate::integrations::clients::Clients::configured(org)
         .and_then(|clients| {
@@ -252,13 +334,96 @@ async fn require_signals(state: &AppState, grant: &Grant) -> AppResult<()> {
                 .signals_read_enabled(&backend, &tenant)
         })
         .unwrap_or(false);
-    if connected { Ok(()) } else { Err(not_set_up()) }
+    if connected {
+        Ok(())
+    } else {
+        Err(not_set_up(state, project))
+    }
 }
 
-fn not_set_up() -> AppError {
-    AppError::NotConfigured(
-        "Signals is not set up for this project, so it has no telemetry or incidents. An administrator must set up Signals for this project.".into(),
-    )
+fn not_set_up(state: &AppState, project: Uuid) -> AppError {
+    AppError::NotConfigured(telemetry::not_configured_message(state, project))
+}
+
+/// The setup receipt, with the shared setup guide merged in. Signals down still answers,
+/// with state `unreachable`, instead of failing before the guide is built. `repository` is the
+/// one the person said their app runs from.
+pub(crate) async fn sources(
+    state: &AppState,
+    grant: &Grant,
+    repository: Option<&str>,
+) -> AppResult<Value> {
+    let (actor, org, project) = (grant.actor_id, grant.org_id, grant.project_id);
+    let origin = state.config.origin();
+    let fetched = match require_signals(state, grant).await {
+        Ok(()) => Some(
+            match telemetry::sources_for(state, actor, org, project).await {
+                Ok(observed) => telemetry::records(state, actor, org, project, Some("credentials"))
+                    .await
+                    .map(|credentials| (observed, credentials)),
+                Err(error) => Err(error),
+            },
+        ),
+        Err(AppError::NotConfigured(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let credentials: Vec<Value>;
+    let (receipt, known) = match fetched {
+        None => (
+            setup_receipt(origin, project, None),
+            KnownCredentials::Fetch,
+        ),
+        Some(Ok((observed, read))) => {
+            credentials = read;
+            (
+                setup_receipt(origin, project, Some((observed, credentials.clone()))),
+                KnownCredentials::Read(&credentials),
+            )
+        }
+        // The read permission passed above, so a failed read here is Signals not answering:
+        // the same `unreachable` Chief's guide gives. Sources are unknown, not empty.
+        Some(Err(_)) => {
+            let mut receipt = setup_receipt(
+                origin,
+                project,
+                Some((json!({"items": [], "scopes": []}), vec![])),
+            );
+            receipt["sources"] = Value::Null;
+            (receipt, KnownCredentials::Unreachable)
+        }
+    };
+    let guide =
+        // A connected agent answers its own person.
+        telemetry::setup_guide_with(state, actor, &[actor], org, project, known, repository, true)
+            .await?;
+    Ok(merge_guide(receipt, &guide))
+}
+
+/// Copy the guide's state, setup values, copy and linked next step into the MCP receipt.
+fn merge_guide(mut receipt: Value, guide: &Value) -> Value {
+    for key in [
+        "state",
+        "applications",
+        "productionState",
+        "link",
+        "endpoint",
+        "grpcEndpoint",
+        "envLines",
+        "canAdd",
+        "whoCanAdd",
+        "offerThread",
+        "threadBrief",
+        "chooseRepository",
+        "summary",
+        "answer",
+        "steps",
+        "permissionNote",
+        "nextStep",
+    ] {
+        receipt[key] = guide[key].clone();
+    }
+    debug_assert!(!telemetry::contains_token_key(&receipt));
+    receipt
 }
 
 fn credential(record: &Value) -> Value {
@@ -272,6 +437,119 @@ fn credential(record: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{ENDPOINT_PARITY, OPERATIONS, Parity, VIEW_PARITY};
+
+    #[test]
+    fn setup_receipt_keeps_observed_sources_and_never_returns_tokens() {
+        let project = uuid::Uuid::nil();
+        let origin = "https://foundry.tryhamster.com";
+        let empty = super::setup_receipt(origin, project, None);
+        assert_eq!(empty["configured"], false);
+        assert_eq!(empty["items"], serde_json::json!([]));
+        assert_eq!(
+            empty["nextStep"]["studioUrl"],
+            crate::system_mcp::links::project_settings(
+                origin,
+                project,
+                crate::system_mcp::links::ProjectSettingsPage::Telemetry
+            )
+        );
+        let receipt = super::setup_receipt(
+            origin,
+            project,
+            Some((
+                serde_json::json!({"items":[{"scope":"product","environment":"production"}],"scopes":["product"]}),
+                vec![
+                    serde_json::json!({"id":"one","name":"app","environment":"production","token":"secret"}),
+                    serde_json::json!({"id":"two","last_received_at":"2026-01-01T00:00:00Z"}),
+                    serde_json::json!({"id":"three","revoked_at":"2026-01-01T00:00:00Z"}),
+                ],
+            )),
+        );
+        assert_eq!(receipt["items"][0]["scope"], "product");
+        assert_eq!(receipt["sources"][0]["state"], "waiting-first-batch");
+        assert_eq!(receipt["sources"][1]["state"], "sending");
+        assert_eq!(receipt["sources"][2]["state"], "revoked");
+        assert!(!receipt.to_string().contains("secret"));
+        assert!(!crate::telemetry::contains_token_key(&receipt));
+    }
+
+    fn guide(state: crate::telemetry::SetupState, can_add: bool) -> serde_json::Value {
+        crate::telemetry::guide_receipt(&crate::telemetry::GuideFacts {
+            state,
+            applications: vec![],
+            project_name: "Foundry".into(),
+            link: "https://foundry.tryhamster.com/#settings/projects/00000000-0000-0000-0000-000000000000/telemetry".into(),
+            signals_link: "https://foundry.tryhamster.com/#signals&view=incidents&project=00000000-0000-0000-0000-000000000000".into(),
+            endpoint: "https://foundry.tryhamster.com/otlp".into(),
+            grpc_endpoint: "https://foundry.tryhamster.com".into(),
+            can_add,
+            who_can_add: vec!["Maya Lee".into()],
+            repository: crate::telemetry::RepositoryChoice::One(
+                crate::telemetry::Repository::new("gethamster/foundry".into(), false),
+            ),
+            audience_can_read: true,
+            told: Default::default(),
+            names_told: false,
+        })
+    }
+
+    #[test]
+    fn merge_guide_keeps_a_linked_next_action_and_the_guide_copy_in_every_state() {
+        use crate::telemetry::SetupState;
+        let origin = "https://foundry.tryhamster.com";
+        let link = crate::system_mcp::links::project_settings(
+            origin,
+            uuid::Uuid::nil(),
+            crate::system_mcp::links::ProjectSettingsPage::Telemetry,
+        );
+        for state in [
+            SetupState::NotConnected,
+            SetupState::PlatformSource,
+            SetupState::NoApplication,
+            SetupState::WaitingFirstBatch,
+            SetupState::Sending,
+            SetupState::Unreachable,
+        ] {
+            for can_add in [true, false] {
+                let guide = guide(state, can_add);
+                let configured = (state != SetupState::NotConnected)
+                    .then(|| (serde_json::json!({"items": [], "scopes": []}), vec![]));
+                let merged = super::merge_guide(
+                    super::setup_receipt(origin, uuid::Uuid::nil(), configured),
+                    &guide,
+                );
+                assert_eq!(merged["state"], state.as_str());
+                assert_eq!(merged["nextStep"]["studioUrl"], link);
+                let action = merged["nextStep"]["action"].as_str().unwrap();
+                assert!(
+                    action.contains(&format!("]({link})")),
+                    "{state:?}: {action}"
+                );
+                for key in [
+                    "answer",
+                    "steps",
+                    "permissionNote",
+                    "envLines",
+                    "threadBrief",
+                ] {
+                    assert_eq!(merged[key], guide[key], "{state:?} {key}");
+                }
+                assert!(
+                    merged["answer"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("]({link})"))
+                );
+                assert!(!crate::telemetry::contains_token_key(&merged));
+                if state == SetupState::NoApplication && !can_add {
+                    assert!(action.contains("Maya Lee can do it here"), "{action}");
+                }
+                if state == SetupState::NoApplication && can_add {
+                    assert!(action.starts_with("Add an application in [Settings → Telemetry]"));
+                }
+            }
+        }
+    }
 
     async fn run_in_child(test: &str) -> anyhow::Result<bool> {
         const CHILD: &str = "STUDIO_SIGNALS_PERMISSION_TEST_CHILD";
@@ -535,9 +813,10 @@ mod tests {
                 .bind(suggestion).bind(owner.org_id).bind(owner.project_id).execute(&pool).await?;
             crate::authz::test_roles::seed_test_roles(&mut *pool.acquire().await?, owner.org_id).await?;
             for (label, role, may_read, may_manage) in [
-                ("viewer", "Viewer", true, false),
-                ("contributor", "Contributor", true, false),
-                ("administrator", "Admin", true, true),
+                ("no access", None, false, false),
+                ("viewer", Some("Viewer"), true, false),
+                ("contributor", Some("Contributor"), true, false),
+                ("administrator", Some("Admin"), true, true),
             ] {
                 let actor = Uuid::new_v4();
                 sqlx::query("INSERT INTO users(id,name) VALUES($1,$2)")
@@ -548,7 +827,7 @@ mod tests {
                 let inserted = sqlx::query("INSERT INTO authz_grants(id,org_id,resource_id,subject_type,subject_id,role_id,effect) SELECT $1,$2,$3,'user',$4,id,'allow' FROM authz_roles WHERE org_id=$2 AND name=$5")
                     .bind(Uuid::new_v4()).bind(owner.org_id).bind(resource)
                     .bind(actor).bind(role).execute(&pool).await?;
-                assert_eq!(inserted.rows_affected(), 1, "{label}");
+                assert_eq!(inserted.rows_affected(), u64::from(role.is_some()), "{label}");
                 let grant = crate::agent_access::Grant {
                     id: Uuid::new_v4(), actor_id: actor, ..owner.clone()
                 };
@@ -571,6 +850,7 @@ mod tests {
                     (super::SOURCES, json!({}), false),
                     (super::TRACES, json!({"scope":"product","environment":"permissions"}), false),
                     (super::TRACE, json!({"traceId":trace_id,"scope":"product","environment":"permissions"}), false),
+                    (super::TRACE_ERRORS, json!({"traceId":trace_id,"scope":"product","environment":"permissions"}), false),
                     (super::METRICS, json!({"scope":"product","environment":"permissions"}), false),
                     (super::SERIES, json!({"name":"http.duration","type":"gauge","unit":"1","aggregation":"avg","scope":"product","environment":"permissions"}), false),
                     (super::ERRORS, json!({"scope":"product","environment":"permissions"}), false),
@@ -594,19 +874,7 @@ mod tests {
                             "{label}: {operation} returned {result:?}; before={before}; after={after}");
                     } else {
                         match operation {
-                            super::REVOKE => assert!(
-                                matches!(&result, Err(AppError::Conflict(message))
-                                    if message == "This project receives telemetry from a platform source. Choose a local project to add an application."),
-                                "{label}: {operation}: {result:?}"
-                            ),
-                            super::CREDENTIALS => {
-                                let result = result?;
-                                let mut expected = crate::telemetry::endpoints(&state)?;
-                                expected["items"] = json!([]);
-                                assert_eq!(result, expected, "{label}: {operation}");
-                                assert!(result.get("token").is_none(), "{label}: {result}");
-                                assert!(!result.to_string().contains("platform-operator"), "{label}: {result}");
-                            }
+                            super::SOURCES => assert_eq!(result?["state"], "unreachable", "{label}"),
                             super::SUGGESTIONS => {
                                 let result = result?;
                                 let items = result["items"].as_array().expect("suggestions list");

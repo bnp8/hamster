@@ -49,11 +49,19 @@
 //! `on` channel the bot posts or reacts, in a `shadow` channel it does not. `channels` holds the
 //! per-channel mode and mutes, and `command` the `/hamster` commands that set them.
 pub mod addressee;
+pub mod alignment;
 pub mod ambient;
 pub mod app;
 pub mod audience;
+pub mod card_render;
+pub mod channel_context;
 pub mod channels;
 pub mod command;
+pub mod comment_receipt;
+pub mod decision_view;
+pub mod feedback;
+pub mod incident_notice;
+pub(crate) mod incident_thread;
 pub mod ingress;
 pub mod link;
 pub mod media;
@@ -66,10 +74,14 @@ pub mod project_routing;
 pub mod prompts;
 pub mod setup;
 pub mod slack;
+#[cfg(test)]
+mod slack_qa_tier1;
 pub mod surface;
+pub(crate) mod telemetry_guess;
 pub mod thread_card;
 pub mod thread_list;
 pub mod unfurl;
+pub(crate) mod unknown_project;
 pub mod update;
 pub mod worker;
 
@@ -139,7 +151,7 @@ pub struct CommandCall {
 }
 
 /// A file shared on a message. The bytes stay with the provider until a later read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SharedFile {
     /// The provider's file id.
     pub id: String,
@@ -148,7 +160,7 @@ pub struct SharedFile {
 }
 
 /// Ask: one message a chat user sent the app.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     /// The provider's id of the person who sent it.
     pub user: String,
@@ -382,6 +394,14 @@ impl Provider {
         }
     }
 
+    /// Where an admin installs the app in the provider again, to get a new token. An app the
+    /// admin made by hand (no `app_id`) gets the provider's list of apps.
+    fn reinstall_url(self, app_id: Option<&str>) -> String {
+        match self {
+            Provider::Slack => slack::reinstall_url(app_id),
+        }
+    }
+
     fn credentials(self, input: &Value) -> AppResult<Credentials> {
         match self {
             Provider::Slack => slack::credentials(input),
@@ -455,7 +475,8 @@ impl Provider {
         match self {
             Provider::Slack => {
                 let blocks = slack::note_blocks(text, button, show);
-                slack::api::post_blocks(&install.token, channel, thread, text, blocks).await
+                let notice = note_notice(text);
+                slack::api::post_blocks(&install.token, channel, thread, &notice, blocks).await
             }
         }
     }
@@ -473,7 +494,8 @@ impl Provider {
         match self {
             Provider::Slack => {
                 let blocks = slack::note_blocks(text, button, show);
-                slack::api::update_blocks(&install.token, conversation, ts, text, blocks).await
+                let notice = note_notice(text);
+                slack::api::update_blocks(&install.token, conversation, ts, &notice, blocks).await
             }
         }
     }
@@ -530,16 +552,14 @@ impl Provider {
         prompt: Uuid,
         options: &[Value],
         card: Option<(&Value, &str)>,
-    ) -> AppResult<()> {
+    ) -> AppResult<bool> {
         match self {
             Provider::Slack => {
                 let blocks = card
                     .map(|(card, link)| slack::prompt_card_blocks(card, prompt, options, link))
                     .filter(|blocks| !blocks.is_empty())
                     .unwrap_or_else(|| slack::prompt_blocks(section, prompt, options));
-                slack::api::update_blocks(&install.token, conversation, ts, text, blocks)
-                    .await
-                    .map(drop)
+                slack::api::update_blocks(&install.token, conversation, ts, text, blocks).await
             }
         }
     }
@@ -586,6 +606,90 @@ impl Provider {
         }
     }
 
+    /// Prompt set: posts a multi-question `radio_buttons` card to `channel_or_user` (either a DM
+    /// user id or a channel id with `thread`). Returns `(conversation, card_ts)`.
+    async fn post_prompt_set(
+        self,
+        install: &Install,
+        channel_or_user: &str,
+        thread: Option<&str>,
+        questions: &[slack::SetQuestion<'_>],
+        link: &str,
+    ) -> AppResult<(String, String)> {
+        match self {
+            Provider::Slack => {
+                let fallback = slack::prompt_set_fallback_text(questions);
+                let blocks = slack::prompt_set_blocks(questions, link);
+                slack::api::post_blocks(&install.token, channel_or_user, thread, &fallback, blocks)
+                    .await
+            }
+        }
+    }
+
+    /// Prompt set: restores a multi-question card's radios and buttons after a failed submit or
+    /// partial external settlement, preserving any `selected` option ids.
+    async fn restore_prompt_set(
+        self,
+        install: &Install,
+        conversation: &str,
+        ts: &str,
+        questions: &[slack::SetQuestion<'_>],
+        link: &str,
+    ) -> AppResult<()> {
+        match self {
+            Provider::Slack => {
+                let fallback = slack::prompt_set_fallback_text(questions);
+                let blocks = slack::prompt_set_blocks(questions, link);
+                slack::api::update_blocks(&install.token, conversation, ts, &fallback, blocks)
+                    .await
+                    .map(drop)
+            }
+        }
+    }
+
+    /// Prompt set: replaces a multi-question card with a transient progress state while recording
+    /// answers or waking Chief's workspace.
+    async fn show_set_progress(
+        self,
+        install: &Install,
+        conversation: &str,
+        ts: &str,
+        questions: &[&str],
+        link: &str,
+        status_line: &str,
+    ) -> AppResult<()> {
+        match self {
+            Provider::Slack => {
+                let (text, blocks) =
+                    slack::prompt_set_progress_blocks(questions, link, status_line);
+                slack::api::update_blocks(&install.token, conversation, ts, &text, blocks)
+                    .await
+                    .map(drop)
+            }
+        }
+    }
+
+    /// Prompt set: replaces a multi-question card with the settled answers summary.
+    #[allow(clippy::too_many_arguments)]
+    async fn show_set_outcome(
+        self,
+        install: &Install,
+        conversation: &str,
+        ts: &str,
+        questions: &[slack::SetQuestionOutcome<'_>],
+        at: Option<i64>,
+        link: &str,
+    ) -> AppResult<()> {
+        match self {
+            Provider::Slack => {
+                let (text, blocks) = slack::prompt_set_outcome_blocks(questions, at, link);
+                slack::api::update_blocks(&install.token, conversation, ts, &text, blocks)
+                    .await
+                    .map(drop)
+            }
+        }
+    }
+
     /// Command: the command in a verified request, or `None` when it is not one.
     fn command(self, body: &[u8]) -> Option<CommandCall> {
         match self {
@@ -609,7 +713,7 @@ impl Provider {
     /// Markdown as the provider's own markup, for a reply that is sent as plain text.
     fn markup(self, text: &str) -> String {
         match self {
-            Provider::Slack => adam_channel_slack::mrkdwn::gfm_to_slack_mrkdwn(text),
+            Provider::Slack => slack::markdown::gfm_to_slack_mrkdwn(text),
         }
     }
 
@@ -620,11 +724,20 @@ impl Provider {
         }
     }
 
-    /// Sends a command's answer after the provider stopped waiting for it, to the address the
-    /// command gave (`CommandCall::later`). It replaces the first reply.
+    /// Sends a command's answer after the provider stopped waiting for it, or the new text of a
+    /// private note whose button was pressed, to the address the command or press gave. It replaces
+    /// what is shown there.
     async fn late_reply(self, later: &str, text: &str) -> AppResult<()> {
         match self {
             Provider::Slack => slack::api::respond(later, &self.private_reply(text)).await,
+        }
+    }
+
+    /// Fallback for [`Provider::late_reply`]: opens a 1:1 direct message with `user` and posts
+    /// `text` when the command's `response_url` permanently fails.
+    async fn late_reply_dm(self, install: &Install, user: &str, text: &str) -> AppResult<()> {
+        match self {
+            Provider::Slack => slack::api::send_dm_mrkdwn(&install.token, user, text).await,
         }
     }
 
@@ -641,40 +754,29 @@ impl Provider {
         }
     }
 
-    /// Posts `text` as [`Provider::post`] does, with `images` shown inline below it. Where the
-    /// provider cannot show them (the text is too long to sit beside images, or it refuses an
-    /// image, for example one it could not fetch), posts `text` alone: the text already
-    /// carries each item's caption and link.
-    pub(crate) async fn post_with_images(
+    /// Live sharing and closed-audience flags for `conversation` from one `conversations.info`
+    /// call. Never cached across turns.
+    async fn channel_info(
         self,
         install: &Install,
         conversation: &str,
-        thread: Option<&str>,
-        text: &str,
-        images: &[media::Image],
-    ) -> AppResult<()> {
+    ) -> AppResult<slack::ChannelInfo> {
+        match self {
+            Provider::Slack => slack::channel_info(&install.token, conversation).await,
+        }
+    }
+
+    /// The members of a conversation already verified in this turn to have a closed private
+    /// audience, at most `max` of them, or `None` when it has more than `max` members.
+    async fn closed_private_members(
+        self,
+        install: &Install,
+        conversation: &str,
+        max: usize,
+    ) -> AppResult<Option<Vec<String>>> {
         match self {
             Provider::Slack => {
-                if let Some(blocks) = slack::image_blocks(text, images) {
-                    match slack::api::post_blocks(
-                        &install.token,
-                        conversation,
-                        thread,
-                        text,
-                        blocks,
-                    )
-                    .await
-                    {
-                        Ok(_) => return Ok(()),
-                        // Nothing was posted. The text already carries each link, so the reply
-                        // still goes out when Slack cannot fetch an image.
-                        Err(error) if slack::refused_blocks(&error) => {
-                            tracing::warn!(%error, install = %install.id, "chat media posted as links: Slack refused the images");
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                slack::api::post(&install.token, conversation, thread, text).await
+                slack::conversation_members_only(&install.token, conversation, max).await
             }
         }
     }
@@ -695,7 +797,7 @@ impl Provider {
     /// Whether `user` is an app or bot rather than a person.
     async fn is_bot(self, install: &Install, user: &str) -> AppResult<bool> {
         match self {
-            Provider::Slack => slack::is_bot(&install.token, user).await,
+            Provider::Slack => slack::is_bot_cached(install.id, &install.token, user).await,
         }
     }
 
@@ -715,11 +817,15 @@ impl Provider {
         };
         Ok(lines
             .into_iter()
-            .filter(|(user, _, bot)| !bot || *user == install.app_user_id)
-            .map(|(user, text, _)| addressee::Turn {
-                bot: user == install.app_user_id,
-                user,
-                text,
+            .filter(|reply| !reply.bot || reply.user == install.app_user_id)
+            .map(|reply| {
+                let bot = reply.user == install.app_user_id;
+                addressee::Turn {
+                    bot,
+                    user: reply.user,
+                    text: reply.text,
+                    files: if bot { Vec::new() } else { reply.files },
+                }
             })
             .collect())
     }
@@ -837,6 +943,50 @@ impl Provider {
         }
     }
 
+    /// [`Self::escape`], except that a Markdown link to a page of this Studio (`origin`, from a
+    /// Studio URL) stays a link, such as the Source settings link Studio adds to a delivery
+    /// question. Any other link stays inert text.
+    pub fn escape_keeping_studio_links(self, text: &str, origin: Option<&str>) -> String {
+        static LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\[([^\[\]\n]{1,200})\]\((https?://[^\s()<>|]+)\)")
+                .expect("valid regex")
+        });
+        let origin = origin.and_then(crate::system_mcp::links::validated_origin);
+        let ours = |url: &str| {
+            origin.is_some_and(|origin| {
+                url.strip_prefix(origin)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '#', '?']))
+            })
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for link in LINK.captures_iter(text) {
+            let (whole, label, url) = (&link[0], &link[1], &link[2]);
+            if !ours(url) {
+                continue;
+            }
+            let at = link.get(0).map_or(0, |m| m.start());
+            out.push_str(&self.escape(&text[last..at]));
+            match self {
+                Provider::Slack => out.push_str(&format!(
+                    "<{url}|{}>",
+                    self.escape(&label.replace('|', "/"))
+                )),
+            }
+            last = at + whole.len();
+        }
+        out.push_str(&self.escape(&text[last..]));
+        out
+    }
+
+    /// The origin (`scheme://host[:port]`) of a Studio URL, for [`Self::escape_keeping_studio_links`].
+    pub fn studio_origin(url: &str) -> Option<String> {
+        url::Url::parse(url)
+            .ok()
+            .map(|url| url.origin().ascii_serialization())
+            .filter(|origin| origin != "null")
+    }
+
     /// A time of day (unix seconds) that each reader sees in their own time zone.
     pub fn time(self, unix: i64) -> String {
         match self {
@@ -856,12 +1006,11 @@ impl Provider {
         install: &Install,
         conversation: &str,
         thread: Option<&str>,
-        card: &adam_channel_slack::card::CardElement,
+        blocks: Vec<Value>,
         text: &str,
     ) -> AppResult<String> {
         match self {
             Provider::Slack => {
-                let blocks = slack::card_blocks(card, install.app_version);
                 slack::api::post_blocks(&install.token, conversation, thread, text, blocks)
                     .await
                     .map(|(_, ts)| ts)
@@ -875,12 +1024,11 @@ impl Provider {
         install: &Install,
         conversation: &str,
         message_id: &str,
-        card: &adam_channel_slack::card::CardElement,
+        blocks: Vec<Value>,
         text: &str,
     ) -> AppResult<bool> {
         match self {
             Provider::Slack => {
-                let blocks = slack::card_blocks(card, install.app_version);
                 slack::api::update_blocks(&install.token, conversation, message_id, text, blocks)
                     .await
             }
@@ -896,18 +1044,40 @@ impl Provider {
 }
 
 /// An active install and its posting credential.
+#[derive(Clone)]
 pub(crate) struct Install {
     pub id: Uuid,
     pub provider: Provider,
     pub app_user_id: String,
     pub token: String,
-    pub project_id: Option<Uuid>,
     /// The manifest version of an app Studio made; 0 for one made by hand.
     pub app_version: i64,
+    /// Whether Hamster created and manages this app (`app_id IS NOT NULL`).
+    pub managed: bool,
+}
+
+/// Whether `conversation` is a direct message with the app: only its one person reads it.
+pub(crate) fn is_direct_conversation(install: &Install, conversation: &str) -> bool {
+    install.provider.private_conversation(conversation)
+}
+
+/// Whether `user` is a member of `conversation` now, or `None` when it has more than `max`
+/// members and was not listed.
+pub(crate) async fn is_conversation_member(
+    install: &Install,
+    conversation: &str,
+    user: &str,
+    max: usize,
+) -> AppResult<Option<bool>> {
+    Ok(install
+        .provider
+        .closed_private_members(install, conversation, max)
+        .await?
+        .map(|members| members.iter().any(|member| member == user)))
 }
 
 pub(crate) async fn install(state: &AppState, id: Uuid) -> AppResult<Option<Install>> {
-    let Some(row) = sqlx::query("SELECT provider,app_user_id,token_reference,project_id,coalesce(app_version,0)::bigint AS app_version FROM chat_installs WHERE id=$1 AND revoked_at IS NULL")
+    let Some(row) = sqlx::query("SELECT provider,app_user_id,token_reference,coalesce(app_version,0)::bigint AS app_version,app_id IS NOT NULL AS managed FROM chat_installs WHERE id=$1 AND revoked_at IS NULL")
         .bind(id)
         .fetch_optional(&state.pool)
         .await?
@@ -925,8 +1095,8 @@ pub(crate) async fn install(state: &AppState, id: Uuid) -> AppResult<Option<Inst
             .get::<Option<String>, _>("app_user_id")
             .unwrap_or_default(),
         token: crate::variables::secret_store::read(id, &reference).await?,
-        project_id: row.get("project_id"),
         app_version: row.get("app_version"),
+        managed: row.get("managed"),
     }))
 }
 
@@ -968,7 +1138,7 @@ impl AppAddress {
 }
 
 /// The app's name from the instance's own address, as the GitHub App's is.
-fn app_name(origin: &str) -> String {
+pub(crate) fn app_name(origin: &str) -> String {
     let label = app_label(origin);
     let mut chars = label.chars();
     // Capitalized for display only; the label itself (the host's word) is not changed.
@@ -994,7 +1164,9 @@ pub(crate) fn app_label(origin: &str) -> String {
 
 pub(crate) fn public_origin(state: &AppState) -> String {
     studio_core::env::var("STUDIO_CHAT_PUBLIC_ORIGIN")
-        .unwrap_or_else(|_| state.config.origin().to_owned())
+        .ok()
+        .filter(|origin| !origin.trim().is_empty())
+        .unwrap_or_else(|| state.config.origin().to_owned())
         .trim_end_matches('/')
         .to_owned()
 }
@@ -1005,6 +1177,7 @@ pub fn router() -> axum::Router<AppState> {
         .merge(channels::router())
         .merge(thread_card::router())
         .merge(thread_list::router())
+        .merge(alignment::router())
         .merge(origin_switch::router())
         .merge(ambient::router())
         .merge(app::router())
@@ -1013,9 +1186,169 @@ pub fn router() -> axum::Router<AppState> {
         .merge(mine::router())
 }
 
+/// What a phone or a screen reader says for a summary of what waits (`prompts::waiting`): its
+/// text without the marks Studio itself writes around the count on the first line and the "Stop
+/// these" line. Every other line, and any other note, stays as written.
+fn note_notice(text: &str) -> String {
+    let count = |line: &str| {
+        let bare = line.strip_prefix("**")?.strip_suffix("**")?;
+        (bare.ends_with(" waits for you") || bare.ends_with(" wait for you"))
+            .then(|| bare.to_owned())
+    };
+    let stop = |line: &str| {
+        let bare = line.strip_prefix('_')?.strip_suffix('_')?;
+        let rest = bare.strip_prefix("Stop these: `/hamster dm off`, or turn off ")?;
+        Some(format!("Stop these: /hamster dm off, or turn off {rest}"))
+    };
+    let mut lines = text.split('\n');
+    let Some(first) = lines.next().and_then(count) else {
+        return text.to_owned();
+    };
+    std::iter::once(first)
+        .chain(lines.map(|line| stop(line).unwrap_or_else(|| line.to_owned())))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Message, Named, Provider, app_label, app_name, named};
+
+    #[tokio::test]
+    async fn a_waiting_summary_notifies_in_clean_words_and_its_card_keeps_the_formatting() {
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Mutex},
+        };
+        let _env_guard = super::slack::api::SLACK_API_URL_LOCK.lock().await;
+        let calls: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
+        let seen = calls.clone();
+        let app = axum::Router::new().fallback(move |body: axum::body::Bytes| {
+            let call = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
+                .map(|fields| {
+                    let text = |v: &serde_json::Value| {
+                        v.as_str().map_or_else(|| v.to_string(), str::to_owned)
+                    };
+                    fields.iter().map(|(k, v)| (k.clone(), text(v))).collect()
+                })
+                .unwrap_or_else(|_| url::form_urlencoded::parse(&body).into_owned().collect());
+            seen.lock().unwrap().push(call);
+            async { r#"{"ok":true,"channel":"D1","ts":"1.1"}"# }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let previous = std::env::var("STUDIO_SLACK_API_URL").ok();
+        // SAFETY: serialized by SLACK_API_URL_LOCK across chat tests.
+        unsafe { std::env::set_var("STUDIO_SLACK_API_URL", &origin) };
+        let install = super::Install {
+            id: uuid::Uuid::nil(),
+            provider: Provider::Slack,
+            app_user_id: "UBOT".into(),
+            token: "fixture".into(),
+            app_version: 17,
+            managed: true,
+        };
+        let middle = "• Ana · 2 messages: “keep snake_case and 2 * 3”\n• [Decision](https://h.example/k/1): “Use **one** queue”";
+        let summary = format!(
+            "**2 messages · 1 decision wait for you**\n{middle}\n_Stop these: `/hamster dm off`, or turn off Slack direct messages in [Hamster](https://h.example)._"
+        );
+        // Not a summary: nothing in it is taken for the marks of one.
+        let other = "**All** caught up _today_";
+        for text in [&summary, other] {
+            Provider::Slack
+                .post_note(&install, "U1", None, text, None, None)
+                .await
+                .unwrap();
+            Provider::Slack
+                .update_note(&install, "D1", "1.1", text, None, None)
+                .await
+                .unwrap();
+        }
+        // SAFETY: serialized by SLACK_API_URL_LOCK across chat tests.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("STUDIO_SLACK_API_URL", value),
+                None => std::env::remove_var("STUDIO_SLACK_API_URL"),
+            }
+        }
+        server.abort();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        for call in &calls[..2] {
+            assert_eq!(
+                call["text"],
+                "2 messages · 1 decision wait for you\n• Ana · 2 messages: “keep snake_case and 2 * 3”\n• Decision: “Use **one** queue”\nStop these: /hamster dm off, or turn off Slack direct messages in Hamster."
+            );
+            assert!(
+                call["blocks"].contains("*2 messages · 1 decision wait for you*"),
+                "{call:?}"
+            );
+            assert!(
+                call["blocks"].contains("_Stop these: `/hamster dm off`"),
+                "{call:?}"
+            );
+        }
+        for call in &calls[2..] {
+            assert_eq!(call["text"], other);
+        }
+        assert!(super::note_notice("**1 question waits for you**").starts_with("1 question"));
+    }
+
+    /// The summary comes from `prompts` itself, so a change to its copy that `note_notice` does
+    /// not follow fails here instead of bringing the marks back.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+    async fn postgres_the_summary_prompts_builds_notifies_in_clean_words() -> anyhow::Result<()> {
+        use crate::system_mcp::events::tests as events;
+        use uuid::Uuid;
+        studio_db::test_util::isolated("chat_summary_notice", |pool| async move {
+            let state = events::state_for(pool.clone()).await?;
+            let bob = events::member(&state, "Bob").await?;
+            let install = Uuid::new_v4();
+            sqlx::query("INSERT INTO chat_installs(id,org_id,provider,workspace_id,app_user_id,token_reference,app_version,project_id) VALUES($1,$2,'slack','T1','UBOT','token-ref',5,$3)")
+                .bind(install).bind(bob.org_id).bind(bob.project_id).execute(&pool).await?;
+            for count in ["1 question waits for you", "2 questions wait for you"] {
+                sqlx::query("INSERT INTO chat_prompts(id,install_id,external_user_id,kind,target_id,detail) VALUES($1,$2,'UBOB','thread_question',$3,$4)")
+                    .bind(Uuid::new_v4()).bind(install).bind(Uuid::new_v4())
+                    .bind(serde_json::json!({"text": "Which file?"})).execute(&pool).await?;
+                let text = super::prompts::manual_waiting(&state, install, "UBOB", Uuid::nil(), &bob)
+                    .await?
+                    .text;
+                assert!(text.starts_with("**") && text.ends_with("._"), "{text}");
+                let notice = super::slack::api::plain(&super::note_notice(&text));
+                assert_eq!(notice.lines().next(), Some(count), "{text}");
+                assert_eq!(
+                    notice.lines().last().unwrap(),
+                    format!("Stop these: /hamster dm off, or turn off Slack direct messages in {}.", studio_core::PRODUCT_NAME)
+                );
+                assert!(!notice.contains(['*', '_', '`']), "{notice}");
+            }
+            anyhow::Ok(())
+        })
+        .await
+    }
+
+    #[test]
+    fn a_studio_link_in_card_text_stays_a_slack_link_and_others_stay_inert() {
+        let origin = Provider::studio_origin("https://acme.example/threads/1").unwrap();
+        assert_eq!(origin, "https://acme.example");
+        let text = "Push a commit, or fix it in [the project's Source settings](https://acme.example/#settings/projects/p/source). See [this](https://evil.example/x) & <@U1>.";
+        assert_eq!(
+            Provider::Slack.escape_keeping_studio_links(text, Some(&origin)),
+            "Push a commit, or fix it in <https://acme.example/#settings/projects/p/source|the project's Source settings>. See [this](https://evil.example/x) &amp; &lt;@U1&gt;."
+        );
+        // A look-alike host is not this Studio, and no origin links nothing.
+        let lookalike = "[x](https://acme.example.evil/a)";
+        assert_eq!(
+            Provider::Slack.escape_keeping_studio_links(lookalike, Some(&origin)),
+            lookalike
+        );
+        assert_eq!(
+            Provider::Slack.escape_keeping_studio_links(text, None),
+            Provider::Slack.escape(text)
+        );
+    }
 
     #[test]
     fn the_app_name_capitalizes_the_instance_word_only_for_display() {

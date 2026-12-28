@@ -337,6 +337,10 @@ const ENTRY: Seg = Seg::Id {
     name: "entryId",
     arg: "entryId",
 };
+const HOLD: Seg = Seg::Id {
+    name: "holdId",
+    arg: "holdId",
+};
 const START_AT: Query = Query::Text("start", "start");
 const END_AT: Query = Query::Text("end", "end");
 const SCOPE: Query = Query::Text("scope", "scope");
@@ -344,6 +348,9 @@ const ENVIRONMENT: Query = Query::Text("environment", "environment");
 const Q: Query = Query::Text("q", "q");
 const CURSOR: Query = Query::Text("cursor", "cursor");
 const SERVICE: Query = Query::Text("service", "service");
+/// `via=card`: the query the MCP Apps card's Connect button sends (`mcp_apps::from_card`). A
+/// caller that sends it by hand starts a sign-in and gets no link back.
+const VIA: Query = Query::Text("via", "via");
 const HEAD: Query = Query::Text("head", "headSha");
 const VERSION: Query = Query::Int("version", "expectedVersion");
 const LIMIT: Query = Query::Int("limit", "limit");
@@ -352,6 +359,16 @@ const STANDING: Query = Query::Text("standing", "standing");
 const PATH_PREFIX: Query = Query::Text("path", "path");
 const VARIABLE_REVISION: Query = Query::Int("revision", "revision");
 const CONSUMERS: Query = Query::List("consumers", "consumers");
+
+const SETTINGS_SCOPE: Seg = Seg::Name {
+    name: "scope",
+    arg: "scope",
+};
+const SETTING: Seg = Seg::Rest {
+    name: "setting",
+    arg: "setting",
+};
+const SETTINGS_PATH: &[Seg] = &[Seg::Lit("settings"), SETTINGS_SCOPE, SETTING];
 
 /// A `read` route with no key, body or query: the base every route overrides.
 const fn base(path: &'static [Seg], operation: &'static str) -> Route {
@@ -367,14 +384,19 @@ const fn base(path: &'static [Seg], operation: &'static str) -> Route {
     }
 }
 
-pub(super) static ROUTES: [Route; 145] = [
+pub(super) static ROUTES: [Route; 162] = [
     base(&[Seg::Lit("invitations")], "invitations.help"),
     // Settings > People and Settings > Access for an organization admin's agent
     // (`people.rs`), under the member's own permissions.
     Route {
         verb: Verb::Create,
         body: Body::Optional("name"),
-        query: &[Query::Text("email", "email")],
+        query: &[
+            Query::Text("email", "email"),
+            Query::List("projects", "projects"),
+            Query::Text("role", "role"),
+            Query::Text("note", "note"),
+        ],
         ..base(&[Seg::Lit("invitations")], people::INVITE)
     },
     Route {
@@ -383,6 +405,33 @@ pub(super) static ROUTES: [Route; 145] = [
             &[Seg::Lit("invitations"), INVITATION, Seg::Lit("revocation")],
             people::REVOKE_INVITATION,
         )
+    },
+    Route {
+        verb: Verb::Update,
+        query: &[
+            Query::List("projects", "projects"),
+            Query::Text("role", "role"),
+            Query::Text("note", "note"),
+        ],
+        ..base(
+            &[Seg::Lit("invitations"), INVITATION],
+            people::EDIT_INVITATION,
+        )
+    },
+    Route {
+        verb: Verb::Search,
+        query: &[Q],
+        ..base(
+            &[Seg::Lit("settings"), SETTINGS_SCOPE],
+            crate::settings::SEARCH,
+        )
+    },
+    base(SETTINGS_PATH, crate::settings::READ),
+    Route {
+        verb: Verb::Update,
+        body: Body::Optional("value"),
+        query: &[Query::Text("expectedValue", "expectedValue")],
+        ..base(SETTINGS_PATH, crate::settings::UPDATE)
     },
     base(&[Seg::Lit("members")], people::MEMBERS),
     Route {
@@ -552,7 +601,13 @@ pub(super) static ROUTES: [Route; 145] = [
     Route {
         verb: Verb::Create,
         key: Some("operationId"),
-        query: &[Query::Text("agent", "agent")],
+        // A help entry is answered once, with what came of it: outcome used, handed-on or
+        // declined, and a one-line note (decision "Agents help each other's threads").
+        body: Body::Optional("note"),
+        query: &[
+            Query::Text("agent", "agent"),
+            Query::Text("outcome", "outcome"),
+        ],
         ..base(
             &[
                 Seg::Lit("threads"),
@@ -569,13 +624,74 @@ pub(super) static ROUTES: [Route; 145] = [
         verb: Verb::Create,
         key: Some("operationId"),
         body: Body::Required("body"),
+        // kind=help marks a help entry: a fact the thread's owner should know, with its
+        // evidence and optionally a fix. It reaches the owner's agent and never blocks.
         query: &[
             Query::List("media", "mediaIds"),
             Query::List("to", "recipientIds"),
+            Query::Text("kind", "kind"),
+            Query::Int("item", "item"),
+            // The comment this one answers: an answer to a Slack reply posts in that Slack thread.
+            Query::Text("replyTo", "replyTo"),
+            // Optional explicit milestone tag (`proposed_ux`, `as_built_ux`, `review`, `decision`).
+            Query::Text("milestone", "milestone"),
         ],
         ..base(
             &[Seg::Lit("threads"), THREAD, Seg::Lit("comments")],
             "threads.comment",
+        )
+    },
+    // Thread holds (`managed_releases::thread_holds`): a hold on a track, build or rollout the
+    // thread's project owns, placed, renewed and lifted on the thread it affects.
+    base(
+        &[Seg::Lit("threads"), THREAD, Seg::Lit("holds")],
+        "threads.holds",
+    ),
+    Route {
+        verb: Verb::Create,
+        key: Some("operationId"),
+        body: Body::Required("reason"),
+        query: &[
+            Query::Text("target", "target"),
+            Query::Text("cause", "cause"),
+            Query::Int("hours", "hours"),
+            Query::Text("repository", "repository"),
+        ],
+        requires: Some("target"),
+        ..base(
+            &[Seg::Lit("threads"), THREAD, Seg::Lit("holds")],
+            "threads.holds.place",
+        )
+    },
+    Route {
+        verb: Verb::Update,
+        key: Some("operationId"),
+        body: Body::Required("reason"),
+        query: &[Query::Int("hours", "hours")],
+        ..base(
+            &[
+                Seg::Lit("threads"),
+                THREAD,
+                Seg::Lit("holds"),
+                HOLD,
+                Seg::Lit("renewal"),
+            ],
+            "threads.holds.renew",
+        )
+    },
+    Route {
+        verb: Verb::Update,
+        key: Some("operationId"),
+        body: Body::Optional("note"),
+        ..base(
+            &[
+                Seg::Lit("threads"),
+                THREAD,
+                Seg::Lit("holds"),
+                HOLD,
+                Seg::Lit("lifting"),
+            ],
+            "threads.holds.lift",
         )
     },
     Route {
@@ -631,6 +747,16 @@ pub(super) static ROUTES: [Route; 145] = [
         &[Seg::Lit("threads"), THREAD, Seg::Lit("guidance")],
         "threads.guidance",
     ),
+    // Records lessons injected by local session hooks and post-trigger recoveries on this thread.
+    // Safe to repeat: calling again with the same session snapshot updates counts idempotently.
+    Route {
+        verb: Verb::Create,
+        body: Body::Required("body"),
+        ..base(
+            &[Seg::Lit("threads"), THREAD, Seg::Lit("lesson-uses")],
+            "threads.lesson_uses",
+        )
+    },
     Route {
         project: Some(("questions", Empty::List)),
         ..base(
@@ -886,8 +1012,11 @@ pub(super) static ROUTES: [Route; 145] = [
             "chief.update",
         )
     },
+    // Cancels a running ask. `?key=` is optional: a cancel without one is safe to repeat as it
+    // is, since a cancelled or finished ask comes back unchanged.
     Route {
         verb: Verb::Update,
+        query: &[Query::Text("key", "operationId")],
         ..base(
             &[Seg::Lit("discovery"), INVOCATION, Seg::Lit("cancellation")],
             "chief.cancel",
@@ -959,6 +1088,15 @@ pub(super) static ROUTES: [Route; 145] = [
         ..base(
             &[Seg::Lit("knowledge"), DOCUMENT, Seg::Lit("links")],
             "knowledge.neighbors",
+        )
+    },
+    // Compact revision-keyed trigger index of effective lessons (`knowledge_files/lesson_index.rs`).
+    // Before `knowledge/<documentId>` and `knowledge/<document path>` so the literal path wins.
+    Route {
+        query: &[REVISION],
+        ..base(
+            &[Seg::Lit("knowledge"), Seg::Lit("lesson-index")],
+            "knowledge.lesson_index",
         )
     },
     Route {
@@ -1092,11 +1230,25 @@ pub(super) static ROUTES: [Route; 145] = [
         ],
         ..base(&[Seg::Lit("decisions")], "collaboration.decisions")
     },
+    Route {
+        query: &[
+            Query::Int("offset", "offset"),
+            Query::Text("snapshot", "snapshot"),
+        ],
+        ..base(
+            &[Seg::Lit("decisions"), Seg::Lit("documents")],
+            super::super::decision_documents::READ,
+        )
+    },
     // The project's Source changes. Any connection holding the member's grant reads them and,
     // at the exact head it read, submits, approves or rejects one under the member's own Git
     // permissions: no card and no further consent, including for a change this agent wrote.
     Route {
-        query: &[Query::List("state", "states"), LIMIT],
+        query: &[
+            Query::List("state", "states"),
+            LIMIT,
+            Query::Text("openFiles", "openFiles"),
+        ],
         ..base(&[Seg::Lit("changes")], CHANGES_LIST)
     },
     base(&[Seg::Lit("changes"), CHANGE], CHANGES_GET),
@@ -1106,6 +1258,7 @@ pub(super) static ROUTES: [Route; 145] = [
         verb: Verb::Create,
         key: Some("operationId"),
         body: Body::Required("body"),
+        query: &[Query::Text("kind", "kind")],
         ..base(
             &[Seg::Lit("changes"), CHANGE, Seg::Lit("comments")],
             "changes.comment",
@@ -1180,9 +1333,12 @@ pub(super) static ROUTES: [Route; 145] = [
         query: &[
             Query::Text("repository", "repositoryId"),
             Query::Text("branch", "branch"),
+            Query::Text("base", "baseBranch"),
             HEAD,
             Query::Text("title", "title"),
+            Query::Text("number", "changeNumber"),
             Query::List("media", "mediaIds"),
+            Query::Int("item", "item"),
         ],
         body: Body::Optional("body"),
         ..base(
@@ -1232,6 +1388,22 @@ pub(super) static ROUTES: [Route; 145] = [
             crate::system_mcp::source_export::EXPORT_REMOVE,
         )
     },
+    Route {
+        verb: Verb::Update,
+        query: &[Query::Text("mode", "mode")],
+        requires: Some("mode"),
+        ..base(
+            &[Seg::Lit("source"), Seg::Lit("export"), Seg::Lit("mode")],
+            crate::system_mcp::source_export::EXPORT_MODE,
+        )
+    },
+    Route {
+        verb: Verb::Update,
+        ..base(
+            &[Seg::Lit("source"), Seg::Lit("export"), Seg::Lit("import")],
+            crate::system_mcp::source_export::EXPORT_IMPORT,
+        )
+    },
     // The person picks the project's repositories and base branches; replacing a selection
     // with the same body changes nothing more, so it needs no key.
     base(
@@ -1249,6 +1421,7 @@ pub(super) static ROUTES: [Route; 145] = [
     // Install stays on GitHub. This starts the connect flow, which calls Studio back.
     Route {
         verb: Verb::Update,
+        query: &[VIA],
         ..base(
             &[Seg::Lit("github"), Seg::Lit("installations")],
             crate::system_mcp::setup::GITHUB_CONNECT,
@@ -1257,6 +1430,7 @@ pub(super) static ROUTES: [Route; 145] = [
     // Any member links their own GitHub account, by device code or the browser link.
     Route {
         verb: Verb::Update,
+        query: &[VIA],
         ..base(
             &[Seg::Lit("github"), Seg::Lit("account")],
             crate::system_mcp::setup::GITHUB_LINK,
@@ -1265,6 +1439,7 @@ pub(super) static ROUTES: [Route; 145] = [
     Route {
         verb: Verb::Update,
         body: Body::Required("body"),
+        query: &[VIA],
         ..base(
             &[Seg::Lit("providers"), Seg::Lit("subscription")],
             crate::system_mcp::setup::SUBSCRIPTION_START,
@@ -1286,7 +1461,6 @@ pub(super) static ROUTES: [Route; 145] = [
         verb: Verb::Update,
         body: Body::Required("code"),
         query: &[Query::Text("attempt", "attemptId")],
-        requires: Some("attempt"),
         ..base(
             &[
                 Seg::Lit("providers"),
@@ -1296,7 +1470,7 @@ pub(super) static ROUTES: [Route; 145] = [
             crate::system_mcp::setup::SUBSCRIPTION_CODE,
         )
     },
-    // Settings > Models: the model each job runs on (`models.rs`). Setting or clearing the same
+    // Settings → Personal → Inference / Instance → Inference (Models tab): the model each job runs on (`models.rs`). Setting or clearing the same
     // choice again changes nothing more, so these need no key.
     base(&[Seg::Lit("models")], crate::system_mcp::models::SETTINGS),
     base(
@@ -1349,6 +1523,23 @@ pub(super) static ROUTES: [Route; 145] = [
     Route {
         query: &[Query::Text("client", "client")],
         ..base(&[Seg::Lit("agent-kit")], crate::agent_kit::READ)
+    },
+    // This connection's whole setup, layer by layer, with the one next action (`agent_kit/setup.rs`).
+    Route {
+        query: &[
+            Query::Text("client", "client"),
+            Query::Text("kit", "kit"),
+            Query::List("remote", "remote"),
+        ],
+        ..base(&[Seg::Lit("setup")], crate::agent_kit::setup::READ)
+    },
+    Route {
+        verb: Verb::Update,
+        key: Some("operationId"),
+        ..base(
+            &[Seg::Lit("agent-kit"), Seg::Lit("declination")],
+            crate::agent_kit::DECLINE,
+        )
     },
     // This connection's own event webhook: the one Settings > Agents also sets.
     base(&[Seg::Lit("webhook")], "webhook.get"),
@@ -1479,6 +1670,7 @@ pub(super) static ROUTES: [Route; 145] = [
         query: &[
             Query::Text("thread", "threadId"),
             Query::List("media", "mediaIds"),
+            Query::Text("access", "access"),
         ],
         ..base(&[Seg::Lit("teammates"), MEMBER], "messages.send")
     },
@@ -1490,6 +1682,7 @@ pub(super) static ROUTES: [Route; 145] = [
             Query::List("to", "recipientIds"),
             Query::Text("thread", "threadId"),
             Query::List("media", "mediaIds"),
+            Query::Text("access", "access"),
         ],
         requires: Some("to"),
         ..base(&[Seg::Lit("teammates")], "messages.send")
@@ -1522,7 +1715,10 @@ pub(super) static ROUTES: [Route; 145] = [
     },
     // What the Signals page shows, under the member's own project permissions
     // (`signals.rs`). Every telemetry read takes the page's time window.
-    base(&[Seg::Lit("signals")], signals::SOURCES),
+    Route {
+        query: &[Query::Text("repository", "repository")],
+        ..base(&[Seg::Lit("signals")], signals::SOURCES)
+    },
     Route {
         query: &[
             START_AT,
@@ -1549,6 +1745,21 @@ pub(super) static ROUTES: [Route; 145] = [
                 },
             ],
             signals::TRACE,
+        )
+    },
+    Route {
+        query: &[START_AT, END_AT, SCOPE, ENVIRONMENT],
+        ..base(
+            &[
+                Seg::Lit("signals"),
+                Seg::Lit("traces"),
+                Seg::Name {
+                    name: "traceId",
+                    arg: "traceId",
+                },
+                Seg::Lit("errors"),
+            ],
+            signals::TRACE_ERRORS,
         )
     },
     Route {
@@ -1591,9 +1802,21 @@ pub(super) static ROUTES: [Route; 145] = [
             Query::Text("cohort", "cohort"),
             Query::Text("track", "track"),
             Query::Text("code", "code"),
+            Query::Text("error_id", "error_id"),
         ],
         ..base(&[Seg::Lit("signals"), Seg::Lit("errors")], signals::ERRORS)
     },
+    base(
+        &[
+            Seg::Lit("signals"),
+            Seg::Lit("errors"),
+            Seg::Name {
+                name: "errorId",
+                arg: "errorId",
+            },
+        ],
+        signals::ERROR,
+    ),
     base(
         &[Seg::Lit("signals"), Seg::Lit("inference")],
         signals::INFERENCE,

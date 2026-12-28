@@ -1,16 +1,21 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { isTransientError, request } from '@/api';
+import { useAuth } from '@/auth/AuthBoundary';
+import { settingsQueryKey } from '@/workspace-query-keys.mjs';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { PanelContentHeader } from '@/components/PanelContentHeader';
 import { PillPicker } from '@/components/PillPicker';
 import { SettingsSection, SettingsStatus } from '@/components/SettingsSection';
 import { LoadingPulse } from '@/components/LoadingPulse';
-import { userMessage } from '../api-errors.mjs';
+import { isAccessRefusal, userMessage } from '../api-errors.mjs';
 import { hours, tokens } from '../work-summary-text.mjs';
 import { previousMonth, projected, usd } from './usage-format.mjs';
+import { threadUrl } from '../navigation.mjs';
 
 type Amounts = { billedUsd: number; modelUsd: number; sandboxUsd: number; tokens: number; sandboxSeconds: number };
 type Named = Amounts & { id: string; name: string };
@@ -21,6 +26,8 @@ type Decisions = DecisionAmounts & { projects: (DecisionAmounts & { id: string; 
 /** `team_work/usage.rs` `report`, or `{billed: false}` on an instance Hamster does not bill. */
 type Usage = { billed: false; decisions?: Decisions } | {
   billed: true; month: string; threadCount?: number; total: Amounts;
+  /** Threads whose environment still runs, in all of them and not only the listed ones. An older server leaves it out. */
+  runningCount?: number;
   /** Whether the account site charges delivery sandbox time yet; until then it is estimated but not on the bill. */
   sandboxCharging?: boolean;
   /** False when Studio could not read the account site's current prices and used its built-in ones. */
@@ -37,7 +44,7 @@ const GROUPS = [
 const num = 'text-right whitespace-nowrap tabular-nums';
 const thisMonth = () => new Date().toISOString().slice(0, 7);
 const monthName = (month: string) =>
-  new Date(`${month}-01T00:00:00Z`).toLocaleString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  new Date(`${month}-01T00:00:00Z`).toLocaleString(undefined, { month: 'long', year: 'numeric', calendar: 'gregory', timeZone: 'UTC' });
 
 function usageUrl(orgId: string, month: string) {
   return `/api/v1/admin/organizations/${encodeURIComponent(orgId)}/usage?month=${encodeURIComponent(month)}`;
@@ -70,7 +77,7 @@ function Breakdown({ usage, group }: { usage: Extract<Usage, { billed: true }>; 
     <TableBody>{usage.threads.map(thread => <TableRow key={thread.id}>
       <TableCell className="max-w-72">
         <div className="flex items-center gap-2">
-          <a className="truncate underline-offset-4 hover:underline" href={`#thread=${encodeURIComponent(thread.id)}`} title={thread.title}>{thread.title}</a>
+          <a className="truncate underline-offset-4 hover:underline" href={threadUrl({ thread: thread.id })} title={thread.title}>{thread.title}</a>
           {thread.running && <Badge>Running</Badge>}
         </div>
       </TableCell>
@@ -109,32 +116,49 @@ function DecisionsSection({ decisions }: { decisions?: Decisions }) {
 
 /** What the organization's threads added to the Hamster bill in one month, for administrators. */
 export function UsagePage({ orgId }: { orgId: string }) {
+  const { session } = useAuth();
+  const userId = session.user.id;
   const [month, setMonth] = useState(thisMonth);
-  const [usage, setUsage] = useState<Usage | null>(null);
-  const [before, setBefore] = useState<number | null>(null);
   const [group, setGroup] = useState<Group>('threads');
-  const [error, setError] = useState('');
-  const [retryable, setRetryable] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    setUsage(null);
-    setBefore(null);
-    setError('');
-    request<Usage>(usageUrl(orgId, month), { signal: controller.signal })
-      .then(setUsage)
-      .catch(cause => { if (!controller.signal.aborted) { setError(userMessage(cause)); setRetryable(isTransientError(cause)); } });
-    // The month before, for comparison; the page works without it.
-    request<Usage>(usageUrl(orgId, previousMonth(month)), { signal: controller.signal })
-      .then(earlier => setBefore(earlier.billed ? earlier.total.billedUsd : null))
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, [orgId, month, attempt]);
-  const picker = <Input id="usage-month" type="month" aria-label="Month" value={month} max={thisMonth()}
-    onChange={event => event.target.value && setMonth(event.target.value)} className="w-44" />;
+  const monthKey = useMemo(() => settingsQueryKey(orgId, '', userId, 'usage', month), [orgId, userId, month]);
+
+  const monthQuery = useQuery<Usage>({
+    queryKey: monthKey,
+    queryFn: ({ signal }) => request<Usage>(usageUrl(orgId, month), { signal }),
+    staleTime: 60_000,
+    retry: false,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === orgId && previousQuery?.queryKey[3] === userId
+        ? previousData
+        : undefined,
+  });
+
+  // The month before the one on screen, for comparison; the page works without it. A picked month's
+  // own comparison is read while it loads, so it is ready when the month arrives.
+  const shown = monthQuery.data?.billed ? monthQuery.data.month : month;
+  const comparison = (of: string) => ({
+    queryKey: settingsQueryKey(orgId, '', userId, 'usage', previousMonth(of)),
+    queryFn: ({ signal }: { signal: AbortSignal }) => request<Usage>(usageUrl(orgId, previousMonth(of)), { signal }),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const prevMonthQuery = useQuery<Usage>(comparison(shown));
+  useQuery<Usage>(comparison(month));
+
+  const refused = !!monthQuery.error && isAccessRefusal(monthQuery.error);
+  const error = !monthQuery.isFetching && monthQuery.error ? userMessage(monthQuery.error) : '';
+  const retryable = !monthQuery.isFetching && monthQuery.error && !refused ? isTransientError(monthQuery.error) : false;
+  const usage = refused || error ? null : (monthQuery.data ?? null);
+  const before = prevMonthQuery.data?.billed ? prevMonthQuery.data.total.billedUsd : null;
+
+  const picker = <>
+    <Label htmlFor="usage-month" className="text-sm font-normal">UTC</Label>
+    <Input id="usage-month" type="month" aria-label="Month (UTC)" value={month} max={thisMonth()}
+      onChange={event => event.target.value && setMonth(event.target.value)} className="w-44" />
+  </>;
   return <section className="grid min-w-0 gap-5">
     <PanelContentHeader title="Usage" actions={picker} />
-    {error && <div role="alert"><SettingsStatus label={error} action={retryable && <Button size="sm" variant="secondary" onClick={() => setAttempt(value => value + 1)}>Try again</Button>} /></div>}
+    {error && <div role="alert"><SettingsStatus label={error} action={retryable && <Button size="sm" variant="secondary" onClick={() => void monthQuery.refetch()}>Try again</Button>} /></div>}
     {!usage && !error && <LoadingPulse label="Loading usage…" />}
     {usage && !usage.billed && <SettingsStatus label="This instance is not billed by Hamster, so it shows no costs." />}
     {usage?.billed && <Billed usage={usage} before={before} group={group} setGroup={setGroup} />}
@@ -147,7 +171,8 @@ function Billed({ usage, before, group, setGroup }: {
 }) {
   const total = usage.total.billedUsd;
   const forecast = projected(total, usage.month);
-  const running = usage.threads.filter(thread => thread.running).length;
+  // "Now" belongs to this month's bill: a past month's count leaves out what started since.
+  const running = usage.month !== thisMonth() ? 0 : usage.runningCount ?? usage.threads.filter(thread => thread.running).length;
   const capped = (usage.threadCount ?? 0) > usage.threads.length;
   const notCharged = usage.sandboxCharging === false;
   return <>

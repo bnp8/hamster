@@ -1,5 +1,5 @@
 //! Transaction-bound organization structure operations shared by UI and agents.
-use super::{Authorization, lock_org, name};
+use super::{Authorization, lock_org, name, unused_project_name};
 use crate::{
     AppState,
     auth::CurrentUser,
@@ -67,7 +67,7 @@ pub struct RenameInput {
     pub expected_version: i64,
 }
 
-/// Renaming preserves the resource identity, parent, repository and permissions.
+/// Renaming preserves the resource identity, slug, parent, repository and permissions.
 pub async fn rename_in_tx(
     state: &AppState,
     conn: &mut PgConnection,
@@ -84,7 +84,7 @@ pub async fn rename_in_tx(
         .check_in_tx(conn, actor, org, org, "manage_org")
         .await?;
     let row =
-        sqlx::query("SELECT kind,version FROM resources WHERE org_id=$1 AND id=$2 FOR UPDATE")
+        sqlx::query("SELECT kind,version,COALESCE((SELECT name FROM projects WHERE id=r.id),(SELECT name FROM business_units WHERE id=r.id)) AS name,EXISTS(SELECT 1 FROM projects WHERE id=r.id AND archived_at IS NOT NULL) AS archived FROM resources r WHERE org_id=$1 AND id=$2 FOR UPDATE OF r")
             .bind(org)
             .bind(resource)
             .fetch_optional(&mut *conn)
@@ -95,8 +95,12 @@ pub async fn rename_in_tx(
     }
     if input.expected_version != row.get::<i64, _>("version") {
         return Err(AppError::Conflict(
-            "The resource changed. Read its current version first.".into(),
+            "This changed since you opened it. Check its current name, then try again.".into(),
         ));
+    }
+    let previous: String = row.get("name");
+    if kind == "project" {
+        unused_project_name(conn, org, label, Some(resource)).await?;
     }
     let query = if kind == "project" {
         "UPDATE projects SET name=$3 WHERE org_id=$1 AND id=$2"
@@ -117,10 +121,11 @@ pub async fn rename_in_tx(
         actor,
         resource,
         "organization.rename",
-        json!({"name":label,"kind":kind,"version":version}),
+        json!({"name":label,"previousName":previous,"kind":kind,"version":version}),
     )
     .await?;
-    Ok(json!({"id":resource,"version":version,"name":label,"kind":kind}))
+    let archived: bool = row.get("archived");
+    Ok(json!({"id":resource,"version":version,"name":label,"previousName":previous,"kind":kind,"archived":archived}))
 }
 
 async fn rename(
