@@ -293,7 +293,7 @@ async fn request_stop(state: &AppState, run: Uuid, conversation: Uuid) -> AppRes
 // workspace. Bound the whole job as well as each network attempt.
 fn stop_review(state: &AppState, run: Uuid, conversation: Uuid) {
     let state = state.clone();
-    tokio::spawn(async move {
+    studio_core::db_pool::spawn("review stop", async move {
         let mut attempt = 0u32;
         let retry = async {
             loop {
