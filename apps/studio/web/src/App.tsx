@@ -343,6 +343,10 @@ function WorkspaceApp() {
   };
   const threadListActive=threadsActive&&!selected;
   const summariesActive=threadListActive||(chiefActive&&chiefThreadScope===pageContext);
+  // With nothing else reading the list, an uncertain pin gets one read of its own, so its line does not outlast the doubt. It is
+  // the newest line's `after`: a line that replaces another one during its read gets the next read.
+  const pinsAfter=summariesActive?[]:uncertain.lines.flatMap(line=>line.scope.kind==="pins"&&line.after!==null?[line.after]:[]);
+  const settlePins=pinsAfter.length?Math.max(...pinsAfter):null;
   const pageRoutes = useRef({ context: pageContext, Knowledge: hashUrl("#knowledge"), Signals: hashUrl("#signals"), Releases: hashUrl("#releases") });
   if (pageRoutes.current.context !== pageContext) {
     pageRoutes.current = { context: pageContext, Knowledge: hashUrl("#knowledge"), Signals: hashUrl("#signals"), Releases: hashUrl("#releases") };
@@ -408,7 +412,7 @@ function WorkspaceApp() {
   },[listAttempt]);
   useEffect(()=>{
     // Chief consumes live summaries only while structured child references are visible.
-    if(!orgId||(!summariesActive&&loadedRef.current))return;
+    if(!orgId||(!summariesActive&&settlePins===null&&loadedRef.current))return;
     return pollActivity({
       live:summariesActive,
       generation:signal=>{
@@ -452,7 +456,7 @@ function WorkspaceApp() {
       // Inactive summaries still populate the list once, even from a hidden tab.
       begin:refresh=>{if(!summariesActive||!document.hidden)void refresh();},
     });
-  },[orgId,projectId,summariesActive,listAttempt]);
+  },[orgId,projectId,summariesActive,settlePins,listAttempt]);
   /** A failed read of the list, by the house rule: a refusal replaces the rows (and the tab's cached copy) with its reason; with
    * nothing listed, the reason shows in their place; otherwise a read the person did not start says nothing (its activity reads
    * as out of date) and one they started toasts. Resolves whether it toasted. */
