@@ -78,8 +78,8 @@ if [ -n "$missing" ]; then
   exit 1
 fi
 # On a Mac without the Command Line Tools, git and /usr/bin/python3 are stubs that ask
-# for them when called, and System's dependency preparation runs git whichever python3
-# is first on PATH, so check for the tools instead of calling either.
+# for them when called. `system install` and Studio run git whichever python3 is first
+# on PATH, so check for the tools instead of calling either.
 if [ "$PLATFORM" = darwin-arm64 ] && ! xcode-select -p >/dev/null 2>&1; then
   echo "install: git and python3 on this Mac need Apple's Command Line Tools." >&2
   echo "install: run xcode-select --install, then run this installer again." >&2
