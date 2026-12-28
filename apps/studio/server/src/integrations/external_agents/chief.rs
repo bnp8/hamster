@@ -90,6 +90,7 @@ pub(super) async fn queue(
     state: &AppState,
     grant: &Grant,
     args: &Value,
+    refused: &AppError,
 ) -> AppResult<Option<Value>> {
     let key = args["idempotencyKey"]
         .as_str()
@@ -105,6 +106,7 @@ pub(super) async fn queue(
         grant.actor_id,
         &send,
         grant.id,
+        refused,
     )
     .await?
     {
@@ -152,10 +154,19 @@ pub(crate) async fn followed(
         .as_str()
         .and_then(|v| Uuid::parse_str(v).ok())
         .ok_or(AppError::NotFound)?;
-    let shared: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_conversations WHERE id=$1 AND org_id=$2 AND project_id=$3 AND creation_operation LIKE 'mcp-invocation-%' AND thread_id IS NULL AND NOT isolated)")
+    // A participant may also be a private teammate recipient. Keep those answers
+    // on the routed path even when this connection can follow the Slack ask.
+    let shared: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_conversations c WHERE c.id=$1 AND c.org_id=$2 AND c.project_id=$3
+           AND c.creation_operation LIKE 'mcp-invocation-%' AND c.thread_id IS NULL AND NOT c.isolated
+           AND NOT EXISTS(SELECT 1 FROM intelligence_native_inputs q JOIN jsonb_array_elements($4) response
+             ON response->>'requestId'=q.input_request_id
+             WHERE q.conversation_id=c.id AND q.session_id=c.harness_session_id
+               AND q.native_request->'action'->'input' ? 'teammateRouteId'))")
         .bind(id)
         .bind(grant.org_id)
         .bind(grant.project_id)
+        .bind(args.get("responses").filter(|r|r.is_array()))
         .fetch_one(&state.pool)
         .await?;
     if !shared {
@@ -180,8 +191,8 @@ pub(crate) async fn followed(
 /// The ask a cancel may stop, and the asker it is read and stopped as: the caller's own ask,
 /// or, for an admin of this instance, another member's ask in the connection's project.
 async fn cancellable(state: &AppState, grant: &Grant, args: &Value) -> AppResult<(Uuid, Grant)> {
-    match owned(state, grant, args).await {
-        Ok(id) => return Ok((id, grant.clone())),
+    match followed(state, grant, args).await {
+        Ok((id, _)) => return Ok((id, grant.clone())),
         Err(AppError::NotFound) => {}
         Err(error) => return Err(error),
     }
@@ -537,7 +548,7 @@ impl Continuing {
         let renewal = {
             let pool = pool.clone();
             let token = token.clone();
-            tokio::spawn(async move {
+            studio_core::db_pool::spawn("follow-up hold", async move {
                 let until = Instant::now() + continuing_renewal_limit();
                 loop {
                     tokio::time::sleep(Duration::from_secs_f64(continuing_lease() / 3.0)).await;
@@ -714,18 +725,24 @@ pub(super) fn failed_error(failed: &TurnFailure) -> Value {
     json!({"code":-32000,"message":failed.sentence_with_id(),"failure":failed.to_json()})
 }
 
-/// A rate-limited ask's `error`: the model named as Settings names it, and in `failure` the
-/// absolute link (`settings`, `{"label","url"}`) to the model choice its sentence names, so
-/// an agent can give it to the person and Slack can draw it.
-async fn rate_limited_error(
+/// The `error` of a failed ask that another model helps: a rate limit's model named as Settings
+/// names it, and in `failure` the absolute link (`settings`, `{"label","url"}`) to the model
+/// choice its sentence names, so an agent can give it to the person and Slack can draw it.
+async fn model_choice_error(
     state: &AppState,
     actor: Uuid,
-    origin: &str,
+    conversation: Uuid,
     mut failed: TurnFailure,
 ) -> Value {
     crate::provider_models::rate_limit_hint::name_model(&mut failed).await;
-    let link =
-        crate::provider_models::rate_limit_hint::settings_link(state, actor, origin, &failed).await;
+    let link = crate::provider_models::rate_limit_hint::settings_link(
+        state,
+        actor,
+        state.config.origin(),
+        conversation,
+        &mut failed,
+    )
+    .await;
     with_settings_link(failed_error(&failed), link)
 }
 
@@ -842,6 +859,7 @@ pub(crate) fn activity_for(tool: &str, input: Option<&Value>) -> String {
         "read_file" | "list_files" | "glob" | "grep" => "reading files".into(),
         "memory_search" | "memory_remember" | "memory_forget" => "checking team memory".into(),
         "search" => "searching your team's records".into(),
+        "recent_work" => "reading your team's recent work".into(),
         "read_hit" => "reading a thread or document".into(),
         "source_changes_list" | "source_change_get" => "checking code changes".into(),
         "research_list" => "checking your project's repositories".into(),
@@ -867,6 +885,7 @@ pub(crate) fn activity_for(tool: &str, input: Option<&Value>) -> String {
         "bash" => "working in its workspace".into(),
         "signals_inspect" | "signals_investigate" => "checking your project's telemetry".into(),
         "signals_lookup_error" => "looking up an error record".into(),
+        "incidents_list" | "incident_get" => "checking your project's incidents".into(),
         other => format!("using its {} tool", other.replace('_', " ")),
     }
 }
@@ -1060,6 +1079,9 @@ fn telemetry_setup(turn: &[Value]) -> Option<Value> {
 pub(crate) fn offered_setup(guide: &Value) -> Option<Value> {
     let project = Uuid::parse_str(guide["setUp"]["projectId"].as_str()?).ok()?;
     let mut setup = json!({ "projectId": project });
+    if let Some(repository) = guide["setUp"]["repository"].as_str() {
+        setup["repository"] = json!(repository);
+    }
     if let Some(full) = crate::telemetry::full_answer_if_short(guide) {
         setup["guide"] = json!(full);
     }
@@ -1351,6 +1373,8 @@ enum ReadMode {
     /// Interactive read (`read discovery/<id>`): copies fresh events from the active harness,
     /// falling back to stored records only while the workspace is starting or failed to start.
     Live,
+    /// Stop must remain available even if the question has no verifiable respondent.
+    Cancel,
     /// Background event sweep read (`events::sweep`): reads Studio's stored transcript without
     /// contacting the harness or bumping workspace activity.
     Stored,
@@ -1383,7 +1407,7 @@ async fn invocation_with(
             super::super::conversations::stored_history(state, grant.actor_id, id).await?,
             false,
         ),
-        ReadMode::Live => {
+        ReadMode::Live | ReadMode::Cancel => {
             match super::super::conversations::history_as(state, grant.actor_id, id).await {
                 Err(error)
                     if crate::team_work::workspace::is_starting(&error)
@@ -1448,7 +1472,7 @@ async fn invocation_with(
             )
             .await?
         }
-        ReadMode::Live if starting => {
+        ReadMode::Live | ReadMode::Cancel if starting => {
             // Before its first session an ask has no questions.
             match crate::intelligence::presentation::stored_channel_requests(
                 state,
@@ -1461,8 +1485,15 @@ async fn invocation_with(
                 requests => requests?,
             }
         }
-        ReadMode::Live => {
-            crate::intelligence::presentation::channel_requests(state, grant.actor_id, id).await?
+        ReadMode::Live | ReadMode::Cancel => {
+            match crate::intelligence::presentation::channel_requests(state, grant.actor_id, id)
+                .await
+            {
+                Err(AppError::QuestionResponderUnavailable) if mode == ReadMode::Cancel => {
+                    Vec::new()
+                }
+                requests => requests?,
+            }
         }
     };
     crate::intelligence::outreach::question_delivery(state, grant.actor_id, id, &mut requests)
@@ -1482,23 +1513,21 @@ async fn invocation_with(
         super::super::conversations::questions::ended(&state.pool, id, grant.actor_id).await?;
     // The turn stopped on a question that has since ended: nothing runs and nothing waits, so
     // the ask is finished; its reason says why and what to do, instead of reading as working.
+    // It is finished for everyone in the conversation, not only for the person it asked.
+    let asked: Vec<&str> = events
+        .iter()
+        .filter(|e| e["type"] == "input.requested")
+        .filter_map(|e| e["data"]["requests"].as_array())
+        .flatten()
+        .filter_map(|r| r["requestId"].as_str())
+        .collect();
     let parked_on_ended = requests.is_empty()
-        && ended.iter().any(|q| {
-            q["ending"] != "session_ended"
-                && events.iter().any(|e| {
-                    e["type"] == "input.requested"
-                        && e["data"]["requests"]
-                            .as_array()
-                            .is_some_and(|r| r.iter().any(|r| r["requestId"] == q["requestId"]))
-                })
-        });
-    let ended_reason = ended.first().map(|q| {
-        format!(
-            "{} {}",
-            q["reason"].as_str().unwrap_or_default(),
-            q["step"].as_str().unwrap_or_default()
-        )
-    });
+        && !asked.is_empty()
+        && super::super::conversations::questions::any_ended(&state.pool, id, &asked).await?;
+    let ended_reason = ended
+        .first()
+        .and_then(|q| q["reason"].as_str())
+        .map(str::to_owned);
     if !ended.is_empty() {
         value["endedQuestions"] = json!(
             ended
@@ -1527,14 +1556,16 @@ async fn invocation_with(
         }
         _ if parked_on_ended => {
             value["status"] = json!("completed");
-            value["result"] = json!({"text": format!("Chief asked a question that ended before it was answered. {}", ended_reason.unwrap_or_default().replace("Reply below to carry on", "Send a follow-up to carry on"))});
+            value["result"] = json!({"text": format!("Chief asked a question. {} Send a follow-up to carry on.", ended_reason.as_deref().unwrap_or("It can no longer be answered."))});
             value["published"] = json!(published(events));
         }
         ("failed", error) => {
             let error = match TurnFailure::latest(events) {
-                Some(failed) if failed.model.is_some() => Some(
-                    rate_limited_error(state, grant.actor_id, state.config.origin(), failed).await,
-                ),
+                Some(failed)
+                    if crate::provider_models::rate_limit_hint::link_text(&failed).is_some() =>
+                {
+                    Some(model_choice_error(state, grant.actor_id, id, failed).await)
+                }
                 _ => error,
             };
             for (field, content) in failure(events, state.config.origin(), error) {
@@ -1604,11 +1635,12 @@ async fn invocation_with(
                         report["summary"] = json!(line);
                     }
                     if facts.queued {
-                        report["summary"] = json!(match &facts.delivery {
-                            Some((_, at)) => liveness::workspace_starting_summary(
+                        report["summary"] = json!(match (&facts.waiting, &facts.delivery) {
+                            (Some(why), _) => liveness::workspace_waiting_summary(why),
+                            (None, Some((_, at))) => liveness::workspace_starting_summary(
                                 chrono::Utc::now() - (*at).max(facts.asked_at)
                             ),
-                            None => liveness::WORKSPACE_STARTING.to_owned(),
+                            (None, None) => liveness::WORKSPACE_STARTING.to_owned(),
                         });
                     }
                     report["lastActivityAt"] =
@@ -1805,29 +1837,6 @@ where
     current
 }
 
-/// Longest a held ask goes without sending progress. It is well below the 300 s that some
-/// clients (Claude Code) wait for a result or progress before they abort the call.
-pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(15);
-
-/// Runs `work`, calling `beat` every `KEEP_ALIVE` until it ends, so a held ask reports
-/// progress through each part that sends none of its own: the first send and read, the
-/// opening of the live read, and long runs of events from one tool.
-pub(crate) async fn keep_alive<T, B, BF>(work: impl Future<Output = T>, mut beat: B) -> T
-where
-    B: FnMut() -> BF,
-    BF: Future<Output = ()>,
-{
-    let mut work = std::pin::pin!(work);
-    let mut tick = tokio::time::interval_at(Instant::now() + KEEP_ALIVE, KEEP_ALIVE);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            out = &mut work => return out,
-            _ = tick.tick() => beat().await,
-        }
-    }
-}
-
 pub(super) async fn execute(
     state: &AppState,
     grant: &Grant,
@@ -1900,10 +1909,13 @@ pub(super) async fn execute(
             // Delivery goes through the team workspace route, as any Chief message does. An ask
             // queued while the workspace started (`queue`) is Studio's dispatcher's to send: a
             // repeat with its key only reads it.
-            // A chat app says where its message came from (`chat`), kept out of the words.
+            // A chat app says where its message came from (`chat`), kept out of the words. One that
+            // does not say is still marked as a chat app's, so it never passes for an MCP agent's.
+            let placeless = json!({});
             let chat = args
                 .get("chat")
                 .filter(|c| c.is_object())
+                .or(Some(&placeless))
                 .filter(|_| crate::chat::Provider::parse(&grant.client_id).is_some());
             // A follow-up from outside the chat app (another agent, over MCP) in a conversation
             // from a Slack channel thread stays that thread's, as one typed in Hamster does:
@@ -2049,10 +2061,23 @@ pub(super) async fn execute(
             .await
         }
         "chief.update" => {
-            let owner_answers = answers(args, None)?;
-            match owned(state, grant, args).await {
-                Ok(id) => {
-                    for (request, answer, operation) in &owner_answers {
+            match followed(state, grant, args).await {
+                Ok((id, participant)) => {
+                    let responses = answers(args, participant.then_some(id))?;
+                    if responses.len() > 1 {
+                        let given: Vec<(&str, &str)> = responses
+                            .iter()
+                            .map(|(request, answer, _)| (request.as_str(), answer.as_str()))
+                            .collect();
+                        crate::intelligence::presentation::check_typed(
+                            state,
+                            grant.actor_id,
+                            id,
+                            &given,
+                        )
+                        .await?;
+                    }
+                    for (request, answer, operation) in &responses {
                         crate::intelligence::presentation::channel_reply(
                             state,
                             grant.actor_id,
@@ -2154,25 +2179,6 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Foundry, 23 November 2026: an ask to amend a large accepted document held the call
-    /// with no result and no progress, and Claude Code aborted it after 300 s on each try.
-    #[tokio::test(start_paused = true)]
-    async fn a_hold_with_no_events_still_sends_progress_before_300_s() {
-        let beats = std::cell::Cell::new(Vec::new());
-        let started = Instant::now();
-        keep_alive(tokio::time::sleep(Duration::from_secs(300)), || {
-            let mut seen = beats.take();
-            seen.push(started.elapsed());
-            beats.set(seen);
-            async {}
-        })
-        .await;
-        let beats = beats.take();
-        assert_eq!(beats.first(), Some(&KEEP_ALIVE));
-        assert!(beats.windows(2).all(|w| w[1] - w[0] <= KEEP_ALIVE));
-        assert!(Duration::from_secs(300) - *beats.last().unwrap() <= KEEP_ALIVE);
-    }
 
     /// Foundry, 11 November 2026: an ask ran 29 steps and started a delivery thread, then a
     /// model call was cut off. The client was told only "failed" with the model error's text
@@ -2678,7 +2684,7 @@ mod tests {
     #[test]
     fn an_ask_whose_session_ended_after_publishing_says_not_to_ask_again() {
         // What `liveness::verdict` returns for a session that ended.
-        let ended = || json!({"code":-32000,"reason":"session_ended","message":"Chief's session ended (gone) before it answered.","recovery":"Ask again (create discovery?key=<key>) with a new key; to keep this conversation's context, follow up instead (message discovery/<invocationId>?key=<key>)."});
+        let ended = || json!({"code":-32000,"reason":"session_ended","message":"Chief's session ended before it answered.","recovery":"Ask again (create discovery?key=<key>) with a new key; to keep this conversation's context, follow up instead (message discovery/<invocationId>?key=<key>)."});
         let saved = lost(
             &[
                 json!({"type":"message.received"}),
@@ -2955,11 +2961,13 @@ mod tests {
     #[test]
     fn asks_find_their_turn_by_order_when_the_agent_mints_delivery_ids() {
         let delivery = |operation: &str| liveness::Delivery {
+            actor: Uuid::nil(),
             operation: operation.into(),
             state: "complete".into(),
             at: chrono::Utc::now(),
             eve: format!("eve:browser:eve:op:{operation}"),
             queued: false,
+            waiting: None,
             withdrawn: false,
         };
         let mut deliveries = liveness::Deliveries {
@@ -3022,11 +3030,13 @@ mod tests {
     #[test]
     fn a_read_reaches_back_to_the_asks_turn() {
         let delivery = |eve: &str| liveness::Delivery {
+            actor: Uuid::nil(),
             operation: eve.into(),
             state: "complete".into(),
             at: chrono::Utc::now(),
             eve: eve.into(),
             queued: false,
+            waiting: None,
             withdrawn: false,
         };
         let ask = delivery("eve:browser:eve:op:first");
@@ -3412,7 +3422,11 @@ mod tests {
         ])
         .unwrap();
         failed.name_model("Anthropic: Claude Sonnet 4.6");
-        let link = crate::provider_models::rate_limit_hint::link_on("https://studio.example", true);
+        let link = crate::provider_models::rate_limit_hint::link_on(
+            "https://studio.example",
+            true,
+            crate::provider_models::rate_limit_hint::LINK_TEXT,
+        );
         let error = with_settings_link(failed_error(&failed), Some(link));
         assert_eq!(
             error["message"],
@@ -3424,5 +3438,24 @@ mod tests {
                 "url":"https://studio.example/#settings/instance-inference?tab=models"})
         );
         assert!(with_settings_link(failed_error(&failed), None)["failure"]["settings"].is_null());
+    }
+
+    /// An ask that does not fit in the model's context carries the same link, for the words of
+    /// its own sentence.
+    #[test]
+    fn an_ask_that_does_not_fit_carries_the_settings_link() {
+        let failed = TurnFailure::from_event(&json!({"type":"turn.failed","data":{
+            "failure":{"code":"conversation_too_long","retryable":false}}}))
+        .unwrap();
+        let label = crate::provider_models::rate_limit_hint::link_text(&failed).unwrap();
+        let link =
+            crate::provider_models::rate_limit_hint::link_on("https://studio.example", true, label);
+        let error = with_settings_link(failed_error(&failed), Some(link));
+        assert!(error["message"].as_str().unwrap().contains(label));
+        assert_eq!(
+            error["failure"]["settings"],
+            json!({"label":"choose a model with a larger context in Settings",
+                "url":"https://studio.example/#settings/instance-inference?tab=models"})
+        );
     }
 }

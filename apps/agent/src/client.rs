@@ -18,16 +18,39 @@ pub struct CapabilityError {
 
 impl std::fmt::Display for CapabilityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Studio {} {}: {}. Preserve the original operation ID when reconciling.",
-            self.capability, self.status, self.message
-        )
+        let message = self.message.trim_end_matches('.');
+        write!(f, "Studio {} {}: {message}.", self.capability, self.status)?;
+        // Only a write has an operation to reconcile. On a refused read the advice sent the
+        // model back to the same call.
+        if self.writes() {
+            f.write_str(" Preserve the original operation ID when reconciling.")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for CapabilityError {}
 
+/// Studio's codes for a tool call it refused, kept for telemetry
+/// (`telemetry::failures::code`). Any other code of a non-admission call is dropped.
+const TOOL_REASONS: [&str; 4] = [
+    "project_unclear",
+    "search_query_missing",
+    "search_query_too_long",
+    "verdict_contract_incomplete",
+];
+
+/// Studio's code when no model fits a key this thread's sandbox holds, on `model.selection`
+/// alone (`ModelRefusal::ThreadHasNoModel`). The turn fails with Studio's sentence.
+pub(crate) const THREAD_HAS_NO_MODEL: &str = "thread_has_no_model";
+
 impl CapabilityError {
+    /// `workspace.command` runs reads and writes under one name, so it counts as a write here.
+    fn writes(&self) -> bool {
+        self.capability == "workspace.command"
+            || crate::capabilities::capability_effect(&self.capability)
+                != crate::capabilities::Effect::Read
+    }
+
     /// The sandbox relay or the lifecycle owner did not hand this call to Studio.
     fn unreached(&self) -> bool {
         self.status == reqwest::StatusCode::SERVICE_UNAVAILABLE
@@ -39,6 +62,14 @@ impl CapabilityError {
     pub(crate) fn admission_reason(&self) -> Option<&str> {
         let code = self.code.as_deref()?;
         (self.admission_conflict() && ADMISSION_REASONS.contains(&code)).then_some(code)
+    }
+
+    /// Studio's sentence when it has no model for this thread ([`THREAD_HAS_NO_MODEL`]).
+    pub(crate) fn no_model_sentence(&self) -> Option<&str> {
+        (self.capability == "model.selection"
+            && self.status == reqwest::StatusCode::CONFLICT
+            && self.code.as_deref() == Some(THREAD_HAS_NO_MODEL))
+        .then_some(self.message.as_str())
     }
 
     /// An earlier Studio's sentence for an admission refusal it sent without a code, exactly
@@ -76,14 +107,15 @@ pub(crate) const ADMISSION_REASONS: &[&str] = &[
     "model_request_too_large",
 ];
 
-/// The agent's own reasons for the person, which no Studio answers with: a hosted call still
-/// rate limited when its wait is used up (`model_rate_limit::exhausted`). With
+/// The agent's own reasons for the person, which no Studio answers a model call with: a hosted
+/// call still rate limited when its wait is used up (`model_rate_limit::exhausted`). With
 /// [`ADMISSION_REASONS`] they are exactly the codes of the web app's refusal map.
 #[cfg(test)]
 pub(crate) const AGENT_REASONS: &[&str] = &[
     // Only an earlier agent sends this one.
     "model_provider_rate_limited",
     crate::model_rate_limit::TEAM_MODEL_CALLS_FULL_REASON,
+    crate::model_rate_limit::INSTALLATION_CREDIT_HELD_REASON,
     "team_model_out_of_credit",
     "team_model_key_invalid",
     "team_model_busy",
@@ -91,9 +123,15 @@ pub(crate) const AGENT_REASONS: &[&str] = &[
     "team_model_not_offered",
     "team_model_unreachable",
     "installation_model_billing",
+    "installation_billing_ended",
     "personal_model_out_of_credit",
     "personal_model_key_invalid",
     "personal_model_not_offered",
+    // `external_native::NotAdmitted`; both travel as their sentence, not as a code.
+    "outside_agent_not_allowed",
+    "outside_agent_check_failed",
+    // Studio's answer to the model choice (`model_selection::NoModel`), also as its sentence.
+    THREAD_HAS_NO_MODEL,
 ];
 
 /// The only call the built-in coding session makes to Studio: a model call's reservation.
@@ -114,6 +152,9 @@ pub(crate) const EARLIER_STUDIO_SENTENCES: &[&str] = &[
     "This organization has no AI model selected. Ask the people who run this Studio installation.",
     "Studio can’t use this organization’s AI model connection. Ask the people who run this Studio installation.",
     "This installation has used its model allowance for now. Try again later. If it keeps happening, ask the people who run this Studio installation to raise it.",
+    "This conversation has used its model allowance for now. Try again later.",
+    "This installation has used its model allowance for now. Try again later. If it keeps happening, ask the people who run this Hamster installation to raise it.",
+    "This message and the conversation before it are too large for one model call.",
 ];
 
 /// This listener's immutable package affinity, never an organization-default or model choice.
@@ -882,6 +923,22 @@ impl StudioClient {
         self.context_for_turn_with_ttl(TURN_CONTEXT_CACHE_TTL).await
     }
 
+    /// The turn's context for a caller that met newer access rules than `policy`, which the
+    /// turn read. Drops what the turn keeps from then, so every later call of the turn sees
+    /// the new one too; one that another call already read again is used as it is.
+    pub(crate) async fn context_after(&self, policy: i64) -> anyhow::Result<ExecutionContext> {
+        if let Some(key) = self.turn_context_key()
+            && let Ok(mut cache) = turn_context_cache().lock()
+            && cache.get(&key).is_some_and(|entry| {
+                let kept = entry.cell.get();
+                kept.is_some_and(|context| context.policy_revision <= policy)
+            })
+        {
+            cache.remove(&key);
+        }
+        self.context_for_turn().await
+    }
+
     async fn context_for_turn_with_ttl(
         &self,
         ttl: std::time::Duration,
@@ -1141,9 +1198,13 @@ fn capability_error(
     let code = if wait::unreached_reply(status.as_u16(), body) {
         Some(wait::UNREACHED_CODE.to_owned())
     } else {
-        admission
-            .then(|| body?.get("code")?.as_str().map(str::to_owned))
-            .flatten()
+        body.and_then(|body| body.get("code")?.as_str())
+            .filter(|code| {
+                admission
+                    || TOOL_REASONS.contains(code)
+                    || (capability == "model.selection" && *code == THREAD_HAS_NO_MODEL)
+            })
+            .map(str::to_owned)
     };
     let retryable = admission
         .then(|| body?.get("retryable")?.as_bool())
@@ -1348,6 +1409,49 @@ mod capability_result_tests {
             web["earlierSentences"],
             serde_json::json!(super::EARLIER_STUDIO_SENTENCES)
         );
+    }
+
+    #[test]
+    fn a_refused_search_keeps_its_code_and_is_not_told_to_keep_an_operation_id() {
+        let error = capability_result(
+            "projects.search",
+            StatusCode::BAD_REQUEST,
+            br#"{"error":"Nothing was searched: this call has no `query`.","code":"search_query_missing"}"#,
+        )
+        .unwrap_err()
+        .downcast::<CapabilityError>()
+        .unwrap();
+        assert_eq!(error.code.as_deref(), Some("search_query_missing"));
+        assert_eq!(
+            error.to_string(),
+            "Studio projects.search 400 Bad Request: Nothing was searched: this call has no `query`."
+        );
+    }
+
+    #[test]
+    fn only_the_model_choice_says_that_a_thread_has_no_model() {
+        let refused = |capability: &str, status: StatusCode| {
+            capability_result(
+                capability,
+                status,
+                br#"{"error":"This thread has no model.","code":"thread_has_no_model","retryable":false}"#,
+            )
+            .unwrap_err()
+            .downcast::<CapabilityError>()
+            .unwrap()
+        };
+        assert_eq!(
+            refused("model.selection", StatusCode::CONFLICT).no_model_sentence(),
+            Some("This thread has no model.")
+        );
+        for other in [
+            refused("model.selection", StatusCode::FORBIDDEN),
+            refused("team.get", StatusCode::CONFLICT),
+            refused("budget.reserve", StatusCode::CONFLICT),
+        ] {
+            assert_eq!(other.no_model_sentence(), None);
+            assert_eq!(other.admission_reason(), None);
+        }
     }
 
     #[test]

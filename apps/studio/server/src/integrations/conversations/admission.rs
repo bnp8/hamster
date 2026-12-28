@@ -36,6 +36,8 @@ const UNRECEIVED: &str = "unreceivedAt";
 /// seconds; after this, an accepted message without `message.received` did not arrive.
 const UNRECEIVED_AFTER_SECONDS: f64 = 60.0;
 const NOT_RECEIVED: &str = "Chief did not receive this message. Send it again.";
+/// The result code of a queued message whose workspace waits to start (`waiting`).
+pub(crate) const WAITING: &str = "workspace_waiting";
 /// Why an ask is refused before it is queued: with no model, Chief's workspace never answers.
 pub(crate) const NO_MODEL: &str = "Chief has no model yet. Open Settings → Inference under Instance, connect one on Connections, then choose Chief's model on Models.";
 
@@ -107,10 +109,9 @@ pub(super) async fn accept(
     let mut tx = state.pool.begin().await?;
     // Admission changes no policy. Share the dispatch guard so another runtime
     // request cannot delay acknowledgement, while revocation still waits for commit.
-    sqlx::query("SELECT id FROM organizations WHERE id=$1 FOR SHARE")
-        .bind(conversation.org)
-        .fetch_one(&mut *tx)
-        .await?;
+    crate::authz::share_organization(&mut tx, conversation.org)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
     state
         .authz
         .check(actor, conversation.org, id, "comment")
@@ -296,6 +297,7 @@ pub(crate) async fn queue_ask(
     actor: Uuid,
     operation: &str,
     grant: Uuid,
+    refused: &AppError,
 ) -> AppResult<bool> {
     refuse_without_model(state).await?;
     let mut tx = state.pool.begin().await?;
@@ -303,14 +305,21 @@ pub(crate) async fn queue_ask(
         .bind(format!("chief-admit:{conversation}"))
         .execute(&mut *tx)
         .await?;
-    let queued = sqlx::query("UPDATE backend_operations SET state='pending',result=NULL,updated_at=now(),request=request||jsonb_build_object('browserAdmission',true,'queuedAt',clock_timestamp(),'grantId',$5::text) WHERE org_id=$1 AND resource_id=$2 AND actor_id=$3 AND operation_id=$4 AND action='agent_message' AND state='pending' AND (lease_until IS NULL OR lease_until<=now()) AND NOT request ? 'browserAdmission'")
-        .bind(org).bind(conversation).bind(actor).bind(operation).bind(grant.to_string())
+    let queued = sqlx::query("UPDATE backend_operations SET state='pending',result=$6,updated_at=now(),request=request||jsonb_build_object('browserAdmission',true,'queuedAt',clock_timestamp(),'grantId',$5::text) WHERE org_id=$1 AND resource_id=$2 AND actor_id=$3 AND operation_id=$4 AND action='agent_message' AND state='pending' AND (lease_until IS NULL OR lease_until<=now()) AND NOT request ? 'browserAdmission'")
+        .bind(org).bind(conversation).bind(actor).bind(operation).bind(grant.to_string()).bind(waiting(refused))
         .execute(&mut *tx).await?.rows_affected() == 1;
     tx.commit().await?;
     if queued {
         dispatch_wake().notify_one();
     }
     Ok(queued)
+}
+
+/// What a message stores while it waits for a workspace that waits to start: why it waits,
+/// for the pane and for the bot that asked.
+fn waiting(error: &AppError) -> Option<Value> {
+    crate::team_work::workspace::waits_to_start(error)
+        .then(|| json!({"error": error.to_string(), "code": WAITING}))
 }
 
 /// Ends a queued message that can never be sent, as the person reads a message that was
@@ -522,9 +531,8 @@ pub async fn dispatch_one(state: &AppState) -> AppResult<bool> {
             if matches!(error, AppError::WorkspaceStartFailed(_)) {
                 result["code"] = json!("workspace_start_failed");
             }
-            // The pane shows this wait under the saved message.
-            if crate::team_work::workspace::waits_for_room(error) {
-                result["code"] = json!("workspace_waiting");
+            if let Some(waiting) = waiting(error) {
+                result = waiting;
             }
             if grant.is_some() && status == "rejected" {
                 if matches!(error, AppError::WorkspaceStartFailed(_)) {

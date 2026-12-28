@@ -146,15 +146,17 @@ where
     // Studio's Chief message dispatcher sends it once the route is up. One it did not
     // queue keeps its refusal.
     if new_ask
-        && first.as_ref().is_err_and(|error| {
-            matches!(error, AppError::Unavailable(_))
-                && crate::team_work::workspace::is_starting(error)
-        })
+        && let Err(refused) = &first
+        && matches!(refused, AppError::Unavailable(_))
+        && crate::team_work::workspace::is_starting(refused)
     {
         let guard = agent_access::operation_guard(state, grant.id).await?;
         let current = agent_access::active_grant(state, grant.id, grant.project_id).await?;
         let scoped = scoped_state(state, &current);
-        if let Some(queued) = chief::queue(&scoped, &current, arguments).await.transpose() {
+        if let Some(queued) = chief::queue(&scoped, &current, arguments, refused)
+            .await
+            .transpose()
+        {
             first = queued;
             agent_access::audit_operation(&scoped, &current, operation, arguments, first.is_ok())
                 .await?;
@@ -902,11 +904,12 @@ pub(crate) use chief::followed;
 pub(crate) use chief::{created_media as chief_created_media, observed_threads};
 pub(crate) mod decisions;
 pub(crate) mod features;
+pub(crate) mod progress;
 #[cfg(test)]
 pub(crate) use chief::studio_ask;
 pub(crate) use chief::{
     ASK_WAIT, LOST_AFTER, NOT_DELIVERED, NOT_SENT, SILENT_AFTER, UNCONFIRMED, cancel_ask,
-    creation_operation as ask_creation_operation, invocation as discovery_invocation, keep_alive,
+    creation_operation as ask_creation_operation, invocation as discovery_invocation,
     offered_setup, sweep_discovery,
 };
 #[cfg(test)]

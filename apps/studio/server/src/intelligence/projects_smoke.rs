@@ -6,7 +6,8 @@
 use super::{
     ExecutionContext,
     projects::{
-        AllowedProjects, directory_for_conversation, read_with_storage, search_with_storage,
+        AllowedProjects, DocumentKey, directory_for_conversation, find_document, read_with_storage,
+        search_with_storage,
     },
     sources,
 };
@@ -868,6 +869,7 @@ Quartz decision content in Open project.
 
     // Next turn under the fenced Slack state passes sources::revalidate!
     sources::revalidate(&priv_fenced, &priv_ctx).await?;
+    long_slack_conversation(&priv_fenced, &priv_ctx, open, bob).await?;
 
     // 8. projects.read on non-home proposed decision:
     //    - succeeds under fenced Slack state (read-only verified chat link, zero rows added to agent_connection_projects)
@@ -891,6 +893,96 @@ Quartz decision content in Open project.
     assert_eq!(
         coverage_rows, 0,
         "verified chat link reads must not mutate agent_connection_projects"
+    );
+
+    // A path or an id alone finds the document in whichever allowed project holds it.
+    for key in [
+        json!({ "kind": "knowledge", "path": "decisions/quartz.md" }),
+        json!({ "kind": "knowledge", "id": open_doc_id }),
+    ] {
+        let found = read_with_storage(&priv_fenced, &priv_ctx, key.clone(), &storage).await?;
+        assert_eq!(found["project"]["id"], json!(open), "{key}");
+        assert_eq!(found["document"]["id"], json!(open_doc_id), "{key}");
+        assert!(
+            found["studioUrl"]
+                .as_str()
+                .is_some_and(|url| url.contains(&open.to_string())),
+            "{key}"
+        );
+    }
+    // A document of a project this audience cannot read answers like one that does not exist.
+    let secret_doc_id = Uuid::new_v4();
+    publish_knowledge_doc(
+        &pool,
+        &storage,
+        org,
+        restricted_a,
+        alice,
+        secret_doc_id,
+        "lessons/secret.md",
+        &format!("---\nid: {secret_doc_id}\ntype: lesson\ntitle: Secret\n---\n# Secret\n"),
+    )
+    .await?;
+    let alone = read_with_storage(
+        &state,
+        &web_ctx,
+        json!({ "kind": "knowledge", "path": "lessons/secret.md" }),
+        &storage,
+    )
+    .await?;
+    assert_eq!(alone["project"]["id"], json!(restricted_a));
+    for key in [
+        json!({ "kind": "knowledge", "path": "lessons/secret.md" }),
+        json!({ "kind": "knowledge", "id": secret_doc_id }),
+        json!({ "kind": "knowledge", "path": "lessons/none.md" }),
+    ] {
+        let refused = read_with_storage(&priv_fenced, &priv_ctx, key.clone(), &storage).await;
+        assert!(matches!(refused, Err(AppError::NotFound)), "{key}");
+    }
+    // A project ID that does not exist and one this conversation may not read answer alike.
+    for unknown in [restricted_a, Uuid::new_v4()] {
+        let none = search_with_storage(
+            &priv_fenced,
+            &priv_ctx,
+            json!({ "query": "quartz", "projectIds": [unknown] }),
+            &storage,
+            Duration::from_secs(3),
+        )
+        .await?;
+        assert_eq!(none["results"], json!([]));
+        assert_eq!(none["notSearched"]["projectIds"], json!([unknown]));
+        assert!(
+            none["notSearched"]["note"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("No project was found"))
+        );
+    }
+    // Neither or both keys, and a thread without its project, are refused.
+    for args in [
+        json!({ "kind": "knowledge" }),
+        json!({ "kind": "knowledge", "id": open_doc_id, "path": "decisions/quartz.md" }),
+        json!({ "kind": "thread", "id": open_thread }),
+    ] {
+        let refused = read_with_storage(&priv_fenced, &priv_ctx, args.clone(), &storage).await;
+        assert!(matches!(refused, Err(AppError::Invalid(_))), "{args}");
+    }
+    // A search without words says what to send, and has a code.
+    let unasked = search_with_storage(
+        &priv_fenced,
+        &priv_ctx,
+        json!({ "query": "", "kinds": ["knowledge"] }),
+        &storage,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect_err("a search without a query or since is refused");
+    let (status, body) = unasked.answer();
+    assert_eq!(status, 400);
+    assert_eq!(body["code"], "search_query_missing");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("`query`"))
     );
 
     // Check can_decide + card descriptor using item's non-home projectId:
@@ -979,6 +1071,69 @@ Quartz decision content in Open project.
     );
     assert!(!serde_json::to_string(&partial_res)?.contains(&restricted_ab.to_string()));
 
+    // Each publication holds one file, so these come after everything that reads the first.
+    // A channel anyone can join finds only its own project's documents and those of projects
+    // every active member may read, even when everyone in the ask can read more: Alice and Bob
+    // can read RestrictedAB, and Carol cannot.
+    let id = Uuid::new_v4();
+    publish_knowledge_doc(
+        &pool,
+        &storage,
+        org,
+        restricted_ab,
+        alice,
+        id,
+        "lessons/ab.md",
+        &format!("---\nid: {id}\ntype: lesson\ntitle: Quartz lesson\n---\n# Quartz lesson\n"),
+    )
+    .await?;
+    let lesson = json!({ "kind": "knowledge", "path": "lessons/ab.md" });
+    let elsewhere = read_with_storage(&state, &pub_ctx, lesson.clone(), &storage).await;
+    assert!(matches!(elsewhere, Err(AppError::NotFound)));
+    let at_home = read_with_storage(&state, &pub_ctx2, lesson, &storage).await?;
+    assert_eq!(at_home["project"]["id"], json!(restricted_ab));
+
+    // The same path in two projects: the home project's is meant, and without a home one the
+    // answer names the other instead of passing for the only match.
+    for project in [open, restricted_ab] {
+        let id = Uuid::new_v4();
+        publish_knowledge_doc(
+            &pool,
+            &storage,
+            org,
+            project,
+            alice,
+            id,
+            "lessons/shared.md",
+            &format!("---\nid: {id}\ntype: lesson\ntitle: Quartz lesson\n---\n# Quartz lesson\n"),
+        )
+        .await?;
+    }
+    let shared = json!({ "kind": "knowledge", "path": "lessons/shared.md" });
+    let at_home = read_with_storage(&state, &pub_ctx2, shared.clone(), &storage).await?;
+    assert_eq!(at_home["project"]["id"], json!(restricted_ab));
+    assert!(at_home.get("otherMatches").is_none(), "{at_home}");
+    let either = read_with_storage(&state, &dm_ctx, shared.clone(), &storage).await?;
+    let others = either["otherMatches"].as_array().expect("the other match");
+    assert_eq!(others.len(), 1, "{either}");
+    assert_ne!(others[0]["project"]["id"], either["project"]["id"]);
+    assert_ne!(others[0]["id"], either["document"]["id"]);
+    let hidden = read_with_storage(&state, &pub_ctx, shared, &storage).await?;
+    assert_eq!(hidden["project"]["id"], json!(open));
+    assert!(hidden.get("otherMatches").is_none(), "{hidden}");
+
+    // A project that does not answer in time is a failure to try again, not a missing document.
+    let slow = find_document(
+        &state,
+        &pub_ctx2,
+        &pub_allowed2,
+        DocumentKey::Path("lessons/ab.md"),
+        &storage,
+        Duration::ZERO,
+    )
+    .await;
+    assert!(matches!(slow, Err(AppError::Unavailable(_))));
+
     // 10. audience_moved() catches fallback: false -> true even when audience and external are identical.
     let kept: Option<(Vec<Uuid>, bool, bool)> = sqlx::query_as(
         "SELECT a.audience, a.external, a.fallback \
@@ -1017,8 +1172,15 @@ Quartz decision content in Open project.
     .await?;
 
     // Alice's 1:1 web conversation sees both Open (open-repo) and RestrictedA (secret-repo).
-    let dir_web =
-        directory_for_conversation(&state, org, alice, Some(open), web_conv, None).await?;
+    let dir_web = directory_for_conversation(
+        &mut *state.pool.acquire().await?,
+        org,
+        alice,
+        Some(open),
+        web_conv,
+        None,
+    )
+    .await?;
     assert!(
         dir_web
             .iter()
@@ -1029,7 +1191,7 @@ Quartz decision content in Open project.
     // Alice's shared Slack channel conversation (audience = {Alice, Bob}) omits RestrictedA & secret-repo,
     // and includes Open + open-repo (since both Alice and Bob have git_read on Open).
     let dir_shared = directory_for_conversation(
-        &priv_fenced,
+        &mut *priv_fenced.pool.acquire().await?,
         org,
         alice,
         Some(restricted_ab),
@@ -1071,9 +1233,15 @@ Quartz decision content in Open project.
     .bind(vec![alice, carol])
     .execute(&pool)
     .await?;
-    let dir_carol =
-        directory_for_conversation(&state, org, alice, Some(open), carol_conv, Some(carol_conn))
-            .await?;
+    let dir_carol = directory_for_conversation(
+        &mut *state.pool.acquire().await?,
+        org,
+        alice,
+        Some(open),
+        carol_conv,
+        Some(carol_conn),
+    )
+    .await?;
     let open_for_carol = dir_carol
         .iter()
         .find(|e| e.id == open)
@@ -1119,7 +1287,7 @@ Quartz decision content in Open project.
     .await?;
 
     let dir_pub_fb2 = directory_for_conversation(
-        &state,
+        &mut *state.pool.acquire().await?,
         org,
         alice,
         Some(restricted_ab),
@@ -2588,5 +2756,74 @@ async fn exercise_directory_and_workspace_context(pool: PgPool) -> anyhow::Resul
         "fallback channel must get Forbidden on open thread with private child artifact in non-home project"
     );
 
+    Ok(())
+}
+
+/// A Slack conversation goes on for ever, so it reads any number of records, here of a project
+/// other than its own. One record a reader loses still closes it.
+async fn long_slack_conversation(
+    state: &AppState,
+    ctx: &ExecutionContext,
+    project: Uuid,
+    reader: Uuid,
+) -> anyhow::Result<()> {
+    use crate::intelligence::presentation;
+    assert_ne!(ctx.project_id, Some(project));
+    assert!(ctx.audience.contains(&reader));
+    let pool = &state.pool;
+    let mut read: Vec<Uuid> = Vec::new();
+    for _ in 0..3 {
+        let page: Vec<Uuid> = sqlx::query_scalar(
+            "INSERT INTO resources(id,org_id,parent_id,project_id,kind,creator_id) \
+             SELECT gen_random_uuid(),$1,$2,$2,'thread',$3 FROM generate_series(1,200) RETURNING id",
+        )
+        .bind(ctx.organization_id)
+        .bind(project)
+        .bind(ctx.actor_id)
+        .fetch_all(pool)
+        .await?;
+        let results: Vec<_> = page.iter().map(|id| json!({"id":id})).collect();
+        sources::capture(state, ctx, &json!({"results":results})).await?;
+        read.extend(page);
+    }
+    let started = std::time::Instant::now();
+    sources::revalidate(state, ctx).await?;
+    println!(
+        "MEASURE Slack, 600 records of another project: recheck {:?}",
+        started.elapsed()
+    );
+    let mut tx = pool.begin().await?;
+    let frozen = presentation::capture_source_snapshot(state, &mut tx, ctx, &json!({})).await?;
+    assert!(frozen.as_array().unwrap().len() >= read.len());
+    assert!(presentation::snapshot_valid(state, &mut tx, ctx, &frozen).await?);
+    tx.rollback().await?;
+
+    let (role, deny) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO authz_roles(id,org_id,name,actions) VALUES($1,$2,'Long conversation denial',ARRAY['read'])")
+        .bind(role).bind(ctx.organization_id).execute(pool).await?;
+    sqlx::query("INSERT INTO authz_grants(id,org_id,resource_id,subject_type,subject_id,role_id,effect,delegable,source) VALUES($1,$2,$3,'user',$4,$5,'deny',false,'manual')")
+        .bind(deny).bind(ctx.organization_id).bind(read[0]).bind(reader).bind(role).execute(pool).await?;
+    assert!(matches!(
+        sources::revalidate(state, ctx).await,
+        Err(AppError::Forbidden)
+    ));
+    let mut tx = pool.begin().await?;
+    assert!(!presentation::snapshot_valid(state, &mut tx, ctx, &frozen).await?);
+    assert!(!presentation::snapshot_readable(state, &mut tx, ctx, &frozen).await?);
+    tx.rollback().await?;
+
+    for (sql, id) in [
+        ("DELETE FROM authz_grants WHERE id=$1", deny),
+        ("DELETE FROM authz_roles WHERE id=$1", role),
+    ] {
+        sqlx::query(sql).bind(id).execute(pool).await?;
+    }
+    for sql in [
+        "DELETE FROM intelligence_context_sources WHERE source_id=ANY($1)",
+        "DELETE FROM resources WHERE id=ANY($1)",
+    ] {
+        sqlx::query(sql).bind(&read).execute(pool).await?;
+    }
+    sources::revalidate(state, ctx).await?;
     Ok(())
 }

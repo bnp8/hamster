@@ -12,7 +12,7 @@ use serde::Deserialize;
 use sqlx::{PgConnection, Row};
 use studio_identity::settings::{
     Authority, Caller, Definition, Entries, InputValue, Resolution, SafeValue, Scope, Target,
-    ValueKind, Visibility,
+    ValueKind,
 };
 
 const PROVIDERS: &[&str] = &["auto", "off", "brave", "tavily", "exa", "searxng"];
@@ -144,7 +144,6 @@ const PROVIDER: Definition = Definition {
         kind: ValueKind::Choice {
             options: AGENT_PROVIDERS,
         },
-        visibility: Visibility::Hidden,
         resolve: |state, caller| {
             Box::pin(async move {
                 let Some(settings) = visible(state, caller).await? else {
@@ -176,7 +175,6 @@ static CONTROLS: &[Definition] = &[
         search_words: &["web search", "searxng", "server address"],
         entries: Entries::One {
             kind: ADDRESS_KIND,
-            visibility: Visibility::Hidden,
             resolve: |state, caller| {
                 Box::pin(async move {
                     let Some(settings) = visible(state, caller).await? else {
@@ -196,7 +194,6 @@ static CONTROLS: &[Definition] = &[
         search_words: &["web search", "search key", "api key"],
         entries: Entries::One {
             kind: ValueKind::Secret,
-            visibility: Visibility::Hidden,
             resolve: |state, caller| {
                 Box::pin(async move {
                     let Some(settings) = visible(state, caller).await? else {
@@ -386,6 +383,11 @@ async fn change(state: &AppState, caller: Caller<'_>, change: Change) -> AppResu
         }
     });
     if let Authority::Agent(grant) = caller.authority {
+        // Saving the provider it already has changes nothing, so there is nothing to record.
+        if old.provider == provider {
+            tx.commit().await?;
+            return Ok(old);
+        }
         crate::agent_access::audit_operation_in(
             &mut *tx,
             grant,
@@ -395,10 +397,6 @@ async fn change(state: &AppState, caller: Caller<'_>, change: Change) -> AppResu
             true,
         )
         .await?;
-        if old.provider == provider {
-            tx.commit().await?;
-            return Ok(old);
-        }
     }
     let owner = if old.owner.is_nil() {
         Uuid::new_v4()

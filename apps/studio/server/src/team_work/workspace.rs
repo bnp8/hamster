@@ -8,7 +8,7 @@ use hmac::{Hmac, Mac};
 use studio_core::PRODUCT_NAME;
 
 const KEY_CONTEXT: &[u8] = b"system-team-workspace:v1:";
-const WAKING: &str = "The team workspace is waking; retry shortly.";
+pub(super) const WAKING: &str = "The team workspace is waking; retry shortly.";
 /// No active generation yet: the sandbox is starting, which can take minutes (the owner
 /// gives the sandbox four minutes and its agent 150 s more). A Chief pane message and a
 /// bot's new ask stay queued meanwhile; a thread message or a follow-up ask is not
@@ -23,9 +23,15 @@ pub(crate) const REQUESTED: &str = "Starting Chief…";
 
 /// The sandbox budget has no free slot (`capacity::hold_workspaces`).
 pub(crate) const NO_ROOM: &str = "All sandboxes are in use. Chief's workspace starts when one is free. This can take some minutes.";
-/// Whether a message waits because the sandbox budget has no free slot.
-pub(crate) fn waits_for_room(error: &AppError) -> bool {
-    matches!(error, AppError::Unavailable(message) if message == NO_ROOM)
+/// The owner keeps retrying a start that finds no free machine capacity. The workspace
+/// keeps its sandbox and disk meanwhile (`sandbox_owner/workspace/start_wait.rs`).
+pub(crate) const NO_SPACE: &str = "Chief's workspace is waiting for space to start. It starts by itself when space is free. This can take some minutes.";
+/// The owner starts the same workspace again after a start that did not finish in time.
+pub(crate) const START_SLOW: &str = "Chief's workspace took too long to start. The next attempt starts by itself. This can take some minutes.";
+/// Whether a message waits for the workspace to start for a reason people are told.
+pub(crate) fn waits_to_start(error: &AppError) -> bool {
+    matches!(error, AppError::Unavailable(message)
+        if matches!(message.as_str(), NO_ROOM | NO_SPACE | START_SLOW))
 }
 /// A background copy or an event stream found the workspace asleep and left it asleep.
 const SLEEPING: &str = "Chief's workspace is asleep. Send Chief a message to wake it.";
@@ -38,7 +44,14 @@ pub fn is_starting(error: &AppError) -> bool {
         AppError::Unavailable(message) => {
             matches!(
                 message.as_str(),
-                WAKING | STARTING | RECOVERING | REQUESTED | SLEEPING | NO_ROOM
+                WAKING
+                    | STARTING
+                    | RECOVERING
+                    | REQUESTED
+                    | SLEEPING
+                    | NO_ROOM
+                    | NO_SPACE
+                    | START_SLOW
             )
         }
         _ => false,
@@ -298,9 +311,14 @@ pub(super) fn start_failed(
     lost_reason: Option<&str>,
     hosted: bool,
 ) -> AppError {
-    // A scheduled replacement keeps accepted messages queued while the owner retries.
+    // A scheduled attempt keeps accepted messages queued while the owner retries.
     if retry_at.is_some() || class.is_none() {
-        return AppError::Unavailable(RECOVERING.into());
+        let waiting = match class {
+            Some("capacity") => NO_SPACE,
+            Some("provisioning_timeout") => START_SLOW,
+            _ => RECOVERING,
+        };
+        return AppError::Unavailable(waiting.into());
     }
     // The owner stopped trying: say how often, why, and the one step that can help.
     if let Some((tries, cause)) = super::minion::stopped_restarting(lost_reason.unwrap_or_default())
@@ -438,6 +456,20 @@ pub(crate) async fn lifecycle(state: &AppState, action: &str, input: &Value) -> 
     if row.get::<bool, _>("archived")
         && !matches!(action, "workspace_acknowledge" | "workspace_stopped")
     {
+        // The owner created this workspace's first sandbox while the project was being
+        // archived. It never serves, but it is recorded as stopping, so the owner stops
+        // it and a restore wakes it.
+        if action == "workspace_activate"
+            && generation > row.get::<i64, _>("generation")
+            && row.get::<Option<String>, _>("sandbox_id").is_none()
+        {
+            let name = text(input, "sandboxName", 256)?;
+            let route = text(input, "routeUrl", 256)?;
+            super::minion::owner_route(route, name)?;
+            sqlx::query("UPDATE team_workspaces SET phase='stopping',generation=$2,sandbox_id=$3,sandbox_name=$4,route_url=$5,start_attempt_at=NULL,start_failure_class=NULL,start_retry_at=NULL,wake_requested_at=NULL,updated_at=now() WHERE project_id=$1")
+                .bind(project).bind(generation).bind(text(input, "sandboxId", 256)?).bind(name).bind(route).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
         return Err(AppError::NotFound);
     }
     let phase: String = row.get("phase");
@@ -650,10 +682,13 @@ pub(crate) async fn lifecycle(state: &AppState, action: &str, input: &Value) -> 
 
 /// Archive compute through the existing stop flow, retaining its files and identity.
 /// Called in the archive transaction and by desired-state reconciliation for older archives.
+/// The workspace is `stopping`, not `idle`: its binding is revoked, so a message after a quick
+/// restore must record a wake and not set it `active` with nothing to serve it.
+/// A failed start ends with the wake it belonged to; kept, it would refuse every later message.
 pub(crate) async fn archive_in_tx(tx: &mut sqlx::PgConnection, projects: &[Uuid]) -> AppResult<()> {
     sqlx::query("UPDATE team_workspace_bindings b SET state='revoked',revoked_at=now(),revoke_reason='project_archived' FROM projects p WHERE b.project_id=p.id AND p.id=ANY($1) AND p.archived_at IS NOT NULL AND b.state='active'")
         .bind(projects).execute(&mut *tx).await?;
-    sqlx::query("UPDATE team_workspaces w SET phase=CASE WHEN w.sandbox_id IS NULL THEN 'suspended' WHEN w.phase IN ('stopping','suspended') THEN w.phase ELSE 'idle' END,wake_requested_at=NULL,updated_at=now() FROM projects p WHERE w.project_id=p.id AND p.id=ANY($1) AND p.archived_at IS NOT NULL AND (w.wake_requested_at IS NOT NULL OR w.phase NOT IN ('idle','stopping','suspended') OR (w.phase='idle' AND w.sandbox_id IS NULL))")
+    sqlx::query("UPDATE team_workspaces w SET phase=CASE WHEN w.sandbox_id IS NULL THEN 'suspended' WHEN w.phase='suspended' THEN w.phase ELSE 'stopping' END,wake_requested_at=NULL,start_failure_class=NULL,start_retry_at=NULL,start_attempt_at=NULL,updated_at=now() FROM projects p WHERE w.project_id=p.id AND p.id=ANY($1) AND p.archived_at IS NOT NULL AND (w.wake_requested_at IS NOT NULL OR w.start_failure_class IS NOT NULL OR w.phase NOT IN ('stopping','suspended'))")
         .bind(projects).execute(&mut *tx).await?;
     Ok(())
 }
@@ -672,6 +707,10 @@ pub(crate) async fn desired(state: &AppState) -> AppResult<Vec<Value>> {
     let archived: Vec<Uuid> = sqlx::query_scalar("SELECT w.project_id FROM team_workspaces w JOIN projects p ON p.id=w.project_id WHERE p.archived_at IS NOT NULL")
         .fetch_all(&mut *tx).await?;
     archive_in_tx(&mut tx, &archived).await?;
+    // A restored project's workspace that was archived before it had a sandbox has nothing
+    // to wake: it starts for the first time, on the sandbox its owner created meanwhile if any.
+    sqlx::query("UPDATE team_workspaces w SET phase='requested',start_attempt_at=NULL,start_failure_class=NULL,start_retry_at=NULL,updated_at=now() FROM projects p WHERE p.id=w.project_id AND p.archived_at IS NULL AND w.phase='suspended' AND w.sandbox_id IS NULL")
+        .execute(&mut *tx).await?;
     tx.commit().await?;
     let mut environments: Vec<Value> = sqlx::query("SELECT w.project_id,w.org_id,w.phase,w.generation,w.provider_revision,w.applied_provider_revision,w.sandbox_id,w.sandbox_name,GREATEST(0,EXTRACT(EPOCH FROM now()-w.last_activity_at))::bigint AS quiet,(SELECT b.application_revision FROM team_workspace_bindings b WHERE b.project_id=w.project_id AND b.generation=w.generation AND b.state='active') AS application_revision,CASE WHEN w.phase IN ('requested','lost') THEN w.wake_requested_at END AS resume,CASE WHEN p.archived_at IS NULL AND (w.phase IN ('requested','starting','active','lost') OR (w.phase='suspended' AND w.wake_requested_at IS NOT NULL)) THEN 'run' ELSE 'stop' END AS want FROM team_workspaces w JOIN projects p ON p.id=w.project_id WHERE p.archived_at IS NULL OR w.phase IN ('idle','stopping') OR (w.phase='suspended' AND w.sandbox_id IS NOT NULL) ORDER BY w.updated_at")
         .fetch_all(&state.pool).await?.iter().map(|r| json!({"kind":"workspace",

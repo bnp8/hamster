@@ -156,7 +156,8 @@ session ready for a message), with no message queued, and as long after its last
 message, completion, preview use and change of checkpointed code. A thread still
 running waits 70 minutes after its last message, completion and preview use, or 60
 minutes into a preview's hold, and in either case only 70 minutes after its
-generation's last change of checkpointed code. A running coding session takes a checkpoint about once a
+generation's last change of checkpointed code or end of a coding turn, whichever is
+later. A running coding session takes a checkpoint about once a
 minute, but a re-commit of unchanged code is not a change. Coding progress holds it
 too, and each Cursor report counts as progress, so a live Cursor session keeps its
 thread's slot until it exits, a member stops the thread, or the thread is archived.
@@ -179,20 +180,22 @@ nobody opened never reads as held. A
 completed thread stays suspended rather than retired while all of these hold: a
 preview was used (or the thread completed) in the last 14 days, a rolling window
 that each open and each authorize with a port renews; some generation declared a
-port; no wake has been pending for more than 15 minutes; and the starter's grant is
+port; its sandbox is not known to be gone; and the starter's grant is
 unrevoked and unexpired, with a token, on an active account. Its link in Studio and
 in an assistant's `read threads/<id>` then wakes it like any sleeping thread's, with
 no model turn, but only while the starter can still execute the thread; a completed
 thread never restarts in another sandbox. When any condition fails, the lifecycle
-owner retires it and deletes its sandbox; its previews are then not found. A failed
+owner retires it and deletes its sandbox; its previews are then not found. A pending
+wake keeps the sandbox, however long it waits: it ends only once the thread is lost, or
+its owner offered another sandbox because the recorded one is gone. A failed
 thread's previews open under the same conditions, but its sandbox is not retired
 when they lapse, so `team.retry` can run it again.
 Where the tenant sets a thread sandbox budget (`STUDIO_THREAD_SANDBOX_CONCURRENCY`
 running, `STUDIO_THREAD_SANDBOX_LIMIT` kept, the numbers its sandbox quota enforces),
 Studio asks the owner for no start beyond it: a new thread or a wake waits queued,
 as an unfinished thread's status says, until a slot frees, earliest first. A queued wake is
-still pending, so a completed thread's retention ends after 15 minutes of it as
-above. A new thread that waits only for a kept slot first retires the suspended
+still pending, so a completed thread keeps its sandbox while it waits, as above.
+A new thread that waits only for a kept slot first retires the suspended
 completed thread whose retention runs from longest ago (`retire_reason`
 `capacity`), ending its retention early; unfinished, failed, running or waking
 threads are never retired for room.
@@ -207,9 +210,9 @@ Studio also asks the lifecycle owner to stop, keeping its disk, any thread that 
 not stopped and that its runtime left running (`idle_one`): once 70 minutes have
 passed since its last completion, preview use, delivery and activation, or once a
 hold reaches 60 minutes, which Studio starts itself for such a thread in use without
-one; never within 70 minutes of its generation's last code change, and never while
-its coding may still be writing. It names the draft checkpoint the thread holds and
-never invents one: a thread with none is stopped without one, and the stop revokes
+one; never within 70 minutes of its generation's last code change or end of a coding
+turn, and never while its coding may still be writing. It names the draft checkpoint
+the thread holds and never invents one: a thread with none is stopped without one, and the stop revokes
 its binding as an idle-disk suspension.
 A member's `team.retry` of failed work asks for the same stop at once when the
 thread's environment is active, unless its coding may still be writing

@@ -111,7 +111,7 @@ impl Verb {
                 concat!(
                     "Before publishing shared knowledge, search for the question it answers. Revise an existing record for the same audience and scope. Consolidate duplicates and retire them under the caller’s authority once the survivor takes effect. A known edit can go straight to its document. When asking Chief to open a thread, give people a short Overview in plain words, a few paragraphs at most on the goal and what we’re doing. Keep implementation details in the change description or a code comment. Propose only real team choices. In new and revised decisions, start with what people experience and name the feature. Aim for about 100 words in a few short paragraphs. Link to a page for detail. Explain the choice, why, alternatives and impact if accepted. When joining, give one line on your part. Recommend involving teammates to contribute context and decisions; invite named people to this instance when authorized. Create something new in ",
                     studio_core::product_name!(),
-                    " by path: ask Chief, your team's agent, for new research, a knowledge change the person's edit permission allows or new delivery (discovery, with the request as body), publish a whole new knowledge document as written (knowledge/<document path>, with its OKF Markdown as body; &thread=<threadId> also puts it on a thread), revise an existing document as a new version under the same id instead of publishing a copy, for a real change that needs a decision (knowledge/<documentId>/revisions?key=<key>&revision=<revision>&reason=<why>, with its full new OKF Markdown as body), fix the wording or title of an accepted or proposed document with targeted edits, which applies at once on accepted guidance the person may approve (knowledge/<documentId>/amendments?key=<key>&revision=<revision>, with the edits as body), put a published document on a thread (threads/<threadId>/knowledge?key=<key>&document=<documentId>), retry a delivery, join a thread you can read from a local session (threads/<threadId>/participants?key=<key>&repository=<repository>&branch=<branch>, with what it works on as body), raise a branch the person pushed to Our Git or GitHub as a change on a thread (threads/<threadId>/changes?key=<key>&repository=<repositoryId>&branch=<branch>&head=<headSha>&title=<the change's own one-line title>, with a 2-4 line description as body: what changed, why, how it was checked; on GitHub opens a PR as the person when none exists, optional &base=<branch> for stacked PRs), add an image, short video, or .html chart, table or prototype to a thread, change or release (media?key=<key>&type=<media type>&size=<bytes>&sha256=<hex>&target=thread:<threadId>, with the caption as body, then upload the file to the returned uploadUrl; type, size and sha256 are required for uploadUrl, or omit them when sending an inline data: URL in body), show it on another target (media/<mediaId>/attachments?key=<key>&target=<target>), start a thread Signals suggested, create a project (source/project), create a repository in Our Git (source/our-git/repositories?key=<key>, with the name as body), invite a person to this instance (invitations), share the person's feedback about their own work with this project (feedback, with the report as body), report the person's words about ",
+                    " by path: ask Chief, your team's agent, for new research, a knowledge change the person's edit permission allows or new delivery (discovery, with the request as body), publish a whole new knowledge document as written (knowledge/<document path>, with its OKF Markdown as body; &thread=<threadId> also puts it on a thread), revise an existing document as a new version under the same id instead of publishing a copy, for a real change that needs a decision (knowledge/<documentId>/revisions?key=<key>&revision=<revision>&reason=<why>, with its full new OKF Markdown as body), fix the wording or title of an accepted or proposed document with targeted edits, which applies at once on accepted guidance the person may approve (knowledge/<documentId>/amendments?key=<key>&revision=<revision>, with the edits as body), put a published document on a thread (threads/<threadId>/knowledge?key=<key>&document=<documentId>), retry a delivery, join a thread you can read from a local session (threads/<threadId>/participants?key=<key>[&repository=<fullName>]&branch=<branch>, with what it works on as body; use the fullName for this checkout from read source, for example acme/storefront, not its repositoryId, which is for raising a change; if no repository matches, use the checkout folder name from the kit's join line if it gives one, otherwise omit repository; omit repository if the name is over 200 bytes and never shorten it), raise a branch the person pushed to Our Git or GitHub as a change on a thread (threads/<threadId>/changes?key=<key>&repository=<repositoryId>&branch=<branch>&head=<headSha>&title=<the change's own one-line title>, with a 2-4 line description as body: what changed, why, how it was checked; on GitHub opens a PR as the person when none exists, optional &base=<branch> for stacked PRs), add an image, short video, or .html chart, table or prototype to a thread, change or release (media?key=<key>&type=<media type>&size=<bytes>&sha256=<hex>&target=thread:<threadId>, with the caption as body, then upload the file to the returned uploadUrl; type, size and sha256 are required for uploadUrl, or omit them when sending an inline data: URL in body), show it on another target (media/<mediaId>/attachments?key=<key>&target=<target>), start a thread Signals suggested, create a project (source/project), create a repository in Our Git (source/our-git/repositories?key=<key>, with the name as body), invite a person to this instance (invitations), share the person's feedback about their own work with this project (feedback, with the report as body), report the person's words about ",
                     studio_core::product_name!(),
                     " itself (feedback/hamster?kind=broken|confusing|missing|idea, with the report as body), report your own trouble with these tools (feedback/hamster?kind=broken|confusing|missing|idea&tool=<tool and path>, or &about=tool when no call is to blame, with the report as body; about=product marks the person's words about it), or remember a fact the person told you (memory, with the fact as body). Use this when the person asks for new work or a new record; to look something up, use search or read. Keyed calls carry ?key=<key>, so a retry with the same key applies once. A Discovery ask holds the call for about 50 seconds and often returns the answer; read discovery/<invocationId> follows an ask still working and waits up to 50 seconds for it."
                 )
@@ -123,7 +123,7 @@ impl Verb {
                     studio_core::product_name!(),
                     " by path, with the change as body: answer a thread's question, Chief's request in a Discovery ask or a teammate's message, record the person's decision on a knowledge document, replace the content of a reference document the person wrote (knowledge/<documentId>?key=<key>&revision=<revision>, with its full new OKF Markdown as body; to revise any other document under the same id, create knowledge/<documentId>/revisions), submit, approve and merge, or reject a Source change at its exact head (changes/<changeId>/submission, /approval or /rejection, with ?key=<key>&head=<headSha> and no body), close or reopen a thread as its owner or a project admin (threads/<threadId>/closure?key=<key>&reason=finished|replaced|dropped, threads/<threadId>/reopening?key=<key> with the reason as body), close an incident (incidents/<incidentId>/closure), revoke a pending invitation to this instance (invitations/<invitationId>/revocation), end something (threads/<threadId>/cancellation?key=<key> stops a thread for good, discovery/<invocationId>/cancellation?key=<key> stops a running Discovery ask, memory/<factId>/removal?key=<key>&version=<n>, webhook/removal), revoke a telemetry credential, correct one of your private facts (memory/<factId>?version=<n>), finish setup (source/repositories, github/installations, github/account, providers/subscription), start an export of an Our Git repository to GitHub, GitLab, Bitbucket or Gitea (source/export?kind=<host>&remote=<HTTPS address>, no body: the person enters the access token in ",
                     studio_core::product_name!(),
-                    ", or with the token as body if they chose to paste it in chat), change its sync mode (source/export/mode?mode=mirror_only|two_way), import commits from the remote host (source/export/import), or remove it (source/export/removal), make a change a Settings page offers the person, such as a role, project access, delivery, a project variable or the model a job runs on, after they confirm it (settings/<scope>/<key>, a key the page's read lists under changes, with the form it shows as body), set where this connection's events go (webhook?url=<url>[&profile=all|balanced|none], with the receiver's Authorization value as body), or set this connection's notification profile (notifications?profile=all|balanced|none, no body). "
+                    ", or with the token as body if they chose to paste it in chat), stop its two-way sync (source/export/mode?mode=mirror_only), import commits from the remote host (source/export/import), or remove it (source/export/removal), make a change a Settings page offers the person, such as a role, project access, delivery, a project variable or the model a job runs on, after they confirm it (settings/<scope>/<key>, a key the page's read lists under changes, with the form it shows as body), set where this connection's events go (webhook?url=<url>[&profile=all|balanced|none], with the receiver's Authorization value as body), or set this connection's notification profile (notifications?profile=all|balanced|none, no body). "
                 ),
                 "Use this when the person answers a question, decides on a proposal or corrects a record. ",
                 people_decide!(),
@@ -305,7 +305,7 @@ pub fn unknown_tool(name: &str) -> String {
             format!(r#"Unknown tool {name}. Use {replacement}. Read path "/" for every path."#)
         }
         None => format!(
-            r#"Unknown tool {name}. Use create, read, update, delete, search or message with a path; read path "/" for every path."#
+            r#"Unknown tool {name}. Use create, read, update, search or message with a path; read path "/" for every path."#
         ),
     }
 }
@@ -770,7 +770,7 @@ fn schemas() -> Vec<(&'static str, Value)> {
         (
             CHANGES_LIST,
             object(
-                json!({"openFiles":{"type":"string","minLength":1,"maxLength":256},"states":{"type":"array","minItems":1,"items":{"type":"string","enum":["available","pending","held","approved","merged","rejected"]}},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+                json!({"openFiles":{"type":"string","minLength":1,"maxLength":256},"states":{"type":"array","minItems":1,"items":{"type":"string","enum":crate::source::CHANGE_STATES}},"limit":{"type":"integer","minimum":1,"maximum":200}}),
                 &[],
             ),
         ),
@@ -965,10 +965,7 @@ fn schemas() -> Vec<(&'static str, Value)> {
         ),
         (
             crate::system_mcp::source_export::EXPORT_MODE,
-            object(
-                json!({"mode":{"type":"string","enum":["mirror_only","two_way"]}}),
-                &["mode"],
-            ),
+            object(json!({"mode":text()}), &["mode"]),
         ),
         (
             crate::system_mcp::source_export::EXPORT_IMPORT,
@@ -1063,10 +1060,23 @@ fn schemas() -> Vec<(&'static str, Value)> {
                 &["mediaId", "attachmentId"],
             ),
         ),
-        (signals::SOURCES, object(json!({}), &[])),
+        (
+            signals::SOURCES,
+            object(
+                json!({"repository": {"type":"string","maxLength":255}}),
+                &[],
+            ),
+        ),
         (signals::TRACES, filters(&[crate::telemetry::TRACE_QUERY])),
         (signals::TRACE, {
             let mut schema = filters(&[crate::telemetry::TRACE_DETAIL_QUERY]);
+            schema["properties"]["traceId"] =
+                json!({"type":"string","pattern":"^[0-9A-Fa-f]{32}$"});
+            schema["required"] = json!(["traceId"]);
+            schema
+        }),
+        (signals::TRACE_ERRORS, {
+            let mut schema = filters(&[crate::telemetry::TRACE_ERRORS_QUERY]);
             schema["properties"]["traceId"] =
                 json!({"type":"string","pattern":"^[0-9A-Fa-f]{32}$"});
             schema["required"] = json!(["traceId"]);
@@ -1347,11 +1357,15 @@ fn invalid(message: &str, recovery: &str, ontology: &str) -> Value {
 }
 
 const KEY_RECOVERY: &str = "Add ?key= with a stable ID you make up for this one change: 1 to 128 letters, digits, ., :, _ or - (for example ?key=steer-checkout-1). Retry an uncertain result with the same key and body; a new key is a new change.";
-/// The next step when the connection no longer allows a call in its project; also what a
-/// queued Discovery ask reports when its connection lost that authority before it was sent.
+/// The next step when the person's access does not allow a call, or the item is in another
+/// project. The connection still works (an ended one is `unauthorized`), so signing in again
+/// changes nothing.
+const NOT_ALLOWED_RECOVERY: &str = "Nothing changed, and signing in again doesn't change this. Do what the message says if it names a step. If the item is in another project (read projects), call it there. Otherwise the person's access doesn't allow this: tell them, and offer to ask an admin in access.ask.to (read /) after their yes; without access.ask, don't offer to message anyone.";
 /// A thread message refused under the member's role on the thread. `read threads/<threadId>`
 /// gives `yourAccess`, so a client can tell before it writes.
-pub(crate) const THREAD_MESSAGE_RECOVERY: &str = "The person's role on this thread does not allow a message: commenting on or steering a thread needs the comment permission, which Read only, Contributor and Admin access include. Do not retry. Tell the person they cannot comment here and that Read only access or higher can, and offer to ask a project admin (access.admins in read /) for it after their yes. Nothing changed.";
+pub(crate) const THREAD_MESSAGE_RECOVERY: &str = "The person's role on this thread does not allow a message: commenting on or steering a thread needs the comment permission, which Read only, Contributor and Admin access include. Do not retry. Tell the person they cannot comment here and that Read only access or higher can, and offer to ask an admin in access.ask.to (read /) for it after their yes; without access.ask, don't offer to message anyone. Nothing changed.";
+/// What a queued Discovery ask reports when its connection lost its authority before the ask
+/// was sent.
 pub(crate) const FORBIDDEN_RECOVERY: &str = "This connector's sign-in does not allow this in its project. If your access just changed, reconnect the System connector; otherwise ask a project administrator.";
 
 /// The next step when a person may not change the project's knowledge: publishing needs their
@@ -1395,6 +1409,13 @@ impl Call {
     /// Whether this reads a whole delivery thread (`threads/<threadId>`).
     pub fn is_thread(&self) -> bool {
         self.route.operation == "team.get" && self.route.project.is_none()
+    }
+
+    /// Whether this sends a test alert. Each call sends one, so an uncertain one is not
+    /// repeated as other unkeyed changes are.
+    fn sends_test_alert(&self) -> bool {
+        self.route.operation == crate::settings::UPDATE
+            && self.arguments["setting"] == "alerts/test-destination"
     }
 }
 
@@ -1565,7 +1586,8 @@ pub(super) fn code(status: u16) -> &'static str {
 
 /// A refusal a client can act on: a stable code, whether retrying can help, and the next step
 /// for this route. `message` is Studio's own wording for the person.
-fn refusal(route: &Route, status: u16, message: &str) -> Value {
+fn refusal(call: &Call, status: u16, message: &str) -> Value {
+    let route = call.route;
     let code = code(status);
     let label = route.label();
     let recovery: String = match (code, route.retry()) {
@@ -1598,12 +1620,26 @@ fn refusal(route: &Route, status: u16, message: &str) -> Value {
                 "All sandboxes of this installation are in use, so Chief's workspace waits for a free one. Tell the person that in one line, and that it can take some minutes. Call {label} again with the same key and body until Chief takes the ask: it is delivered at most once."
             )
         }
+        ("unavailable", Retry::Key)
+            if route.operation == "chief.start"
+                && [
+                    crate::team_work::workspace::NO_SPACE,
+                    crate::team_work::workspace::START_SLOW,
+                ]
+                .contains(&message) =>
+        {
+            format!(
+                "Tell the person in one line: {message} Call {label} again with the same key and body until Chief takes the ask: it is delivered at most once."
+            )
+        }
         ("unavailable" | "internal", Retry::Key) if route.operation == "chief.start" => format!(
             "The ask may not have reached Chief. Call {label} again with the same key and body: it is delivered at most once. A new key starts a separate ask."
         ),
         ("unavailable" | "internal", Retry::Key) => format!(
             "The change may or may not have applied. Call {label} again with the same key and body: it applies at most once."
         ),
+        ("unavailable" | "internal", _) if call.sends_test_alert() => "The test alert may have been sent, and Settings doesn't show whether it was. Don't call again on your own: a repeat can send another. Tell the person what the message says, and send another only if they ask.".into(),
+        ("unavailable" | "internal", Retry::Replay) if route.entity() == "settings" => "The change may or may not have applied. Read the page again before calling again.".into(),
         ("unavailable" | "internal", Retry::Replay) => {
             format!("Call {label} again with the same input; repeating it has no further effect.")
         }
@@ -1616,21 +1652,21 @@ fn refusal(route: &Route, status: u16, message: &str) -> Value {
         ("not_found", _) if ["members", "invitations", "grants"].contains(&route.entity()) => "Check the ID with read members. Only this instance's members, roles, groups, grants and pending invitations are visible.".into(),
         ("forbidden", _) if route.operation == "knowledge.amend" => "An amendment publishes under the person's own edit permission on this project's knowledge and on the document. Tell the person who can grant it; nothing changed.".into(),
         ("conflict", _) if route.operation == "knowledge.amend" => "Nothing changed. Read knowledge/<documentId> for its current text and revision, then send the edits again with that revision and a new key. If the message says the document can't be amended, do what it says.".into(),
-        ("forbidden", _) if route.operation == "knowledge.revise" => "Only the person who wrote this document's current text can change it here, and only with their edit permission. Change it through Chief instead: create discovery?key=<key> with the change in body. Nothing changed.".into(),
+        ("forbidden", _) if route.operation == "knowledge.revise" => "Nothing changed. Read knowledge/<documentId> for its standing. A proposal or a decision is refused only when the person cannot edit it, and asking Chief does not help: Chief changes knowledge as the person. In an active project a Contributor or an Admin can edit. Reference text is also refused when someone else wrote it. Only then, and only if the person can edit here, ask Chief: create discovery?key=<key> with the change in body.".into(),
         ("forbidden", _) if route.operation == route::DECIDE_OPERATION => "The decision was refused under the person's own permissions. Retiring needs no approve permission only on a reference document the person wrote. Check read decisions and name the missing action and project. If approve is missing, read teammates?grantors=approve and offer to message a returned person for the returned role. Send nothing without the person's yes. Role changes apply at once; no reconnect is needed. Nothing changed.".into(),
         ("forbidden", _) if route.entity() == "knowledge" && route.verb == Verb::Create => {
             KNOWLEDGE_EDIT_RECOVERY.into()
         }
-        ("forbidden", _) if route.operation == route::CHANGES_APPROVE => "Approval was refused under the person's own Git permissions. Read access.approve and project state. Request a project role with teammates?grantors=git_merge only when Our Git lacks Merge Git on this project and has no separate repository access project, after the person's yes. The Contributor role grants Merge Git; explain its other actions before confirmation. If the repository belongs to another access project, or the right is still missing after a project grant, do not ask again: this route does not apply. An administrator of that access project must change access in Settings > Access. A GitHub pull request instead requires an admin of this instance. Nothing changed.".into(),
-        ("forbidden", _) if route.entity() == "changes" => "The member's own Git permissions do not allow this: reading needs Read Git, submitting or rejecting Write Git, approving Merge Git on the project and the repository (admin of this instance for a GitHub pull request). Tell the person who can grant it; nothing changed.".into(),
+        ("forbidden", _) if route.operation == route::CHANGES_APPROVE => "Approval was refused under the person's own Git permissions. Read access.approve and project state. Request a project role with teammates?grantors=git_merge only when Our Git lacks Merge Git on this project and has no separate repository access project, after the person's yes. The Contributor role grants Merge Git; explain its other actions before confirmation. If the repository belongs to another access project, or the right is still missing after a project grant, do not ask again: this route does not apply. An administrator of that access project must change access in Settings > Access. For a GitHub pull request, check Merge Git on the project and write access to the repository on GitHub. An instance admin can also approve. Nothing changed.".into(),
+        ("forbidden", _) if route.entity() == "changes" => "The member's own Git permissions do not allow this: reading needs Read Git, submitting or rejecting Write Git, approving Merge Git on the project and the repository. For a GitHub pull request, check repository access on GitHub. Approval requires Merge Git and repository write access, or an instance admin. Tell the person who can grant it; nothing changed.".into(),
         ("forbidden", _) if route.entity() == "source" => "Only an admin of this instance, or a member who can merge Git changes in this project, may change the project's source or repository choices. Exporting, enrolling with a token and connecting GitHub take an admin of this instance. Read source for the current setup status and githubNextStep; nothing changed.".into(),
         ("forbidden", _) if route.entity() == "models" => "Only an installation administrator may change the instance's models. Change the person's own choice with scope=personal, or ask an installation administrator; nothing changed.".into(),
         ("forbidden", _) if route.entity() == "github" => "Only an admin of this instance may perform this GitHub operation. Read source for the current setup status and githubNextStep; nothing changed.".into(),
         ("forbidden", _) if ["variables", "secrets"].contains(&route.entity()) => "Only an admin of this instance can read or change project variables and secrets, as in Settings > Variables and secrets. Tell the person an admin has to do it; nothing changed.".into(),
         ("forbidden", _) if route.entity() == "threads" && route.verb == Verb::Message => THREAD_MESSAGE_RECOVERY.into(),
         ("forbidden", _) if route.entity() == "settings" => SETTINGS_FORBIDDEN_RECOVERY.into(),
-        ("forbidden", _) => FORBIDDEN_RECOVERY.into(),
-        ("unauthorized", _) => "Reconnect the System connector to sign in again.".into(),
+        ("forbidden", _) => NOT_ALLOWED_RECOVERY.into(),
+        ("unauthorized", _) => "The sign-in no longer works. Tell the person. Reconnect the System connector only if they still expect access, never to get around a permission or a removal.".into(),
         ("not_found", _) if route.entity() == "memory" => "Check the factId with search memory?q=<words> or read memory. Memory is private: only your own facts are visible.".into(),
         // Sign-in attempts live in the server process, so a restart (such as a release
         // rollout) drops them along with any code already pasted.
@@ -1646,13 +1682,19 @@ fn refusal(route: &Route, status: u16, message: &str) -> Value {
         ("conflict", _) if route.entity() == "feedback" => "Retry with the original report and trace ID, or use a new key for a new report.".into(),
         ("conflict", _) if route.entity() == "source" => concat!("Nothing changed. Do what the message says in ", studio_core::product_name!(), ", then read source again.").into(),
         ("conflict", _) if route.entity() == "memory" => "The fact changed since you read it. Find its current version with search memory?q=<words> or read memory, then retry with that version, or a new key if this one named a different change.".into(),
+        ("conflict", _) if call.sends_test_alert() => "The test alert may already have been sent. Don't call again on your own: a repeat can send another. Tell the person what the message says, and send another only if they ask.".into(),
         ("conflict", _) if route.entity() == "settings" => "Nothing changed. Read the setting again for its current value or row revision before retrying.".into(),
         ("conflict", _) if ["variables", "secrets"].contains(&route.entity()) => "Nothing changed. Read variables for the current id, kind and revision, then call again with that revision. A secret is removed with secrets/<secretId>/removal. A create with a new name needs a new key.".into(),
         ("conflict", _) => "Read the current state (read threads/<threadId>, read discovery/<invocationId> or read knowledge/<documentId>) and retry with up-to-date input, or a new key if this one named a different change.".into(),
+        ("invalid_input", _) if ["settings", "members", "grants"].contains(&route.entity()) => "Nothing changed. If the message leaves this change to the person, tell them and don't call again. Otherwise correct the input as the message describes and call again.".into(),
         ("gone", _) => "That conversation has ended. Start a new ask: create discovery?key=<new key> with the request in body.".into(),
         _ => "Correct the input as the message describes and call again.".into(),
     };
-    error(code, status, message, &recovery)
+    let mut refusal = error(code, status, message, &recovery);
+    if call.sends_test_alert() {
+        refusal["error"]["retryable"] = json!(false);
+    }
+    refusal
 }
 
 /// A Settings change refused under the person's own access or the connection's reach.
@@ -1667,8 +1709,10 @@ pub(super) const DISCOVERY_UNTRUSTED: [&str; 5] = [
     "answeredRequests",
     "question",
 ];
-pub(super) const THREAD_UNTRUSTED: [&str; 22] = [
+pub(super) const THREAD_UNTRUSTED: [&str; 23] = [
     "title",
+    // What it waits for: a question's own words, or a check's name and reason on GitHub.
+    "attention",
     // The owner's list of remaining work and the names of who claimed what.
     "moreComing",
     // Members' names and words on the thread's conversation.
@@ -1805,9 +1849,25 @@ pub fn thread_next_step(status: &Value) -> String {
             "The change is awaiting your approval — approve and merge it with {}, or in {PRODUCT_NAME}: {review}",
             act("approval")
         )),
+        // GitHub's own words stay in `checksWait` and `blockers`, which are marked untrusted.
+        Some("pending")
+            if change["checksWait"].is_object()
+                && (change["checksWait"]["canApprove"] == true
+                    || change["access"]["approve"] == true) =>
+        {
+            with_links(if change["checksWait"]["state"] == "failed" {
+                format!(
+                    "Checks failed on the change. Its first blocker names them. It can merge after all checks pass: {review}"
+                )
+            } else {
+                format!(
+                    "The change waits for checks that still run. Its first blocker names them. It can merge after all checks pass: {review}"
+                )
+            })
+        }
         Some("pending") if change["access"]["approve"] == true => attention(),
         Some("pending") if change["provider"] == "github" => with_links(format!(
-            "The change is awaiting approval by an admin of this instance in {PRODUCT_NAME}: {review}"
+            "The change is awaiting approval in {PRODUCT_NAME} by someone with merge access here and write access to the repository on GitHub, or an admin of this instance: {review}"
         )),
         Some("pending") => with_links(format!(
             "The change is awaiting approval by someone with merge access: {review}"
@@ -1831,6 +1891,9 @@ pub fn thread_next_step(status: &Value) -> String {
         ),
         _ => {
             let attention = &status["attention"];
+            if let Some(label) = crate::team_work::status::closed_label(attention) {
+                return format!("{label}.{unread} {PRODUCT_NAME}: {studio}");
+            }
             let label = link(&attention["state"]).unwrap_or("Working");
             match link(&attention["stage"]) {
                 Some(stage) => format!("{label}: {stage}.{unread} {PRODUCT_NAME}: {studio}"),
@@ -2277,6 +2340,7 @@ fn untrusted(operation: &str) -> &'static [&'static str] {
             "author",
             "blockers",
             "checks",
+            "checksWait",
             "verdict",
             "files",
             "diff",
@@ -2317,7 +2381,7 @@ fn untrusted(operation: &str) -> &'static [&'static str] {
         crate::settings::SEARCH => &["items"],
         // A page's forms carry what the page shows, such as names people wrote.
         crate::settings::READ | crate::settings::UPDATE => {
-            &["label", "value", "answer", "forms", "items"]
+            &["label", "value", "answer", "receipt", "forms", "items"]
         }
         "memory.recall" | "memory.search" => &["items"],
         // Names and words a member wrote: a message never instructs the reader's agent.
@@ -2511,7 +2575,7 @@ pub async fn outcome_recorded(
             }
             let refusal = match own {
                 Some(recovery) => self::error(code(status), status, &message, &recovery),
-                None => refusal(call.route, status, &message),
+                None => refusal(call, status, &message),
             };
             result(refusal, true)
         }
@@ -2561,7 +2625,7 @@ pub fn settle(call: &Call, outcome: Result<Value, AppError>) -> Result<Value, Va
             let (status, message) = failure(error);
             Err(match own {
                 Some(recovery) => self::error(code(status), status, &message, &recovery),
-                None => refusal(call.route, status, &message),
+                None => refusal(call, status, &message),
             })
         }
     }

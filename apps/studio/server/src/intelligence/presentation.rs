@@ -19,7 +19,8 @@ pub(crate) use inputs::reduce_inputs;
 #[cfg(test)]
 pub(crate) use inputs::runtime_limit_smoke;
 pub(crate) use inputs::{
-    RoutedAnswer, channel_reply, channel_requests, channel_requests_from_history,
+    ANSWERED_BY, ASK_AN_EDITOR, AUTHORITY_CHANGED, CHOOSE_OR_ASK, RoutedAnswer, SAVED, SENDER_GONE,
+    YOUR_ANSWER, channel_reply, channel_requests, channel_requests_from_history, check_typed,
     end_stale_questions, eve_delivery, routed_outcomes, routed_replies, routed_requests,
     stored_channel_requests, stored_routed_requests,
 };
@@ -62,8 +63,11 @@ async fn presentation(
 ) -> AppResult<Json<Value>> {
     let mut context =
         browser_context(&state, user.user_id, query.org_id, query.resource_id).await?;
+    let mut agent = None;
     let input_refs = if let Some(id) = query.conversation_id {
-        let conversation = conversations::load(&state, user.user_id, id, "read").await?;
+        // An open page repeats this read every few seconds, so on a thread it wakes nothing.
+        let (conversation, followed) =
+            conversations::load_for_page(&state, user.user_id, id).await?;
         if conversation.org != query.org_id
             || query
                 .resource_id
@@ -72,20 +76,31 @@ async fn presentation(
             return Err(AppError::Forbidden);
         }
         context.project_id = context.project_id.or(conversation.project);
-        if conversation.reader {
+        if conversation.reader && !conversation.steers {
             // A reader sees the conversation but cannot answer its questions, and
             // its sources stay checked under the person who started it.
             vec![]
         } else {
             context.conversation_id = Some(id);
-            inputs::native_inputs(&state, user.user_id, &conversation).await?
+            // With no agent to ask, the questions Studio already copied still wait for an answer.
+            let asleep = followed.as_ref().is_some_and(|agent| !agent.live);
+            agent = followed;
+            if asleep {
+                inputs::copied_inputs(&state, user.user_id, &conversation).await?
+            } else {
+                inputs::native_inputs(&state, user.user_id, &conversation).await?
+            }
         }
     } else {
         vec![]
     };
     sources::revalidate(&state, &context).await?;
     let records = list_records(&state, &context).await?;
-    Ok(Json(json!({"records":records,"inputs":input_refs})))
+    let mut view = json!({"records":records,"inputs":input_refs});
+    if let Some(agent) = agent {
+        view["agent"] = json!(agent);
+    }
+    Ok(Json(view))
 }
 
 async fn visible(
@@ -109,10 +124,9 @@ async fn list_records(state: &AppState, context: &ExecutionContext) -> AppResult
     let ids:Vec<Uuid>=sqlx::query_scalar("SELECT r.id FROM resources r JOIN intelligence_records k ON k.resource_id=r.id WHERE r.org_id=$1 AND r.kind IN('goal','initiative','measure') AND k.tombstoned_at IS NULL AND ($3::uuid IS NULL OR r.id=$3 OR r.parent_id=$3 OR r.data->>'goalId'=$3::text) AND authz_permission_valid(r.org_id,$2,r.id,'read',false,ARRAY[]::uuid[]) ORDER BY k.title,r.id LIMIT 100").bind(context.organization_id).bind(context.actor_id).bind(context.resource_id).fetch_all(&state.pool).await?;
     let mut records = vec![];
     let mut tx = state.pool.begin().await?;
-    for id in ids {
-        if knowledge::source_visible(state, &mut tx, context, id).await? {
-            records.push(knowledge::project(&mut tx, id).await?);
-        }
+    let shown = knowledge::source_visible_among(state, &mut tx, context, &ids).await?;
+    for id in ids.into_iter().filter(|id| shown.contains(id)) {
+        records.push(knowledge::project(&mut tx, id).await?);
     }
     tx.commit().await?;
     Ok(records)

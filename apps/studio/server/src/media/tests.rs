@@ -438,7 +438,23 @@ async fn postgres_media_lives_while_attached_and_is_served_to_target_readers() -
             .bind(vec![stale.id, lonely.id]).execute(&pool).await?;
         let late = finish(&state, stale.id, owner, shot.clone()).await;
         assert!(matches!(&late, Err(AppError::Invalid(message)) if message.contains("expired")), "{late:?}");
-        assert_eq!(sweep(&state).await?, sweep::Swept { expired: 2, purged: 2, links: 0 });
+        // The sweeper waits for the organization before it holds an item, so a guarded change
+        // that already has the organization can still lock those items.
+        let mut change = pool.begin().await?;
+        sqlx::query("SELECT 1 FROM organizations WHERE id=$1 FOR UPDATE").bind(org).execute(&mut *change).await?;
+        let sweeping = tokio::spawn({ let state = state.clone(); async move { sweep(&state).await } });
+        let mut waits = false;
+        for _ in 0..100 {
+            waits = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0)").fetch_one(&pool).await?;
+            if waits { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(waits, "the sweeper waits for the organization");
+        let free: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM media WHERE id=ANY($1) FOR UPDATE SKIP LOCKED")
+            .bind(vec![stale.id, lonely.id]).fetch_all(&mut *change).await?;
+        assert_eq!(free.len(), 2, "and holds none of its items meanwhile");
+        change.rollback().await?;
+        assert_eq!(sweeping.await??, sweep::Swept { expired: 2, purged: 2, links: 0 });
         assert!(attachments(&state, stale.id).await?.is_empty(), "an expired upload's attachments go with it");
         assert!(storage.read(lonely.object.as_ref().unwrap()).await.is_err());
         assert_eq!(item_state(&pool, lonely.id).await, "deleted");
@@ -628,17 +644,21 @@ async fn postgres_composer_media_attach_with_their_message_and_reach_the_agent_a
         let pending = attach_to_message(&state, &mut *pool.acquire().await?, owner, thread_id, &[item.id]).await;
         assert!(matches!(&pending, Err(AppError::Invalid(m)) if m.contains("still uploading")), "{pending:?}");
         let item = finish(&state, item.id, owner, shot).await?;
-        assert!(thread_media(&state, thread_id).await?.is_empty(), "nothing shows before the message");
+        assert!(thread_media(&state, owner, org, thread_id).await?.is_empty(), "nothing shows before the message");
         let foreign = attach_to_message(&state, &mut *pool.acquire().await?, outsider, thread_id, &[item.id]).await;
         assert!(matches!(&foreign, Err(AppError::Invalid(m)) if m.contains("missing")), "{foreign:?}");
 
         // Storing the message attaches it to the thread, once, as a composer item.
+        sqlx::query("INSERT INTO workspace_threads(id,title,brief) VALUES($1,'Plans','Pick one')")
+            .bind(thread_id).execute(&pool).await?;
+        sqlx::query("INSERT INTO workspace_messages(id,thread_id,author_id,text,operation_id,provenance) VALUES($1,$2,$3,'Look','look',$4)")
+            .bind(Uuid::new_v4()).bind(thread_id).bind(owner).bind(json!({"mediaIds": [item.id]})).execute(&pool).await?;
         for _ in 0..2 {
             let mut tx = pool.begin().await?;
             attach_to_message(&state, &mut tx, owner, thread_id, &[item.id]).await?;
             tx.commit().await?;
         }
-        let listed = thread_media(&state, thread_id).await?;
+        let listed = thread_media(&state, owner, org, thread_id).await?;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["id"], json!(item.id));
         assert_eq!(listed[0]["source"], "composer");
@@ -679,3 +699,6 @@ mod delivery_db;
 
 #[path = "chief_layout_tests.rs"]
 mod chief_layout_db;
+
+#[path = "sent_tests.rs"]
+mod sent_db;

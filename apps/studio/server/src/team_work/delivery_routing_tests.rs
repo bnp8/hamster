@@ -125,7 +125,7 @@ async fn with_model(pool: PgPool, url: String) -> anyhow::Result<()> {
     let request =
         json!({"title": "Fix delivery routing", "message": "The bug is in gethamster/oss-system."});
     match project_routing::resolve(&state, &chief.context, &request).await? {
-        Resolution::Ready(_, context) => assert_eq!(context.project_id, Some(platform)),
+        Resolution::Ready { context, .. } => assert_eq!(context.project_id, Some(platform)),
         Resolution::Unsure { context, .. } => {
             panic!("the model required oss-sre only: {:?}", context.project_id)
         }
@@ -156,7 +156,7 @@ async fn without_model(pool: PgPool, url: String) -> anyhow::Result<()> {
         "The bug is in gethamster/oss-system.",
     );
     match project_routing::resolve(&state, &chief.context, &named).await? {
-        Resolution::Ready(_, context) => assert_eq!(context.project_id, Some(system)),
+        Resolution::Ready { context, .. } => assert_eq!(context.project_id, Some(system)),
         Resolution::Unsure { context, .. } => {
             panic!("System holds oss-system: {:?}", context.project_id)
         }
@@ -164,7 +164,7 @@ async fn without_model(pool: PgPool, url: String) -> anyhow::Result<()> {
     // A short name counts; both projects hold oss-sre, so the home project is kept.
     let shared = route("Tune the updater", "Change the oss-sre updater timer.");
     match project_routing::resolve(&state, &chief.context, &shared).await? {
-        Resolution::Ready(_, context) => assert_eq!(context.project_id, Some(platform)),
+        Resolution::Ready { context, .. } => assert_eq!(context.project_id, Some(platform)),
         Resolution::Unsure { context, .. } => {
             panic!("Platform holds oss-sre: {:?}", context.project_id)
         }
@@ -175,7 +175,9 @@ async fn without_model(pool: PgPool, url: String) -> anyhow::Result<()> {
         "Change oss-dashboard and gethamster/oss-system together.",
     );
     match project_routing::resolve(&state, &chief.context, &split).await? {
-        Resolution::Ready(_, context) => panic!("no project holds both: {:?}", context.project_id),
+        Resolution::Ready { context, .. } => {
+            panic!("no project holds both: {:?}", context.project_id)
+        }
         // Never a question: the home project is the best guess, and nothing starts there.
         Resolution::Unsure {
             context,
@@ -189,7 +191,7 @@ async fn without_model(pool: PgPool, url: String) -> anyhow::Result<()> {
     // A name that only continues a repository's name is not a mention of it.
     let unnamed = route("Polish the copy", "Reword the oss-system-docs banner.");
     match project_routing::resolve(&state, &chief.context, &unnamed).await? {
-        Resolution::Ready(_, context) => panic!("nothing was named: {:?}", context.project_id),
+        Resolution::Ready { context, .. } => panic!("nothing was named: {:?}", context.project_id),
         Resolution::Unsure { context, .. } => assert_eq!(context.project_id, Some(platform)),
     }
     Ok(())
@@ -228,7 +230,7 @@ async fn gate(pool: PgPool, url: String) -> anyhow::Result<()> {
                     let instruction = question["instructions"].as_str().unwrap_or_default();
                     let yes = match key.as_str() {
                         "elsewhere" => state.contains("local session"),
-                        "explicit" => false,
+                        "explicit" | "nothing_asked" => false,
                         "risky" => state.contains("deploy"),
                         r if r.starts_with('r') && r[1..].parse::<u32>().is_ok() => {
                             instruction.contains("in gethamster/oss-system?")
@@ -247,7 +249,7 @@ async fn gate(pool: PgPool, url: String) -> anyhow::Result<()> {
         std::env::set_var("STUDIO_VERTEX_BROKER_URL", broker);
         std::env::set_var("STUDIO_VERTEX_BROKER_AUTHORITY", "isolated-routing-fixture");
     }
-    let (state, chief, _platform, system) = fixture(&pool, url).await?;
+    let (state, chief, platform, system) = fixture(&pool, url).await?;
 
     let risky = json!({
         "title": "Fix invite codes refused after three claims",
@@ -324,14 +326,22 @@ async fn gate(pool: PgPool, url: String) -> anyhow::Result<()> {
         json!({"forwardedBy": "agent"}),
     )
     .await?;
-    let words = delivery_gate::member_words(&state, &chief.context).await;
+    // The older words are no go-ahead for the relayed turn: it holds without the model.
+    let heard = delivery_gate::said(&state, &chief.context).await;
+    assert!(heard.passed_on);
+    assert_eq!(heard.words, None);
+    let decided = gate_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let relayed = delegate(&state, &chief.context, &risky).await?;
+    assert_eq!(relayed["threadId"], receipt["threadId"], "{relayed}");
+    assert_eq!(relayed["delivery"]["reason"], "risky", "{relayed}");
     assert_eq!(
-        words.map(|(operation, _)| operation).as_deref(),
-        Some("typed-1")
+        gate_calls.load(std::sync::atomic::Ordering::SeqCst),
+        decided
     );
     // A newer message from the member decides again (one more model call), and stays held:
     // it names a risky area and asks for no build.
-    let decided = gate_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let text = "The deploy settings are wrong for the client IP.";
+    said("typed-2", text, Value::Null).await?;
     let newer = delegate(&state, &chief.context, &risky).await?;
     assert_eq!(newer["threadId"], receipt["threadId"], "{newer}");
     assert_eq!(newer["delivery"]["reason"], "risky", "{newer}");
@@ -364,6 +374,50 @@ async fn gate(pool: PgPool, url: String) -> anyhow::Result<()> {
         "{receipt}"
     );
     assert_eq!(receipt["project"]["id"], json!(system), "{receipt}");
+
+    // In a chat with no clear project, Chief is told to call again naming one. A project's name
+    // is enough for that, and wins over the project the code would choose.
+    let mut naming = chief.context.clone();
+    naming.conversation_id = Some(
+        conversations::ensure_isolated(
+            &state,
+            chief.context.actor_id,
+            chief.context.organization_id,
+            None,
+            Some(chief.grant.project_id),
+            "chief-named-project",
+        )
+        .await?,
+    );
+    sqlx::query("INSERT INTO backend_operations(org_id,resource_id,actor_id,operation_id,action,request_hash,request,state) VALUES($1,$2,$3,'unclear-0','agent_message','unclear-0',$4,'complete')")
+        .bind(naming.organization_id)
+        .bind(naming.conversation_id)
+        .bind(naming.actor_id)
+        .bind(json!({"chat": {"homeFallback": true}}))
+        .execute(&pool)
+        .await?;
+    let start = async |project: Option<&str>| {
+        let mut args = ask.clone();
+        if let Some(project) = project {
+            args["projectId"] = json!(project);
+        }
+        crate::intelligence::execute(&state, &naming, "team.delegate", args).await
+    };
+    match start(None).await {
+        Err(AppError::InvalidCode { code, .. }) => assert_eq!(code, "project_unclear"),
+        other => anyhow::bail!("the project is not clear: {other:?}"),
+    }
+    match start(Some("Finance")).await {
+        Err(AppError::Invalid(why)) => assert!(why.contains("organization_list"), "{why}"),
+        other => anyhow::bail!("no project has that name: {other:?}"),
+    }
+    let receipt = start(Some("platform")).await?;
+    let opened: Uuid = receipt["threadId"].as_str().unwrap().parse()?;
+    let home: Uuid = sqlx::query_scalar("SELECT project_id FROM resources WHERE id=$1")
+        .bind(opened)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(home, platform, "{receipt}");
     server.abort();
     Ok(())
 }

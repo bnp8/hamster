@@ -38,7 +38,7 @@ pub(super) async fn issue(
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// `call`, and once more after `pause` when it is unavailable. Any other answer, such as no
-/// funds, is returned at once.
+/// funds or ended billing, is returned at once.
 async fn retry_unavailable_once<T, F, Fut>(pause: std::time::Duration, call: F) -> AppResult<T>
 where
     F: Fn() -> Fut,
@@ -77,11 +77,17 @@ fn broker_origin(value: Option<&str>) -> Option<(String, bool)> {
     }
 }
 
+/// Studio's broker authority. A Vertex installation names it `STUDIO_VERTEX_BROKER_AUTHORITY`;
+/// any other hosted model provider, such as Bedrock, `STUDIO_MODEL_BROKER_AUTHORITY`.
+fn broker_authority(read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    read("STUDIO_VERTEX_BROKER_AUTHORITY").or_else(|| read("STUDIO_MODEL_BROKER_AUTHORITY"))
+}
+
 /// A request to the model broker with Studio's broker authority, over the platform CA
 /// (`STUDIO_VERTEX_BROKER_CA_FILE`), or plain to a loopback broker.
 pub(crate) fn broker(path: &str) -> AppResult<reqwest::RequestBuilder> {
     let authority =
-        studio_core::env::var("STUDIO_VERTEX_BROKER_AUTHORITY").map_err(|_| AppError::Forbidden)?;
+        broker_authority(|name| studio_core::env::var(name).ok()).ok_or(AppError::Forbidden)?;
     let (origin, plain) = broker_origin(
         studio_core::env::var("STUDIO_VERTEX_BROKER_URL")
             .ok()
@@ -115,24 +121,33 @@ async fn forward(path: &str, body: Option<&Value>) -> AppResult<Value> {
     } else {
         request
     };
-    let response = request.send().await.map_err(|_| {
-        AppError::Unavailable("Model credentials are temporarily unavailable.".into())
-    })?;
-    if response.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
-        return Err(AppError::Invalid(
+    answer(request).await
+}
+
+/// The broker's 403 for an instance whose billing has ended carries this as its `error`.
+const BILLING_ENDED: &str = "billing_ended";
+
+/// Sends `request` and reads the broker's answer. No funds and ended billing are the
+/// broker's word on this instance, so they are not a busy broker to try again.
+async fn answer(request: reqwest::RequestBuilder) -> AppResult<Value> {
+    let unavailable =
+        || AppError::Unavailable("Model credentials are temporarily unavailable.".into());
+    let response = request.send().await.map_err(|_| unavailable())?;
+    match response.status() {
+        reqwest::StatusCode::PAYMENT_REQUIRED => Err(AppError::Invalid(
             "Add funds to start another model session.".into(),
-        ));
+        )),
+        reqwest::StatusCode::FORBIDDEN => {
+            let body: Value = response.json().await.map_err(|_| unavailable())?;
+            if body["error"] == BILLING_ENDED {
+                return Err(ModelRefusal::InstallationBillingEnded.into());
+            }
+            Err(unavailable())
+        }
+        reqwest::StatusCode::NO_CONTENT => Ok(Value::Null),
+        status if status.is_success() => response.json().await.map_err(|_| unavailable()),
+        _ => Err(unavailable()),
     }
-    let response = response.error_for_status().map_err(|_| {
-        AppError::Unavailable("Model credentials are temporarily unavailable.".into())
-    })?;
-    if response.status() == reqwest::StatusCode::NO_CONTENT {
-        return Ok(Value::Null);
-    }
-    response
-        .json()
-        .await
-        .map_err(|_| AppError::Unavailable("Model credentials are temporarily unavailable.".into()))
 }
 
 pub(crate) fn usage(span: &Value) {
@@ -187,9 +202,27 @@ fn usage_report(span: &Value) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppError, broker_origin, retry_unavailable_once, usage_report};
+    use super::{
+        AppError, ModelRefusal, answer, broker_authority, broker_origin, retry_unavailable_once,
+        usage_report,
+    };
     use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Hosted AWS sets only the MODEL name; reading only the VERTEX one failed every decision.
+    #[test]
+    fn the_broker_authority_is_read_under_either_name() {
+        let (vertex, model) = (
+            "STUDIO_VERTEX_BROKER_AUTHORITY",
+            "STUDIO_MODEL_BROKER_AUTHORITY",
+        );
+        let read = |set: &[&str]| {
+            broker_authority(|name| set.contains(&name).then(|| format!("value of {name}")))
+        };
+        assert_eq!(read(&[model]), Some(format!("value of {model}")));
+        assert_eq!(read(&[vertex, model]), Some(format!("value of {vertex}")));
+        assert_eq!(read(&[]), None);
+    }
 
     #[tokio::test]
     async fn an_unavailable_broker_is_tried_once_more_and_other_refusals_are_not() {
@@ -221,6 +254,54 @@ mod tests {
         .await;
         assert!(matches!(unfunded, Err(AppError::Invalid(_))));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "no funds is final");
+    }
+
+    /// The broker refuses a session for an instance whose billing has ended. The caller reads
+    /// that, not a passing fault, and the broker is asked once. Any other 403 is as before.
+    #[tokio::test]
+    async fn ended_billing_is_named_and_not_tried_again() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        let ended = std::sync::Arc::new(AtomicU32::new(0));
+        let seen = ended.clone();
+        let app = Router::new()
+            .route(
+                "/ended",
+                post(move || async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error":"billing_ended"})),
+                    )
+                }),
+            )
+            .route(
+                "/other",
+                post(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error":"model_session_unavailable"})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ask = |path: &'static str| {
+            let request = client.post(format!("{origin}{path}"));
+            async move { answer(request).await }
+        };
+
+        let refused = retry_unavailable_once(std::time::Duration::ZERO, || ask("/ended")).await;
+        assert!(matches!(
+            refused,
+            Err(AppError::ModelRefusal(
+                ModelRefusal::InstallationBillingEnded
+            ))
+        ));
+        assert_eq!(ended.load(Ordering::SeqCst), 1, "ended billing is final");
+        assert!(matches!(ask("/other").await, Err(AppError::Unavailable(_))));
+        server.abort();
     }
 
     #[test]

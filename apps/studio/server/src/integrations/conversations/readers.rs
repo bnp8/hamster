@@ -75,8 +75,10 @@ pub(crate) enum Refusal {
     NotLinked,
     /// They are not a member of the Slack channel or group conversation.
     NotInChannel,
-    /// Slack did not confirm the channel's members (an error, or too many to list).
+    /// Slack did not confirm the channel's members (an error).
     ChannelUnverified,
+    /// The channel has more than [`MAX_CHANNEL_MEMBERS`], so its members are never listed.
+    ChannelTooLarge,
     /// The starter continued the conversation outside Slack.
     ContinuedOutsideSlack,
 }
@@ -90,7 +92,7 @@ impl Refusal {
             Self::ChatAppRemoved => "chat_app_removed",
             Self::NotLinked => "slack_not_linked",
             Self::NotInChannel => "not_in_slack_channel",
-            Self::ChannelUnverified => "slack_channel_unverified",
+            Self::ChannelUnverified | Self::ChannelTooLarge => "slack_channel_unverified",
             Self::ContinuedOutsideSlack => "continued_outside_slack",
         }
     }
@@ -113,7 +115,7 @@ impl Refusal {
             Self::NotInChannel => {
                 "They are not in the Slack channel or group conversation this conversation came from."
             }
-            Self::ChannelUnverified => {
+            Self::ChannelUnverified | Self::ChannelTooLarge => {
                 "Slack did not confirm the channel's members (the channel is too large or Slack did not answer), so Hamster keeps the conversation closed."
             }
             Self::ContinuedOutsideSlack => {
@@ -181,6 +183,34 @@ pub(crate) async fn steers(
     Ok(slack_thread(state, actor, org, id, MEMBERSHIP_FRESH)
         .await?
         .map(|_| ()))
+}
+
+/// Whether an answer to `actor` in the conversation `id` of `org` is certain to reach `actor`
+/// alone: they started it, nobody was added, and no message in it came from a Slack channel. A
+/// channel with one linked member has an audience of one too, so the audience cannot tell. With
+/// no conversation, or any doubt, `false`.
+pub(crate) async fn only_asker(
+    pool: &sqlx::PgPool,
+    actor: Uuid,
+    org: Uuid,
+    id: Option<Uuid>,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_conversations c \
+         WHERE c.id=$1 AND c.org_id=$2 AND c.creator_id=$3 AND c.thread_id IS NULL \
+           AND NOT EXISTS(SELECT 1 FROM agent_conversation_readers r WHERE r.conversation_id=c.id) \
+           AND NOT EXISTS(SELECT 1 FROM chat_ask_origins o WHERE o.agent_conversation_id=c.id) \
+           AND NOT EXISTS(SELECT 1 FROM chat_ask_audiences a WHERE a.org_id=c.org_id \
+             AND a.actor_id=c.creator_id AND a.creation_operation=c.creation_operation) \
+           AND NOT EXISTS(SELECT 1 FROM backend_operations o WHERE o.org_id=c.org_id \
+             AND o.resource_id=c.id AND o.action='agent_message' \
+             AND o.request->'chat'->>'place'<>'direct'))",
+    )
+    .bind(id)
+    .bind(org)
+    .bind(actor)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Whether `actor` takes part in someone else's shared Chief conversation `id` of `org` and
@@ -280,7 +310,7 @@ async fn slack_thread(
                     remember(key.clone(), member);
                     Some(member)
                 }
-                Ok(None) => None,
+                Ok(None) => return Ok(Err(Refusal::ChannelTooLarge)),
                 Err(error) => {
                     tracing::info!(%error, conversation = %id, "Slack channel members unknown; using the last answer if recent");
                     cached(&key, stale)
@@ -293,6 +323,14 @@ async fn slack_thread(
         Some(false) => Err(Refusal::NotInChannel),
         None => Err(Refusal::ChannelUnverified),
     })
+}
+
+/// A Slack membership event invalidates steering along with the channel's member list.
+pub(crate) fn invalidate_channel(channel: &str) {
+    MEMBERSHIP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(_, cached, _), _| cached != channel);
 }
 
 fn cached(key: &MembershipKey, within: Duration) -> Option<bool> {

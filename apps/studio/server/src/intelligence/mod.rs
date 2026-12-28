@@ -1,4 +1,5 @@
 //! Studio-owned intelligence records and the scoped native harness adapter.
+mod ancestry;
 pub mod broker;
 pub mod budgets;
 pub mod channels;
@@ -322,6 +323,8 @@ fn minion_authority_excludes_chief_operations() {
         "organization.update_project",
         "goals.list",
         "goals.get",
+        "incidents.list",
+        "incidents.get",
     ] {
         assert!(!minion_permits(denied, true), "{denied}");
     }
@@ -430,6 +433,9 @@ const RETRIED_READS: &[&str] = &[
     "memory.search",
     "guidance.list",
     "guidance.get",
+    // Records what a turn works with, in the one statement after its check: a refused try has
+    // recorded nothing.
+    "guidance.package",
     "people.list",
     "vocabulary.glossary",
     "vocabulary.terms",
@@ -440,6 +446,8 @@ const RETRIED_READS: &[&str] = &[
     "source.changes.list",
     "source.changes.get",
     "workspace.setup_help",
+    "incidents.list",
+    "incidents.get",
 ];
 
 /// `runtime`: the call is for one of [`system_identity::RUNTIME_CAPABILITIES`]
@@ -540,14 +548,17 @@ async fn native_context(
     context.initiating_actor_id = row.get("creator_id");
     context.external_grant_id = claims.external_grant_id;
     if participant {
-        // The session, its history and the Slack thread it answers in are the starter's (a
-        // Chief conversation is private to them) and the channel's, so a participant's turn
-        // reads only what the starter may read too, and the channel's audience below.
-        context.audience.push(context.initiating_actor_id);
-        context.audience.sort_unstable();
-        context.audience.dedup();
+        participant_audience(
+            state,
+            &mut context,
+            id,
+            row.get("creator_id"),
+            row.get("project_id"),
+        )
+        .await?;
+    } else {
+        chat_audience(state, &mut context, id).await?;
     }
-    chat_audience(state, &mut context, id).await?;
     // System has two agents, Chief and a thread's delivery agent, and neither starts child
     // sessions. A claim that names another agent or a parent session is refused.
     if claims.specialist.is_some()
@@ -634,6 +645,25 @@ async fn participant_turn(
         Ok(()) => Ok(true),
         Err(_) => Err(AppError::Forbidden),
     }
+}
+
+/// A shared Chief turn runs as its speaker and discloses results to the session
+/// owner and the channel. Questions and agent calls must agree on that audience.
+async fn participant_audience(
+    state: &AppState,
+    context: &mut ExecutionContext,
+    id: Uuid,
+    creator: Uuid,
+    project: Option<Uuid>,
+) -> AppResult<()> {
+    context.resource_id = project;
+    context.project_id = project;
+    context.initiating_actor_id = creator;
+    context.conversation_id = Some(id);
+    context.audience.push(creator);
+    context.audience.sort_unstable();
+    context.audience.dedup();
+    chat_audience(state, context, id).await
 }
 
 /// An ask started from a shared chat conversation reads only what everyone there may read
@@ -823,6 +853,8 @@ fn capability_catalog(previews: bool) -> Vec<String> {
         "signals.inspect",
         "signals.investigate",
         "signals.lookup_error",
+        "incidents.list",
+        "incidents.get",
         "goals.list",
         "goals.get",
         "organization.list",
@@ -1331,6 +1363,12 @@ pub async fn execute(
     if capability.starts_with("workspace.action.") {
         return Err(AppError::Forbidden);
     }
+    // A project named by its name is named: the guard asks for one, and routing takes its ID.
+    let args = if capability == "team.delegate" {
+        projects::with_project_id(state, context, args).await?
+    } else {
+        args
+    };
     guard_fallback_home_write(state, context, capability, &args).await?;
     if capability == "team.delegate" {
         return crate::team_work::delegate(state, context, &args).await;
@@ -1434,6 +1472,12 @@ pub async fn execute(
             })?;
             crate::integrations::inspect_signals(state, context, input.thread_id).await
         }
+        "incidents" => {
+            Box::pin(crate::telemetry::answer_incidents(
+                state, context, capability, args,
+            ))
+            .await
+        }
         "research" => research::execute(state, context, capability, args).await,
         "projects" => projects::execute(state, context, capability, args).await,
         "organization" => organization::execute(state, context, capability, args).await,
@@ -1513,13 +1557,13 @@ async fn guard_fallback_home_write(
         return Ok(());
     };
     use crate::integrations::conversations::host_context;
-    if (host_context::fallback_home_write_capability(capability)
+    if (host_context::fallback_home_write(capability, args)
         || matches!(capability, "team.message" | "team.retry"))
         && host_context::repeats_question(&state.pool, context.organization_id, conversation)
             .await?
     {
         return Err(AppError::Invalid(
-            "This turn only repeats the member's earlier question for the project they named. Answer it and start no work.".into(),
+            "Studio answers this message with the telemetry setup guide, so start no work. A later message that asks for the code change can start it.".into(),
         ));
     }
     if !host_context::fallback_home_guards_write(true, capability, args) {
@@ -1528,9 +1572,10 @@ async fn guard_fallback_home_write(
     if host_context::conversation_home_fallback(&state.pool, context.organization_id, conversation)
         .await?
     {
-        return Err(AppError::Invalid(
-            "This Slack thread has no clear project. If the request points to a project, call again naming it. If nothing points to one and several readable projects fit, ask one question in the thread: \"This would start work. <best guess> looks most likely (<short reason>).\" with at most three options worded \"Start in <project>\", best guess first. Then call again naming the chosen project.".into(),
-        ));
+        return Err(AppError::InvalidCode {
+            code: "project_unclear",
+            message: "This Slack thread has no clear project. If the request points to a project, call again naming it. If nothing points to one and several readable projects fit, ask one question in the thread: \"This would start work. <best guess> looks most likely (<short reason>).\" with at most three options worded \"Start in <project>\", best guess first. Then call again naming the chosen project.".into(),
+        });
     }
     Ok(())
 }

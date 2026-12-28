@@ -23,6 +23,7 @@ export interface ThreadMilestone {
   key: string;
   kind: MilestoneKind;
   stageLabel: string;
+  waitsForChecks?: boolean;
   title: string;
   meta: string;
   status: MilestoneStatus;
@@ -55,7 +56,6 @@ export function explicitMilestoneKind(value: unknown): MilestoneKind | null;
 export function isExcludedVisualArtifact(item: Partial<ThreadMedia> | null | undefined): boolean;
 export function classifyMediaMilestone(item: Partial<ThreadMedia> | null | undefined): 'proposed_ux' | 'as_built_ux' | null;
 export function classifyCommentMilestone(entry: Record<string, any> | null | undefined, mediaById?: Map<string, ThreadMedia>): MilestoneKind | null;
-export function shortDate(at: string | null | undefined, now?: Date): string;
 export function threadMilestones(thread: Partial<ThreadDetail> | null | undefined): ThreadMilestone[];
 export function summaryMilestones(milestones: ThreadMilestone[] | null | undefined, limit?: number): { visible: ThreadMilestone[]; overflow: ThreadMilestone[] };
 export function messageMilestone(message: { text?: string; mediaIds?: string[]; about?: { kind?: string }; milestone?: string | null } | null | undefined, thread?: Partial<ThreadDetail> | null): MessageMilestoneBadge | null;

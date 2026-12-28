@@ -77,7 +77,45 @@ fn effective_external_grant(state: &AppState, ctx: &ExecutionContext) -> AppResu
     }
 }
 
+/// The arguments of a call with a project's name in `projectId` replaced by that project's
+/// ID. Chief sees names everywhere and sends one where the ID belongs. Only a project this
+/// conversation may read is matched, and only when exactly one has the name.
+pub(super) async fn with_project_id(
+    state: &AppState,
+    ctx: &ExecutionContext,
+    mut args: Value,
+) -> AppResult<Value> {
+    let Some(given) = args.get("projectId").and_then(Value::as_str) else {
+        return Ok(args);
+    };
+    if Uuid::parse_str(given).is_ok() {
+        return Ok(args);
+    }
+    let allowed = AllowedProjects::load(state, ctx).await?;
+    let id = allowed.named(given)?;
+    args["projectId"] = json!(id);
+    Ok(args)
+}
+
 impl AllowedProjects {
+    /// The one readable project with this name or slug.
+    fn named(&self, name: &str) -> AppResult<Uuid> {
+        let name = name.trim();
+        let mut found = self
+            .allowed
+            .iter()
+            .filter(|p| p.name.eq_ignore_ascii_case(name) || p.slug.eq_ignore_ascii_case(name));
+        match (found.next(), found.next()) {
+            (Some(project), None) => Ok(project.id),
+            (None, _) => Err(AppError::Invalid(
+                "`projectId` is not a project ID, and no project this conversation can read has that name. Take the ID from organization_list, or leave `projectId` out.".into(),
+            )),
+            (Some(_), Some(_)) => Err(AppError::Invalid(
+                "Several projects have that name. Send the project's ID as `projectId`; organization_list gives it.".into(),
+            )),
+        }
+    }
+
     /// Computes the projects allowed for `ctx` under the unified audience rule:
     /// 1. Same organization and `archived_at IS NULL`.
     /// 2. Acting member has `read` on the project.
@@ -237,6 +275,24 @@ impl AllowedProjects {
         })
     }
 
+    /// Adds a project the caller has checked for the asker and everyone who reads the answer.
+    pub(crate) async fn admit(&mut self, pool: &sqlx::PgPool, project: Uuid) -> AppResult<bool> {
+        let found: Option<(String, String)> = sqlx::query_as(
+            "SELECT name, slug FROM projects WHERE id=$1 AND org_id=$2 AND archived_at IS NULL",
+        )
+        .bind(project)
+        .bind(self.org_id)
+        .fetch_optional(pool)
+        .await?;
+        self.allowed
+            .extend(found.map(|(name, slug)| AllowedProject {
+                id: project,
+                name,
+                slug,
+            }));
+        Ok(self.contains(project))
+    }
+
     pub(crate) fn home(&self) -> Option<Uuid> {
         self.home
     }
@@ -255,11 +311,29 @@ impl AllowedProjects {
         resource_ids: &[Uuid],
         permission: &str,
     ) -> AppResult<HashSet<Uuid>> {
-        let mut permitted: HashSet<Uuid> =
-            permitted_by_all_actors(pool, self.org_id, resource_ids, recipients, permission)
-                .await?
-                .into_iter()
-                .collect();
+        let mut conn = pool.acquire().await?;
+        self.filter_permitted_on(&mut conn, recipients, resource_ids, permission)
+            .await
+    }
+
+    /// [`filter_permitted`](Self::filter_permitted) over a connection the caller holds.
+    async fn filter_permitted_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        recipients: &[Uuid],
+        resource_ids: &[Uuid],
+        permission: &str,
+    ) -> AppResult<HashSet<Uuid>> {
+        let mut permitted: HashSet<Uuid> = permitted_by_all_actors(
+            &mut *conn,
+            self.org_id,
+            resource_ids,
+            recipients,
+            permission,
+        )
+        .await?
+        .into_iter()
+        .collect();
         if self.fallback {
             let non_home: Vec<Uuid> = permitted
                 .iter()
@@ -268,7 +342,7 @@ impl AllowedProjects {
                 .collect();
             if !non_home.is_empty() {
                 let org_wide: HashSet<Uuid> =
-                    permitted_by_all_active_members(pool, self.org_id, &non_home, permission)
+                    permitted_by_all_active_members(conn, self.org_id, &non_home, permission)
                         .await?
                         .into_iter()
                         .collect();
@@ -464,7 +538,7 @@ pub(crate) async fn permitted_by_all_active_members<'e>(
 /// repositories, and checks `git_read` across `allowed_projects × recipients` in a single
 /// set-based SQL query.
 pub(crate) async fn directory_for_conversation(
-    state: &AppState,
+    conn: &mut sqlx::PgConnection,
     org_id: Uuid,
     actor_id: Uuid,
     home_project_id: Option<Uuid>,
@@ -481,7 +555,7 @@ pub(crate) async fn directory_for_conversation(
          WHERE c.id = $1",
     )
     .bind(conversation_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *conn)
     .await?;
 
     let (audience, flags) = match chat_row {
@@ -489,20 +563,17 @@ pub(crate) async fn directory_for_conversation(
         None => (Vec::new(), ChatAudienceFlags::default()),
     };
 
-    let allowed = {
-        let mut conn = state.pool.acquire().await?;
-        AllowedProjects::load_inner(
-            &mut conn,
-            org_id,
-            actor_id,
-            home_project_id,
-            Some(conversation_id),
-            external_grant_id,
-            &audience,
-            flags,
-        )
-        .await?
-    };
+    let allowed = AllowedProjects::load_inner(
+        &mut *conn,
+        org_id,
+        actor_id,
+        home_project_id,
+        Some(conversation_id),
+        external_grant_id,
+        &audience,
+        flags,
+    )
+    .await?;
     if allowed.projects().is_empty() {
         return Ok(Vec::new());
     }
@@ -548,7 +619,7 @@ pub(crate) async fn directory_for_conversation(
     .bind(&project_ids)
     .bind(org_id)
     .bind(&tenant)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *conn)
     .await?;
 
     let recipients: Vec<Uuid> = std::iter::once(actor_id)
@@ -565,7 +636,7 @@ pub(crate) async fn directory_for_conversation(
         .collect();
 
     let git_readable = allowed
-        .filter_permitted(&state.pool, &recipients, &access_project_ids, "git_read")
+        .filter_permitted_on(conn, &recipients, &access_project_ids, "git_read")
         .await?;
 
     let mut repos_by_project: HashMap<Uuid, Vec<String>> = HashMap::new();
@@ -611,9 +682,22 @@ struct SearchInput {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReadInput {
-    project_id: Uuid,
+    /// Omitted for a knowledge document, it is looked for in every allowed project.
+    #[serde(default)]
+    project_id: Option<Uuid>,
     kind: String,
-    id: Uuid,
+    #[serde(default)]
+    id: Option<Uuid>,
+    /// A knowledge document's path, in place of its id.
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// The one knowledge document a read names.
+#[derive(Clone, Copy)]
+pub(super) enum DocumentKey<'a> {
+    Id(Uuid),
+    Path(&'a str),
 }
 
 pub(super) async fn execute(
@@ -649,10 +733,19 @@ pub(crate) async fn search_with_storage(
     })?;
     let query = input.query.trim();
     let since = input.since.as_deref().map(parse_since).transpose()?;
-    if (query.is_empty() && since.is_none()) || query.len() > MAX_QUERY_LEN {
-        return Err(AppError::Invalid(format!(
-            "Provide a search query between 1 and {MAX_QUERY_LEN} characters, or since to list recent threads and changes."
-        )));
+    if query.is_empty() && since.is_none() {
+        return Err(AppError::InvalidCode {
+            code: "search_query_missing",
+            message: "Nothing was searched: this call has no `query`. The same call fails again. Send `query` with the topic words first, for example {\"query\":\"slack notifications\"}, then any filters. To list recent threads and changes without words, send `since` with a date.".into(),
+        });
+    }
+    if query.len() > MAX_QUERY_LEN {
+        return Err(AppError::InvalidCode {
+            code: "search_query_too_long",
+            message: format!(
+                "Nothing was searched: `query` is longer than {MAX_QUERY_LEN} characters. Send only the topic words."
+            ),
+        });
     }
     if input
         .standing
@@ -701,12 +794,30 @@ pub(crate) async fn search_with_storage(
         None => allowed.projects().to_vec(),
     };
     let searched = target_projects.len();
+    // The same words whether a project does not exist or may not be read, so the answer tells
+    // nobody which. Without them an empty list read as "this project has nothing".
+    let not_searched: BTreeSet<Uuid> = input
+        .project_ids
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|id| !allowed.contains(*id))
+        .collect();
+    let with_not_searched = |mut found: Value| {
+        if !not_searched.is_empty() {
+            found["notSearched"] = json!({
+                "projectIds": not_searched,
+                "note": "No project was found with these IDs, or this conversation cannot read it. Take project IDs from the host context, or leave projectIds out to search every project.",
+            });
+        }
+        found
+    };
     if target_projects.is_empty() {
-        return Ok(json!({
+        return Ok(with_not_searched(json!({
             "results": [],
             "searched": 0,
             "truncated": false,
-        }));
+        })));
     }
 
     let project_map: HashMap<Uuid, &AllowedProject> =
@@ -847,11 +958,11 @@ pub(crate) async fn search_with_storage(
 
     // Deliberately omit any top-level `projects` list: `sources::capture` would record every
     // listed project as a cited source even when it had no hits.
-    Ok(json!({
+    Ok(with_not_searched(json!({
         "results": results,
         "searched": searched,
         "truncated": truncated,
-    }))
+    })))
 }
 
 type ProjectHitEntry = (Uuid, String, ProjectKnowledgeHit);
@@ -968,32 +1079,40 @@ pub(crate) async fn read_with_storage(
     storage: &Storage,
 ) -> AppResult<Value> {
     let input: ReadInput = serde_json::from_value(args).map_err(|_| {
-        AppError::Invalid("Provide projectId, kind (knowledge or thread), and id.".into())
+        AppError::Invalid(
+            "Provide projectId, kind (knowledge or thread), and id. For knowledge, path may replace id, and projectId may be omitted to look in every project this conversation can read."
+                .into(),
+        )
     })?;
     let allowed = AllowedProjects::load(state, ctx).await?;
-    // No-oracle rule: disallowed projectId returns the exact same `NotFound` as a nonexistent id.
-    let proj = allowed.get(input.project_id).ok_or(AppError::NotFound)?;
+    if input.kind == "knowledge" {
+        let key = match (input.id, input.path.as_deref()) {
+            (Some(id), None) => DocumentKey::Id(id),
+            (None, Some(path)) => DocumentKey::Path(path),
+            _ => {
+                return Err(AppError::Invalid(
+                    "Provide exactly one of id or path.".into(),
+                ));
+            }
+        };
+        return match input.project_id {
+            // No-oracle rule: a disallowed projectId returns the exact same `NotFound` as a
+            // nonexistent id.
+            Some(project) => {
+                let proj = allowed.get(project).ok_or(AppError::NotFound)?;
+                read_document(state, ctx, &allowed, proj, key, storage).await
+            }
+            None => find_document(state, ctx, &allowed, key, storage, PROJECT_SEARCH_TIMEOUT).await,
+        };
+    }
+    let (Some(project), Some(id)) = (input.project_id, input.id) else {
+        return Err(AppError::Invalid("Provide projectId and id.".into()));
+    };
+    let proj = allowed.get(project).ok_or(AppError::NotFound)?;
     let proj_state = allowed.state_for(state, proj.id)?;
     let proj_ctx = allowed.context_for(ctx, proj.id)?;
 
     match input.kind.as_str() {
-        "knowledge" => {
-            let mut doc = crate::knowledge_files::get_project_document_native_with_storage(
-                &proj_state,
-                &proj_ctx,
-                proj.id,
-                input.id,
-                storage,
-            )
-            .await
-            .map_err(|err| match err {
-                AppError::Forbidden => AppError::NotFound,
-                other => other,
-            })?;
-            doc["project"] = json!({ "id": proj.id, "name": proj.name });
-            doc["label"] = json!(format!("[{}]", proj.name));
-            Ok(doc)
-        }
         "thread" => {
             // Verify the thread belongs to the requested project in this organization before
             // projecting it (web requests have no `within_project` authz fence).
@@ -1003,7 +1122,7 @@ pub(crate) async fn read_with_storage(
                     WHERE id = $1 AND org_id = $2 AND project_id = $3 AND kind = 'thread' \
                  )",
             )
-            .bind(input.id)
+            .bind(id)
             .bind(ctx.organization_id)
             .bind(proj.id)
             .fetch_one(&state.pool)
@@ -1011,7 +1130,7 @@ pub(crate) async fn read_with_storage(
             if !in_project {
                 return Err(AppError::NotFound);
             }
-            let mut thread = workspace::projected_thread(&proj_state, &proj_ctx, input.id)
+            let mut thread = workspace::projected_thread(&proj_state, &proj_ctx, id)
                 .await
                 .map_err(|err| match err {
                     AppError::Forbidden => AppError::NotFound,
@@ -1025,6 +1144,122 @@ pub(crate) async fn read_with_storage(
             "Kind must be knowledge or thread.".into(),
         )),
     }
+}
+
+/// One knowledge document of an allowed project, under that project's own state and context.
+/// A document the readers may not see answers like one that does not exist.
+async fn read_document(
+    state: &AppState,
+    ctx: &ExecutionContext,
+    allowed: &AllowedProjects,
+    proj: &AllowedProject,
+    key: DocumentKey<'_>,
+    storage: &Storage,
+) -> AppResult<Value> {
+    let proj_state = allowed.state_for(state, proj.id)?;
+    let proj_ctx = allowed.context_for(ctx, proj.id)?;
+    let args = match key {
+        DocumentKey::Id(id) => json!({ "id": id }),
+        DocumentKey::Path(path) => json!({ "path": path }),
+    };
+    let mut doc = crate::knowledge_files::get_project_document_native_with_storage(
+        &proj_state,
+        &proj_ctx,
+        proj.id,
+        &args,
+        storage,
+    )
+    .await
+    .map_err(|err| match err {
+        AppError::Forbidden => AppError::NotFound,
+        other => other,
+    })?;
+    doc["project"] = json!({ "id": proj.id, "name": proj.name });
+    doc["label"] = json!(format!("[{}]", proj.name));
+    if let Some(id) = doc["document"]["id"].as_str() {
+        doc["studioUrl"] = json!(crate::system_mcp::links::document(
+            state.config.origin(),
+            proj.id,
+            id
+        ));
+    }
+    Ok(doc)
+}
+
+/// The document in whichever allowed project holds it. A path can be in several: the home
+/// project's document is then the one meant, else the first project by name answers and
+/// `otherMatches` names the rest, so a reader never takes one for the only one. Each project
+/// has `per_project_timeout`. One that cannot be read right now is an error only when no other
+/// project has the document.
+pub(super) async fn find_document(
+    state: &AppState,
+    ctx: &ExecutionContext,
+    allowed: &AllowedProjects,
+    key: DocumentKey<'_>,
+    storage: &Storage,
+    per_project_timeout: Duration,
+) -> AppResult<Value> {
+    // Boxed so the stream's type names no borrowed closure, which would not be `Send`.
+    let reads: Vec<futures::future::BoxFuture<'_, (usize, AppResult<Value>)>> = allowed
+        .projects()
+        .iter()
+        .enumerate()
+        .map(|(position, proj)| {
+            Box::pin(async move {
+                let read = read_document(state, ctx, allowed, proj, key, storage);
+                let outcome = tokio::time::timeout(per_project_timeout, read)
+                    .await
+                    .unwrap_or_else(|_| {
+                        tracing::warn!(
+                            project = %proj.id,
+                            timeout_ms = per_project_timeout.as_millis() as u64,
+                            "projects.read project timed out"
+                        );
+                        Err(AppError::Unavailable(format!(
+                            "The knowledge of the project {} did not answer in time. Try again.",
+                            proj.name
+                        )))
+                    });
+                (position, outcome)
+            }) as futures::future::BoxFuture<'_, (usize, AppResult<Value>)>
+        })
+        .collect();
+    let mut reads = futures::stream::iter(reads).buffer_unordered(KNOWLEDGE_SEARCH_CONCURRENCY);
+    let mut found: Vec<(usize, Value)> = Vec::new();
+    let mut failed = None;
+    while let Some((position, outcome)) = reads.next().await {
+        match outcome {
+            Ok(document) => {
+                let settled = matches!(key, DocumentKey::Id(_))
+                    || allowed.projects().get(position).map(|proj| proj.id) == allowed.home();
+                if settled {
+                    return Ok(document);
+                }
+                found.push((position, document));
+            }
+            Err(AppError::NotFound) => {}
+            Err(error) => failed = failed.or(Some(error)),
+        }
+    }
+    found.sort_by_key(|(position, _)| *position);
+    let mut found = found.into_iter().map(|(_, document)| document);
+    let Some(mut document) = found.next() else {
+        return Err(failed.unwrap_or(AppError::NotFound));
+    };
+    let others: Vec<Value> = found
+        .map(|other| {
+            json!({
+                "id": other["document"]["id"],
+                "path": other["document"]["path"],
+                "project": other["project"],
+                "studioUrl": other["studioUrl"],
+            })
+        })
+        .collect();
+    if !others.is_empty() {
+        document["otherMatches"] = json!(others);
+    }
+    Ok(document)
 }
 
 /// How far ahead of UTC the earliest time zone runs (UTC+14), so a calendar day starts there first.
@@ -1074,6 +1309,32 @@ mod tests {
             rank,
             revision: Uuid::nil(),
         }
+    }
+
+    #[test]
+    fn a_project_name_stands_for_its_id_only_when_one_readable_project_has_it() {
+        let project = |name: &str, slug: &str| AllowedProject {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            slug: slug.into(),
+        };
+        let allowed = AllowedProjects {
+            org_id: Uuid::new_v4(),
+            home: None,
+            grant_id: None,
+            fallback: false,
+            allowed: vec![
+                project("Platform", "platform"),
+                project("System", "system"),
+                project("Docs", "docs"),
+                project("docs", "docs-2"),
+            ],
+        };
+        assert_eq!(allowed.named(" platform ").unwrap(), allowed.allowed[0].id);
+        assert_eq!(allowed.named("System").unwrap(), allowed.allowed[1].id);
+        assert!(allowed.named("Docs").is_err());
+        let hidden = allowed.named("Finance").unwrap_err().to_string();
+        assert!(hidden.contains("organization_list"), "{hidden}");
     }
 
     #[test]

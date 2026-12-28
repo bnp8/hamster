@@ -131,6 +131,23 @@ fn delivery_has_no_walkthrough_or_preview_step() {
 }
 
 #[test]
+fn a_blocked_question_is_about_the_work_and_asks_nothing_the_thread_has() {
+    // Foundry, 17 December 2026, thread 76462f95: started from a Slack conversation, the
+    // session asked its owner which "original Slack conversation" to use, with a sandbox file
+    // path in the background shown to him.
+    let guide = flat("delivery/session.md");
+    for needle in [
+        "never a path in this sandbox, an id or a detail of it",
+        "System returns a question that names one for you to write again",
+        "Never ask for what the thread already has",
+        "the conversation it started from",
+        "make test data of your own",
+    ] {
+        assert!(guide.contains(needle), "{needle}");
+    }
+}
+
+#[test]
 fn delivery_never_asks_members_about_missing_platform_capabilities() {
     // Staging, 16 November 2026, thread 0373500b: asked to start a live preview, the minion
     // asked the member "can the platform start the preview for port 8000?" and the thread
@@ -172,6 +189,7 @@ fn chief_instructions_cover_workspace_setup_help_and_omit_stale_rules() {
         "send the guide's `answer` as your whole reply, word for word with its links and env lines; add nothing before or after it, and no steps, settings, explanations or offers of your own.",
         "Offer a thread only when the guide's `offerThread` is true;",
         "whether Signals is connected or receiving telemetry, call `workspace_setup_help` with topic `telemetry` each time (never answer from an earlier reply)",
+        "When the person named the repository their app runs from, also pass it as `repository`: its `owner/name`, or the name alone if that is all they gave. From a link, take only its `owner/name`, without `.git`. The name of an app is not the name of a repository; never guess one.",
         "tell the member right away to connect GitHub in Settings → Personal → Source",
         "awaits acceptance in Hamster",
     ] {
@@ -232,6 +250,15 @@ fn chief_comments_on_record_threads_and_messages_only_running_deliveries() {
     }
     let tools = source("src/capabilities.rs");
     assert!(tools.contains("\"comment_thread\",\n            \"threads.comment\","));
+    // Foundry, 27 December 2026: the tool promised "any thread", and four comments on threads
+    // of another project were not found.
+    assert!(!tools.contains("people on any thread"));
+    for needle in [
+        "or this conversation opened it in another project; any other thread is not found",
+        "Media on a thread in another project is not found here",
+    ] {
+        assert!(tools.contains(needle), "{needle}");
+    }
 }
 
 #[test]

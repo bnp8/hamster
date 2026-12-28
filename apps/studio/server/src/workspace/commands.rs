@@ -62,6 +62,10 @@ impl axum::response::IntoResponse for CommandFailure {
         let (status, mut body) = self.error.answer();
         if self.stored {
             body["stored"] = json!(true);
+            // The sender's page sends the same message again until the workspace takes it.
+            if crate::team_work::workspace::is_starting(&self.error) {
+                body["code"] = json!("workspace_starting");
+            }
         }
         (status, Json(body)).into_response()
     }
@@ -98,14 +102,14 @@ pub(crate) async fn execute_member(
 /// Retired Build requests may only read an already completed operation.
 /// This read-only check must precede both command reservation and upstream I/O.
 pub(crate) async fn require_recorded_build(
-    pool: &sqlx::PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     org: Uuid,
     actor: Uuid,
     thread: Uuid,
     operation: &str,
 ) -> AppResult<()> {
     let recorded = sqlx::query("SELECT result FROM commands WHERE org_id=$1 AND actor_id=$2 AND operation_id=$3 AND kind='external:build' AND request->>'threadId'=$4")
-        .bind(org).bind(actor).bind(operation).bind(thread.to_string()).fetch_optional(pool).await?;
+        .bind(org).bind(actor).bind(operation).bind(thread.to_string()).fetch_optional(db).await?;
     let Some(recorded) = recorded else {
         return Err(AppError::Invalid(
             "Start delivery from an accepted scope.".into(),
@@ -263,7 +267,7 @@ async fn execute_tracked(
         let request = command_request(id, &input, origin);
         let kind = command_kind(&input.action);
         if input.action == "build" {
-            require_recorded_build(&state.pool, org, actor, id, &input.operation_id).await?;
+            require_recorded_build(&mut *tx, org, actor, id, &input.operation_id).await?;
         }
         let receipt =
             claim_operation(&mut tx, org, actor, &input.operation_id, &kind, &request).await?;
@@ -369,7 +373,7 @@ async fn execute_tracked(
                     return Err(error);
                 }
             };
-            projection::record_backend_state(&state.pool, id, &patch).await?;
+            projection::record_backend_state(state, org, id, &patch).await?;
             let mut tx = state.pool.begin().await?;
             finish_operation(&mut tx, org, actor, &input.operation_id, &patch).await?;
             audit(
@@ -393,10 +397,12 @@ async fn execute_tracked(
             _ => mutate(state, &mut tx, actor, org, id, &input).await?,
         }
         if !matches!(input.action.as_str(), "pin" | "unpin") {
-            sqlx::query("UPDATE resources SET version=version+1,updated_at=now() WHERE id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            if moves_thread(state, &mut tx, org, id, &input).await? {
+                sqlx::query("UPDATE resources SET version=version+1,updated_at=now() WHERE id=$1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             audit(
                 &mut tx,
                 org,
@@ -493,6 +499,28 @@ fn permission(action: &str) -> AppResult<&'static str> {
         "release" => "release",
         _ => return Err(AppError::Invalid("This command is not supported.".into())),
     })
+}
+/// Whether a command moves the thread's version and time, which every reader of the thread
+/// sees. A discussion opened under a document or a discussion that some of them can't read
+/// doesn't: they would learn that something happened there.
+async fn moves_thread(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    org: Uuid,
+    thread: Uuid,
+    c: &Command,
+) -> AppResult<bool> {
+    if c.action != "create_discussion" || c.payload.get("parentId").is_none_or(Value::is_null) {
+        return Ok(true);
+    }
+    let parent = payload_id(&c.payload, "parentId")?;
+    if parent == thread {
+        return Ok(true);
+    }
+    state
+        .authz
+        .audience_is_subset_in_tx(tx, org, parent, thread)
+        .await
 }
 fn is_external(action: &str) -> bool {
     matches!(

@@ -76,16 +76,78 @@ pub async fn list_matching_page(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    // The read check's estimated cost can pass `jit_above_cost` when the viewer holds thousands
-    // of owner grants, and compiling it took 1.3 s of a 16 ms query (2026-12-04). No statement
-    // here runs long enough for JIT to pay off.
-    sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
     let mut result =
         list_thread_page_in_tx(state, &mut tx, actor, org, project, cursor, limit, words).await?;
     tx.commit().await?;
     // Git is asked after the read snapshot ends, and only about completed work with no change; every summary gains its `status`.
     crate::team_work::status::add_to_summaries(state, actor, &mut result.0).await;
     Ok(result)
+}
+
+/// The ids and titles of a project's threads the actor can read, up to [`MAX_PAGE`], newest first:
+/// the threads of [`list_thread_page`] without their summaries.
+pub(crate) async fn thread_titles(
+    state: &AppState,
+    actor: Uuid,
+    org: Uuid,
+    project: Uuid,
+) -> AppResult<Vec<(Uuid, String)>> {
+    let scope = match state.authz.read_query_scope() {
+        Ok(scope) => scope,
+        Err(AppError::Forbidden) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut tx = state.pool.begin().await?;
+    let page = page_in_tx(
+        &mut tx,
+        &scope,
+        actor,
+        Some(org),
+        Some(project),
+        None,
+        MAX_PAGE,
+        None,
+    )
+    .await?;
+    let ids: Vec<Uuid> = page.into_iter().map(|(id, _)| id).collect();
+    let titles = sqlx::query_as(
+        "SELECT t.id,t.title FROM workspace_threads t JOIN unnest($1::uuid[]) WITH ORDINALITY o(id,n) ON o.id=t.id ORDER BY o.n",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(titles)
+}
+
+/// The rows of [`PAGE_SQL`], up to `count`.
+#[allow(clippy::too_many_arguments)]
+async fn page_in_tx(
+    conn: &mut sqlx::PgConnection,
+    scope: &crate::authz::ReadQueryScope,
+    actor: Uuid,
+    org: Option<Uuid>,
+    project: Option<Uuid>,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    count: i64,
+    patterns: Option<&[String]>,
+) -> AppResult<Vec<(Uuid, DateTime<Utc>)>> {
+    Ok(sqlx::query_as(PAGE_SQL)
+        .bind(actor)
+        .bind(org)
+        .bind(project)
+        .bind(after.map(|(at, _)| at))
+        .bind(after.map(|(_, id)| id))
+        .bind(count)
+        .bind(scope.organization)
+        .bind(scope.project)
+        .bind(scope.resource)
+        .bind(&scope.source_ids)
+        .bind(&scope.source_versions)
+        .bind(crate::authz::RESOURCE_KINDS)
+        .bind(patterns)
+        .fetch_all(conn)
+        .await?)
 }
 
 /// One page of thread ids, newest first. Binds: $1 viewer, $2 organization, $3 project, $4 and
@@ -160,22 +222,17 @@ pub(super) async fn list_thread_page_in_tx(
     };
     // Apply the canonical policy predicate before the page limit, so hidden
     // resources cannot displace visible resources or disclose pagination state.
-    let mut page = sqlx::query_as::<_, (Uuid, DateTime<Utc>)>(PAGE_SQL)
-        .bind(actor)
-        .bind(org)
-        .bind(project)
-        .bind(after.map(|(at, _)| at))
-        .bind(after.map(|(_, id)| id))
-        .bind(limit + 1)
-        .bind(scope.organization)
-        .bind(scope.project)
-        .bind(scope.resource)
-        .bind(&scope.source_ids)
-        .bind(&scope.source_versions)
-        .bind(crate::authz::RESOURCE_KINDS)
-        .bind(&patterns)
-        .fetch_all(&mut *conn)
-        .await?;
+    let mut page = page_in_tx(
+        conn,
+        &scope,
+        actor,
+        org,
+        project,
+        after,
+        limit + 1,
+        patterns.as_deref(),
+    )
+    .await?;
     let next = (page.len() as i64 > limit)
         .then(|| {
             page.truncate(limit as usize);
