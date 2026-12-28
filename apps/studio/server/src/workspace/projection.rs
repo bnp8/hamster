@@ -349,6 +349,11 @@ async fn project_thread_inner(state: &AppState, actor: Uuid, id: Uuid) -> AppRes
             }));
             named.extend(discussion_rows.iter().map(|r| r.get::<Uuid, _>("id")));
             named.extend(sources.iter().flatten().flatten());
+            // So are the documents its conversation entries name (`thread_conversation::readers`).
+            let about = crate::thread_conversation::readers::documents(&conversation_entries);
+            if !about.is_empty() {
+                named.extend(about.iter().copied().chain(project_id));
+            }
             let readable = if named.is_empty() {
                 std::collections::HashSet::new()
             } else {
@@ -360,6 +365,12 @@ async fn project_thread_inner(state: &AppState, actor: Uuid, id: Uuid) -> AppRes
                 )
                 .await?
             };
+            let allowed = crate::thread_conversation::readers::settled(
+                &mut conn, &about, project_id, &readable,
+            )
+            .await;
+            let conversation_entries =
+                crate::thread_conversation::readers::keep(conversation_entries, &allowed);
             Ok::<_, AppError>((
                 pins,
                 members,
