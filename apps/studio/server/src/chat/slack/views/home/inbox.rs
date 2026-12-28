@@ -2,8 +2,8 @@
 //! request changes from a review's menu, and the View and Reply forms, so the member can read
 //! and answer an item without leaving Slack.
 use super::super::{
-    AppState, Fields, Form, Install, Member, Request, grant, id, input, modal, notice, plain,
-    receipt, word,
+    AppState, Fields, Form, Install, Member, Request, api, clicked_thread, grant, id, input, modal,
+    notice, plain, receipt, telemetry_setup::save_receipt, word,
 };
 use super::blocks::{ROW, escape};
 use super::model::age;
@@ -12,6 +12,7 @@ use crate::{
     agent_access::Grant,
     chat::worker,
     error::{AppError, AppResult},
+    source::changes::stale,
     system_mcp::links,
 };
 use chrono::{DateTime, Utc};
@@ -58,6 +59,32 @@ fn choice(raw: &Value) -> &str {
 pub(super) fn has_form(key: &str) -> bool {
     let forms = ["d:", "c:", "t:", "s:", "i:", "m:"];
     forms.iter().any(|kind| key.starts_with(kind))
+}
+
+/// Approve on a code-change row of the "What's waiting on me?" table, as the Home menu choice
+/// that opens the confirm form. Tables already in Slack carry the same values.
+pub(in crate::chat::slack) fn from_table(raw: &Value) -> Option<Value> {
+    use crate::chat::card_render::{
+        ASSISTANT_STATUS_ACTIONS_BLOCK_ID, ParsedStatusSelectAction, parse_status_select_value,
+    };
+    let action = &raw["actions"][0];
+    if action["block_id"] != ASSISTANT_STATUS_ACTIONS_BLOCK_ID || clicked_thread(raw).is_none() {
+        return None;
+    }
+    let value = match parse_status_select_value(choice(raw)) {
+        Some(ParsedStatusSelectAction::ApproveChange { value, .. }) => value,
+        None if action["action_id"] == crate::chat::slack::CHIEF_CARD_CHANGE_APPROVE_ACTION_ID => {
+            choice(raw).to_owned()
+        }
+        _ => return None,
+    };
+    let (project, rest) = value.split_once(':')?;
+    let (change, head) = rest.rsplit_once(':')?;
+    let mut click = raw.clone();
+    click["actions"][0] = json!({"action_id":ROW,
+        "selected_option":{"value":format!("approve:{head}:c:{change}")}});
+    click["view"] = json!({"private_metadata":json!({"project":project}).to_string()});
+    Some(click)
 }
 
 /// Whether a Home click opens a form instead of redrawing Home.
@@ -134,7 +161,14 @@ pub(super) async fn act(
 }
 
 /// The head is the one Home showed, even when `detail` has a newer one.
-fn review_form(project: Uuid, change: &str, head: &str, approve: bool, detail: &Value) -> Request {
+fn review_form(
+    project: Uuid,
+    change: &str,
+    head: &str,
+    approve: bool,
+    detail: &Value,
+    source: Option<(String, String)>,
+) -> Request {
     let base = word(&detail["baseSha"]).filter(|_| approve);
     Request::ReviewChange {
         project,
@@ -142,6 +176,7 @@ fn review_form(project: Uuid, change: &str, head: &str, approve: bool, detail: &
         head: head.to_owned(),
         base: base.map(str::to_owned),
         approve,
+        source,
     }
 }
 
@@ -252,6 +287,7 @@ pub(in crate::chat::slack::views) async fn review_submit(
     head: &str,
     base: Option<String>,
     approve: bool,
+    source: Option<(String, String)>,
 ) -> AppResult<bool> {
     let capability = if approve {
         "changes.approve"
@@ -259,19 +295,30 @@ pub(in crate::chat::slack::views) async fn review_submit(
         "changes.reject"
     };
     let args = review_args(change, head, base.as_deref(), event_id);
-    let result = worker::run(state, grant, capability, args).await;
+    let result = if source.is_some() && !worker::slack_member_proven(state, install, grant).await? {
+        Err(AppError::Forbidden)
+    } else {
+        worker::run(state, grant, capability, args).await
+    };
     let url = links::change(state.config.origin(), grant.project_id, change);
     let result = match result {
         Err(AppError::Conflict(_)) if approve => {
             let detail = crate::source::change_as_member(state, grant, change).await;
             named_refusal(result, head, base.as_deref(), &detail.unwrap_or_default())
         }
+        // The line under a table speaks only for the commit its window named.
+        Ok(now) if source.is_some() && now["headSha"] != head => Err(stale()),
         result => result,
     };
     let Some((said, done)) = review_outcome(&result, approve, &url) else {
         return result.map(|_| false);
     };
-    receipt(state, install, event_id, grant, user, &said, done).await?;
+    if let Some((channel, thread)) = source {
+        save_receipt(state, install, event_id, &said, &channel, &thread).await?;
+        api::post(&install.token, &channel, Some(&thread), &said).await?;
+    } else {
+        receipt(state, install, event_id, grant, user, &said, done).await?;
+    }
     super::cache::evict_project(install.id, grant.project_id);
     super::refresh::changed(state, grant.id).await;
     Ok(true)
@@ -411,6 +458,14 @@ pub(in crate::chat::slack::views) async fn form(
             continue;
         };
         let grant = grant(state, install.id, user, project, person.connection).await?;
+        // A table is for a full member, in their direct messages. Home asks neither.
+        let source = clicked_thread(raw);
+        if let Some((channel, _)) = &source
+            && !(crate::chat::slack::private_conversation(channel)
+                && worker::slack_member_proven(state, install, &grant).await?)
+        {
+            return Err(AppError::Forbidden);
+        }
         let detail =
             crate::source::change_for_actor(state, grant.actor_id, grant.org_id, project, change)
                 .await?;
@@ -419,7 +474,7 @@ pub(in crate::chat::slack::views) async fn form(
         let form = Form {
             user: user.to_owned(),
             connection: person.connection,
-            request: review_form(project, change, head, approve, &detail),
+            request: review_form(project, change, head, approve, &detail, source),
         };
         return review_modal(form, approve, title, &url);
     }
@@ -652,6 +707,7 @@ mod tests {
                 head: "abc".into(),
                 base: None,
                 approve: true,
+                source: None,
             },
         };
         let view = review_modal(review, true, "Greet <the> reviewer", "https://h/c/1").unwrap();
@@ -735,7 +791,7 @@ mod tests {
             let form = Form {
                 user: "U1".into(),
                 connection: Uuid::nil(),
-                request: review_form(Uuid::nil(), "github:1", "abc", approve, detail),
+                request: review_form(Uuid::nil(), "github:1", "abc", approve, detail, None),
             };
             let view = review_modal(form, approve, "T", "https://h/c/1").unwrap();
             serde_json::from_str(view["private_metadata"].as_str().unwrap()).unwrap()
@@ -832,6 +888,7 @@ mod tests {
                 head: "abc".into(),
                 base: None,
                 approve: false,
+                source: None,
             },
         };
         let view = review_modal(review, false, "Greet the reviewer", "https://h/c/1").unwrap();
