@@ -36,6 +36,9 @@ case "$(uname -s):$(uname -m)" in
   Darwin:arm64) PLATFORM=darwin-arm64; TARGET=local-darwin-arm64 ;;
   Linux:x86_64|Linux:amd64) PLATFORM=linux-amd64; TARGET=local-linux-x86_64 ;;
   Linux:aarch64|Linux:arm64) PLATFORM=linux-arm64; TARGET=local-linux-arm64 ;;
+  MINGW*:*|MSYS*:*|CYGWIN*:*)
+    echo "install: Windows is not supported; supported platforms are darwin-arm64 and linux-amd64" >&2
+    exit 1 ;;
   *)
     if [ "$(uname -s)" = Darwin ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
       echo "install: this terminal runs under Rosetta on an Apple silicon Mac; run the installer from a native arm64 terminal: curl -fsSL https://tryhamster.dev/install.sh | arch -arm64 sh (if you passed options, add -s -- and the same options after sh)" >&2
