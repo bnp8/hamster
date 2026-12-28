@@ -611,7 +611,8 @@ pub(crate) async fn private_linked_actors_verified_closed(
     Ok(linked_actors_from_people(people))
 }
 
-/// Whether everyone who reads `conversation` may read `document` and the thread it shows on.
+/// Whether everyone who reads `conversation` may read `documents` and the thread they show on,
+/// when they show on one.
 /// `user` is the other person of a direct message. Anyone who is not a linked member, and any
 /// conversation whose readers cannot be told, answers `false`.
 pub(crate) async fn reads_document(
@@ -620,7 +621,7 @@ pub(crate) async fn reads_document(
     conversation: &str,
     kind: super::slack::UnfurlChannel,
     user: &str,
-    (org, project, thread): (Uuid, Uuid, Uuid),
+    (org, project, thread): (Uuid, Uuid, Option<Uuid>),
     documents: Vec<Uuid>,
 ) -> AppResult<bool> {
     let actors = match kind {
@@ -636,7 +637,7 @@ pub(crate) async fn reads_document(
         return Ok(false);
     };
     for actor in &actors {
-        if !reads_all(state, *actor, org, project, &[thread]).await? {
+        if !reads_all(state, *actor, org, project, thread.as_slice()).await? {
             return Ok(false);
         }
     }
@@ -694,7 +695,7 @@ async fn copies_entry(
     let channel = &info["channel"];
     let user = channel["user"].as_str().unwrap_or_default();
     let kind = super::slack::unfurl_channel_kind(channel, user);
-    let place = (org, project, thread);
+    let place = (org, project, Some(thread));
     reads_document(state, install, conversation, kind, user, place, documents).await
 }
 
