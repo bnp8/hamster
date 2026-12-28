@@ -539,3 +539,22 @@ fn a_second_repository_keeps_the_choice_with_the_model() {
     );
     assert_eq!(route(&["acme/site"]), Ok(home));
 }
+
+#[test]
+fn the_check_reads_the_members_own_words_beside_the_brief() {
+    let site = [candidate("Site", &["acme/site"])];
+    let brief = "Rename the heading";
+    let alone = prompt(brief, None, &site);
+    assert!(!alone.contains("member request"), "{alone}");
+
+    let both = prompt(brief, Some("In the repository site: rename it"), &site);
+    let (before, words) = both.split_once("source=\"member request\"").unwrap();
+    assert!(before.contains(brief));
+    assert!(words.contains("In the repository site: rename it"));
+
+    // A long message keeps its start and its end.
+    let long = format!("Start. {} The end.", "word ".repeat(20_000));
+    let bounded = prompt(brief, Some(&long), &site);
+    assert!(bounded.chars().count() < alone.chars().count() + 7_000);
+    assert!(bounded.contains("Start.") && bounded.contains("The end."));
+}

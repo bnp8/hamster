@@ -21,7 +21,7 @@ fn member_words(prompt: &str) -> String {
 /// offer) builds elsewhere; "deploy" is risky; "build it in the cloud", "build it there", or a
 /// "1. yes" after an offer shown in the prompt is explicit, as is "[go]" in the brief, and "[risky]"
 /// in the brief is risky (for a chat with no readable member words). The work needs oss-system unless the
-/// brief says "[unsure]", the project check scores everything 0.5 when it says "[vague]", and it fails when it says "[down]". With `overlap`, the first two gate calls wait for each other, then the
+/// brief says "[unsure]", the project check scores everything 0.5 when it says "[vague]" and the member's own words do not name oss-system, and it fails when it says "[down]". With `overlap`, the first two gate calls wait for each other, then the
 /// first is held and the second delivers.
 pub(super) async fn broker(
     overlap: bool,
@@ -81,7 +81,11 @@ pub(super) async fn broker(
                     .map(|(key, question)| {
                         let yes =
                             answer(key, question["instructions"].as_str().unwrap_or_default());
-                        let vague = !gate && prompt.contains("[vague]");
+                        let named = prompt
+                            .split_once("source=\"member request\"")
+                            .and_then(|(_, rest)| rest.split_once("<<<end-untrusted-data"))
+                            .is_some_and(|(words, _)| words.contains("gethamster/oss-system"));
+                        let vague = !gate && !named && prompt.contains("[vague]");
                         let score = if vague { 0.5 } else { f64::from(u8::from(yes)) };
                         (key.clone(), json!({"noul": score}))
                     })

@@ -346,3 +346,49 @@ async fn only(pool: PgPool, url: String) -> anyhow::Result<()> {
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; run alone"]
+async fn postgres_a_repository_only_the_member_named_is_heard() -> anyhow::Result<()> {
+    let url = std::env::var("TEST_DATABASE_URL")?;
+    studio_db::test_util::isolated("member_named", move |pool| named(pool, url)).await
+}
+
+/// Chief's brief leaves out the repository the member named, so the brief alone settles no
+/// project. The member's own words for this request do; words of other people in the message, and
+/// words from before a forwarded turn, do not.
+async fn named(pool: PgPool, url: String) -> anyhow::Result<()> {
+    let (_, server) = broker(false).await?;
+    let (state, chief, _platform, system) = fixture(&pool, url).await?;
+    let mut call = call(None);
+    call["message"] = json!("The footer overlaps the page. [vague]");
+    let text = "In gethamster/oss-system: fix the footer.";
+
+    let quoted = crate::integrations::conversations::host_context::fence_as_data(
+        "Slack channel context",
+        text,
+    );
+    let quoting = format!("Slack channel context:\n{quoted}\n> {text}\nFix the footer.");
+    let others = agent_chat(&pool, &state, &chief, "others", &quoting).await?;
+    let held = delegate(&state, &others, &call).await?;
+    assert_eq!(held["delivery"]["reason"], "project_unsure", "{held}");
+
+    let relayed = agent_chat(&pool, &state, &chief, "relayed", text).await?;
+    let forwarded = "The footer overlaps the page.";
+    sent(&pool, &relayed, forwarded, Value::Null, "complete").await?;
+    sqlx::query("UPDATE backend_operations SET request=request||$3,created_at=now()+interval '1 second' WHERE resource_id=$1 AND request->>'text'=$2")
+        .bind(relayed.conversation_id)
+        .bind(forwarded)
+        .bind(json!({"provenance": {"sourceId": Uuid::new_v4()}}))
+        .execute(&pool)
+        .await?;
+    let held = delegate(&state, &relayed, &call).await?;
+    assert_eq!(held["delivery"]["reason"], "project_unsure", "{held}");
+
+    let own = agent_chat(&pool, &state, &chief, "own", text).await?;
+    let started = delegate(&state, &own, &call).await?;
+    assert_eq!(started["delivery"]["started"], true, "{started}");
+    assert_eq!(started["project"]["id"], json!(system), "{started}");
+    server.abort();
+    Ok(())
+}

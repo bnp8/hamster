@@ -253,7 +253,7 @@ fn questions() -> Vec<Question> {
 }
 
 /// The head and the tail of a long text, so a risky area or the real ask at its end is seen.
-fn bounded(text: &str) -> String {
+pub(super) fn bounded(text: &str) -> String {
     let count = text.chars().count();
     if count <= TEXT_MAX {
         return text.to_owned();
@@ -329,6 +329,26 @@ pub(crate) async fn member_words(
         .inspect_err(|error| tracing::warn!(%error, %conversation, "delivery gate: member words unreadable"))
         .ok()
         .flatten()
+}
+
+/// The member's own words for the request being answered: their newest message in this chat, when
+/// it is their own ([`OWN_MESSAGE`]). When a forwarded or relayed turn came after it, there are
+/// none: an older message of theirs may be about something else ([`member_words`] would take it).
+/// Text of other people in it (a channel's earlier messages, a quote) is taken out.
+pub(super) async fn request_words(state: &AppState, context: &ExecutionContext) -> Option<String> {
+    let conversation = context.conversation_id?;
+    sqlx::query_scalar::<_, Option<String>>(&format!("SELECT CASE WHEN {OWN_MESSAGE} THEN b.request->>'text' END FROM backend_operations b WHERE b.org_id=$1 AND b.resource_id=$2 AND b.actor_id=$3 AND b.action='agent_message' AND (b.state<>'rejected' OR b.result->>'reason'='unconfirmed') ORDER BY b.created_at DESC,b.updated_at DESC,b.operation_id DESC LIMIT 1"))
+        .bind(context.organization_id)
+        .bind(conversation)
+        .bind(context.actor_id)
+        .fetch_optional(&state.pool)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, %conversation, "delivery project: the member's words are unreadable; the brief alone is checked"))
+        .ok()
+        .flatten()
+        .flatten()
+        .map(|text| crate::integrations::conversations::reader_tool::own_words(&text))
+        .filter(|text| !text.trim().is_empty())
 }
 
 /// Whether the member's newest message in this chat is their own ([`OWN_MESSAGE`]) and came from
