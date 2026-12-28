@@ -1643,7 +1643,7 @@ fn refusal(call: &Call, status: u16, message: &str) -> Value {
         ("unavailable" | "internal", Retry::Replay)
             if route.operation == crate::system_mcp::people::INVITE =>
         {
-            "We couldn't confirm the invitation. Read members to see whether this address is listed as invited, and invite it again only if it isn't: another call emails the person again and stops the earlier link.".into()
+            "Read members first: if this address isn't listed as invited, invite it again. If it is listed, tell the person the invitation email may not have gone out, and invite it again only if they ask, because another call stops the earlier link.".into()
         }
         ("unavailable" | "internal", Retry::Replay) => {
             format!("Call {label} again with the same input; repeating it has no further effect.")
