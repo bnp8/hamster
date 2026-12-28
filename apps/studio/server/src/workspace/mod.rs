@@ -216,12 +216,15 @@ fn remember_tag(viewer: Uuid, thread: Uuid, key: [u8; 32], tag: String) {
 
 /// The tag of a detail as one viewer sees it, with how many changes and decisions of their own
 /// are on the thread, so their own write is never answered with `304 Not Modified`.
+///
+/// Raise the number (`s2`) when the same detail has to be fetched again by a browser that
+/// already holds it.
 fn stamped_etag(viewer: Uuid, own_writes: i64, body: &Value) -> AppResult<String> {
     let mut hasher = Sha256::new();
     hasher.update(viewer.as_bytes());
     hasher.update(own_writes.to_be_bytes());
     hasher.update(thread_etag(body)?);
-    Ok(format!("W/\"s1:{:x}\"", hasher.finalize()))
+    Ok(format!("W/\"s2:{:x}\"", hasher.finalize()))
 }
 
 fn attach_conditional_headers(response: &mut Response, etag: &str) {
