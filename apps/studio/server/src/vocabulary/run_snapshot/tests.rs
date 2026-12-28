@@ -209,6 +209,32 @@ fn texts_that_do_not_fit_give_no_snapshot() {
 }
 
 #[test]
+fn a_term_people_made_is_never_shown_as_unused() {
+    let mut made = known("Crew", "The group that ships a slice.");
+    made.spec.origin = Origin::Human;
+    let learned = known("Slice", "One part of the work.");
+    let ids = [made.id, learned.id];
+    let mut ctx = context(vec![told("A crew ships a slice.")], vec![made, learned]);
+    ctx.quiet = ids.into();
+    ctx.withdrawn = ids.into();
+
+    let whole = snapshot(&ctx);
+    let asked = details(
+        &ctx,
+        Uuid::new_v4(),
+        &["Crew".to_owned(), "Slice".to_owned()],
+    );
+    for answer in [whole, asked] {
+        for (name, unused) in [("Crew", false), ("Slice", true)] {
+            let terms = answer["terms"].as_array().unwrap();
+            let term = terms.iter().find(|t| t["preferred"] == name).unwrap();
+            assert_eq!(term["quiet"], unused, "{term}");
+            assert_eq!(term["withdrawnOnly"], unused, "{term}");
+        }
+    }
+}
+
+#[test]
 fn a_term_left_out_is_read_by_name_id_or_path() {
     let mut terms = vocabulary(400);
     terms[7].spec.aliases = vec!["Open tab".into()];

@@ -50,13 +50,15 @@ fn evidence(context: &RunContext) -> Vec<Value> {
 }
 
 fn term(context: &RunContext, t: &Current) -> Value {
+    // A run never retires a term people made, so it is not told that one looks unused.
+    let learned = t.spec.origin != Origin::Human;
     json!({"id":t.id,"expectedSha":t.sha,"path":t.path,"origin":t.spec.origin.as_str(),
         "preferred":t.spec.preferred,"aliases":t.spec.aliases,
         "avoid":t.spec.avoid.iter().map(|a| &a.name).collect::<Vec<_>>(),
         "definition":shown(&t.spec.definition, DEFINITION_SHOWN),
         "represents":t.spec.represents,"relations":t.spec.relations,
-        "danglingTwice":context.dangling_twice.get(&t.id),"quiet":context.quiet.contains(&t.id),
-        "withdrawnOnly":context.withdrawn.contains(&t.id)})
+        "danglingTwice":context.dangling_twice.get(&t.id),"quiet":learned && context.quiet.contains(&t.id),
+        "withdrawnOnly":learned && context.withdrawn.contains(&t.id)})
 }
 
 /// The code's identifiers the evidence uses, whole or by one longer word.

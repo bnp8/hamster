@@ -434,7 +434,7 @@ async fn serve() -> anyhow::Result<()> {
     // Private memory dreaming and vocabulary dreaming claim work on the background pool.
     let dreaming = background(
         "memory review",
-        crate::intelligence::memory::dreaming::run(background_state.clone()),
+        crate::intelligence::memory::dreaming::run(background_state.clone(), state.clone()),
     );
     let signals_discovery = crate::signal_discovery::start(state.clone())?;
     let incident_notices = crate::signal_discovery::incident_reader::start(state.clone());
@@ -519,7 +519,7 @@ async fn serve() -> anyhow::Result<()> {
     // Product vocabulary: scan project code when it moves, for term anchors.
     let knowledge_maintenance = background(
         "knowledge review",
-        crate::knowledge_files::maintenance::run(background_state.clone(), state.pool.clone()),
+        crate::knowledge_files::maintenance::run(background_state.clone(), state.clone()),
     );
     let vocabulary_watch = background(
         "vocabulary scan",
