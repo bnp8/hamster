@@ -75,6 +75,10 @@ a second read with `terms` gives any of those in full), proposes once with
 `vocabulary_dream_propose`, and Studio checks each operation (see ADR 0012). Refused
 operations are dropped with their reasons and the rest applies as accepted by **System
 vocabulary**; evidence only dropped operations cited returns to the queue (three attempts).
+A place in the code the snapshot did not offer is left out of its term (`leftOutAnchors`) and
+the term is still judged. Only a term in the run's review slice can lose an anchor, be retired
+or be marked reviewed (`not_in_review`), and only such a term shows what could be taken from it;
+`unknown_target` is an ID of no term, `stale_target` a term that changed.
 A batch is rejected whole only when its shape is wrong or nothing sound is left. A later
 run over the same evidence sees what was refused. While a full batch still waits, the
 project stays due (at most 24 runs a day). A run whose texts still do not fit one snapshot
