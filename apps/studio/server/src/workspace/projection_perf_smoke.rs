@@ -463,7 +463,7 @@ async fn exercise(pool: sqlx::PgPool) -> anyhow::Result<()> {
 }
 
 /// Authenticate an additional viewer via `/auth/smoke` and grant them `Read only` on `org`.
-async fn seed_second_viewer(
+pub(super) async fn seed_second_viewer(
     auth_app: &axum::Router,
     pool: &sqlx::PgPool,
     org: Uuid,
@@ -526,7 +526,7 @@ async fn seed_second_viewer(
     Ok((user_id, cookie))
 }
 
-async fn get_thread_http(
+pub(super) async fn get_thread_http(
     app: &axum::Router,
     thread: Uuid,
     cookie: &str,

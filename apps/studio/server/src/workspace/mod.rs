@@ -25,15 +25,22 @@ mod list;
 mod list_smoke;
 #[cfg(test)]
 mod message_stored_smoke;
+#[cfg(test)]
+mod open_page_smoke;
 mod projection;
 #[cfg(test)]
 mod projection_perf_smoke;
 mod reviews;
+#[cfg(test)]
+mod stored_reply_smoke;
 pub use titles::end_cut_titles_at_a_word;
 mod titles;
 #[cfg(test)]
 mod undelivered_message_smoke;
 mod visibility;
+mod wake;
+#[cfg(test)]
+mod wake_smoke;
 
 use crate::{
     AppState,
@@ -74,6 +81,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/threads/{id}/events", get(events))
         .route("/api/v1/artifacts/{id}", get(artifact))
         .merge(attachments::routes())
+        .merge(wake::routes())
 }
 
 /// Read-only view of a linked OKF artifact at its bound exact revision.
@@ -218,7 +226,7 @@ fn remember_tag(viewer: Uuid, thread: Uuid, key: [u8; 32], tag: String) {
 /// are on the thread, so their own write is never answered with `304 Not Modified`.
 ///
 /// Raise the number (`s2`) when the same detail has to be fetched again by a browser that
-/// already holds it.
+/// already holds it: `s1` pages could lack the conversation of a sleeping workspace.
 fn stamped_etag(viewer: Uuid, own_writes: i64, body: &Value) -> AppResult<String> {
     let mut hasher = Sha256::new();
     hasher.update(viewer.as_bytes());
