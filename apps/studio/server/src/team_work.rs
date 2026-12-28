@@ -1229,16 +1229,13 @@ async fn admit_external(
                 &status["sourceChanges"],
                 &status["knowledge"],
             );
-            let limit = 20;
-            let entries =
-                crate::thread_conversation::thread_entries(&mut conn, thread, None, limit).await?;
             // Older entries exist when the newest page came back full, as the conversation
             // path pages them (`thread_conversation::operations`).
-            status["earlier"] = json!(
-                (entries.len() as i64 == limit)
-                    .then(|| entries.first().map(|entry| entry["at"].clone()))
-                    .flatten()
-            );
+            let (entries, earlier) = crate::thread_conversation::readers::page(
+                state, &mut conn, grant, thread, None, 20,
+            )
+            .await?;
+            status["earlier"] = json!(earlier);
             let quiet = crate::thread_conversation::quiet::quieter(entries, &results);
             status["milestones"] = json!(crate::thread_conversation::quiet::milestones(
                 &quiet,

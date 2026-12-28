@@ -3498,6 +3498,11 @@ async fn show_in_list_with_cache(
     let public = super::public_origin(state);
     let mut replies: Vec<Reply> = Vec::new();
     if is_activity {
+        if !super::audience::may_copy_entry(state, install, list_channel, thread_id, &event["data"])
+            .await
+        {
+            return Ok(());
+        }
         let key = activity_key(event);
         let already: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM slack_thread_list_events \

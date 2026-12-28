@@ -353,6 +353,11 @@ async fn project_thread_inner(state: &AppState, actor: Uuid, id: Uuid) -> AppRes
             }));
             named.extend(discussion_rows.iter().map(|r| r.get::<Uuid, _>("id")));
             named.extend(sources.iter().flatten().flatten());
+            // So are the documents its conversation entries name (`thread_conversation::readers`).
+            let about = crate::thread_conversation::readers::documents(&conversation_entries);
+            if !about.is_empty() {
+                named.extend(about.iter().copied().chain(project_id));
+            }
             let readable = if named.is_empty() {
                 std::collections::HashSet::new()
             } else {
@@ -364,6 +369,12 @@ async fn project_thread_inner(state: &AppState, actor: Uuid, id: Uuid) -> AppRes
                 )
                 .await?
             };
+            let allowed = crate::thread_conversation::readers::settled(
+                &mut conn, &about, project_id, &readable,
+            )
+            .await;
+            let conversation_entries =
+                crate::thread_conversation::readers::keep(conversation_entries, &allowed);
             Ok::<_, AppError>((
                 pins,
                 members,
@@ -782,7 +793,7 @@ async fn project_thread_inner(state: &AppState, actor: Uuid, id: Uuid) -> AppRes
     let origin_fut = Box::pin(readable_origin(state, actor, org, origin_row));
     let local_sessions_fut = Box::pin(super::join::local_sessions(&state.pool, org, id));
     let media_fut = Box::pin(async {
-        let items = crate::media::thread_media(state, id).await?;
+        let items = crate::media::thread_media(state, actor, org, id).await?;
         if items.is_empty() {
             return Ok::<_, AppError>((items, Vec::new()));
         }
