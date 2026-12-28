@@ -152,12 +152,12 @@ pub async fn run(state: AppState, sender: AppState) {
         }
         let state = state.clone();
         let sender = sender.clone();
-        reviews.spawn(async move {
+        reviews.spawn(studio_core::db_pool::part("knowledge review", async move {
             let stats = PoolStats::capture(&state.pool, Some(&sender.pool));
             let started = Instant::now();
             let outcome = super::tick_with_contention(&state, Some(&sender)).await?;
             Ok::<_, AppError>((outcome, stats, started.elapsed().as_millis() as u64))
-        });
+        }));
     }
 }
 

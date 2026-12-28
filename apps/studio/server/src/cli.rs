@@ -278,7 +278,7 @@ fn background<F>(part: &'static str, work: F) -> tokio::task::JoinHandle<F::Outp
 where
     F: Future<Output: Send + 'static> + Send + 'static,
 {
-    tokio::spawn(studio_core::db_pool::part(part, work))
+    studio_core::db_pool::spawn(part, work)
 }
 
 async fn serve() -> anyhow::Result<()> {
