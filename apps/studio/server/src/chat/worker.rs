@@ -5101,8 +5101,7 @@ async fn process_answer(state: &AppState, row: sqlx::postgres::PgRow) -> AppResu
                 None
             };
             let raw_text = answer(&result);
-            let text = if !media.text.is_empty()
-                && !super::media::created_items(&result).is_empty()
+            let text = if !media.text.is_empty() && !super::media::created_items(&result).is_empty()
             {
                 super::media::strip_echoed_prototype_section(&raw_text)
             } else {
