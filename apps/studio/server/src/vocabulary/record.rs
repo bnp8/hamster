@@ -402,7 +402,9 @@ async fn acceptors(state: &AppState, project: Uuid) -> AppResult<BTreeMap<Uuid, 
 /// Published documents, read only when knowledge moved since the last full sweep. A document
 /// that left the current knowledge (retired, rejected, removed) has its evidence withdrawn.
 /// One whose text the database refuses is logged and left out, and the others are read: it is
-/// tried again when knowledge moves, and once every `RETRY_HOURS` while it does not.
+/// tried again when knowledge moves, and once every `RETRY_HOURS` while it does not. When it
+/// refuses every new document, more than one, the fault is hardly in their texts: the round fails
+/// and the revision stays unread.
 async fn documents(
     state: &AppState,
     org: Uuid,
@@ -415,7 +417,8 @@ async fn documents(
     let Some(head) = head else {
         return Ok((0, 0));
     };
-    if swept.as_deref() == Some(head.to_string().as_str())
+    let again = swept.as_deref() == Some(head.to_string().as_str());
+    if again
         && !retry_due(
             mark(state, project, RETRY_AFTER).await?.as_deref(),
             Utc::now(),
@@ -442,6 +445,7 @@ async fn documents(
         .collect();
     let limit = usize::try_from(limit).unwrap_or(0);
     let (mut recorded, mut refused) = (0, 0);
+    let mut refusal = None;
     for document in &fresh {
         if recorded == limit {
             break;
@@ -466,6 +470,7 @@ async fn documents(
             Err(error) if refuses_text(&error) => {
                 tracing::warn!(%project, document = %document.id, %error, "Vocabulary cannot read a document; the others are read");
                 refused += 1;
+                refusal = Some(error);
                 continue;
             }
             Err(error) => return Err(error),
@@ -487,6 +492,14 @@ async fn documents(
     .execute(&state.pool)
     .await?
     .rows_affected();
+    // A second try of what was refused before says nothing new when it is refused again.
+    if let Some(error) = refusal
+        && !again
+        && recorded == 0
+        && refused > 1
+    {
+        return Err(error);
+    }
     if recorded + refused == fresh.len() {
         let retry = match refused {
             0 => String::new(),

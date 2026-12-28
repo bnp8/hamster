@@ -189,3 +189,39 @@ async fn postgres_s3_vocabulary_round_goes_on_after_a_refused_document() -> anyh
     })
     .await
 }
+
+/// When every new document is refused, the fault is hardly in their texts: the round fails and
+/// the documents stay unread, so they are read once the fault is gone. Two that were refused
+/// beside a sound one stay two bad documents, also when they alone are tried again.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
+async fn postgres_s3_vocabulary_round_fails_when_every_document_is_refused() -> anyhow::Result<()> {
+    isolated("vocabulary_all_refused", |w| async move {
+        sqlx::raw_sql(
+            "CREATE FUNCTION refuse_text() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               RAISE EXCEPTION 'refused by this test' USING ERRCODE='22021'; END $$; \
+             CREATE TRIGGER refuse_text BEFORE INSERT ON vocabulary_evidence FOR EACH ROW \
+               WHEN (NEW.excerpt LIKE '%Refuse this%') EXECUTE FUNCTION refuse_text();",
+        )
+        .execute(&w.state.pool)
+        .await?;
+        let sweep = || record::sweep(&w.state, w.org, w.project);
+        publish(&w, "one", note(Uuid::from_u128(1), "Refuse this first.")).await?;
+        publish(&w, "two", note(Uuid::from_u128(2), "Refuse this too.")).await?;
+        for round in ["first", "five minutes later"] {
+            let failed = sweep().await;
+            assert!(matches!(failed, Err(AppError::Database(_))), "{round}: {failed:?}");
+        }
+
+        // A sound document beside them: the fault is in the two, and the round succeeds.
+        publish(&w, "three", note(Uuid::from_u128(3), "A tug pulls ships.")).await?;
+        assert_eq!(sweep().await?.documents, 1);
+        sqlx::query("UPDATE vocabulary_settings SET bootstrap=jsonb_set(bootstrap,'{record,retryAfter}','\"2026-01-01T00:00:00Z\"')")
+            .execute(&w.state.pool)
+            .await?;
+        assert_eq!(sweep().await?, record::Swept::default(), "a day later");
+        assert_eq!(sweep().await?, record::Swept::default(), "and not every five minutes");
+        Ok(())
+    })
+    .await
+}
