@@ -90,10 +90,12 @@ struct Extra {
     /// Top-level fields of the route's own answer that the change passes on beside the page as
     /// it reads now, such as the id of a request the route accepted. Never the whole answer.
     receipt: &'static [&'static str],
-    /// The page of the thing the change was made to, from Studio's origin and the route's own
-    /// answer, passed on as `url`.
-    link: Option<fn(&str, &Value) -> Option<String>>,
+    /// The page of the thing the change was made to, passed on as `url`.
+    link: Option<ChangedLink>,
 }
+
+/// Reads a link from Studio's origin, the organization and the route's own answer.
+type ChangedLink = fn(&str, Uuid, &Value) -> Option<String>;
 
 impl Extra {
     const NONE: Self = Self {
@@ -166,8 +168,15 @@ fn github_accounts_shown(read: &Value) -> bool {
 }
 
 /// The Built-in Git picker shows while Built-in Git is available and the project has repositories in it.
+/// Saving it while the project uses GitHub repositories switches the project off them, which the
+/// page warns about, so that stays with the person.
 fn our_git_selectable(read: &Value) -> bool {
+    let uses_github = read["provider"] == "github"
+        && read["repositories"]
+            .as_array()
+            .is_some_and(|repositories| !repositories.is_empty());
     read["ourGitAvailable"] == true
+        && !uses_github
         && read["ourGitRepositories"]
             .as_array()
             .is_some_and(|repositories| !repositories.is_empty())
@@ -425,7 +434,13 @@ const PROJECT_WRITES: &[Write] = &[
         offered: |read| !ids_in(read, "projects").is_empty(),
         extra: Extra {
             receipt: &["previousName", "name"],
-            link: Some(|origin, renamed| {
+            link: Some(|origin, organization, renamed| {
+                // Settings opens no page of an archived project; this page lists it.
+                if renamed["archived"] == true {
+                    return Some(
+                        SettingsPage::OrganizationProjects.organization_url(origin, organization),
+                    );
+                }
                 let project = renamed["id"].as_str()?.parse().ok()?;
                 Some(ProjectSettingsPage::Source.url(origin, project))
             }),
@@ -2626,7 +2641,7 @@ pub(super) const PAGES: &[Page] = &[
                 method: Method::PUT,
                 path: "/api/v1/organizations/{org}/projects/{project}/telemetry/incident-destinations",
                 send: Send::Form {
-                    form: r#"{"notifyAdmins":"true or false: Slack messages to this instance's admins when a production incident opens","notifyAdders":"true or false: a Slack message to whoever added the application","channel":"an id from incidentDestinations.channels, the channel already chosen, or null for none","routes":"the whole list of routes, which replaces the saved one: send the saved ones to keep them, [] for none. Each is {\"service\": the service name, \"people\": [member ids], \"channel\": true to also post in the channel}. A route alone decides who hears about its service. Someone must stay told, and each route must reach someone: a post needs a channel, and a person needs Slack connected with direct messages on"}"#,
+                    form: r#"{"notifyAdmins":"true or false: Slack messages to this instance's admins when a production incident opens","notifyAdders":"true or false: a Slack message to whoever added the application","channel":"an id from incidentDestinations.channels, the channel already chosen, or null for none","routes":"the whole list of routes, which replaces the saved one: send the saved ones to keep them, [] for none. Each is {\"service\": the service name, \"people\": [each person's id alone, without the name the read shows], \"channel\": true to also post in the channel}. A route alone decides who hears about its service. Someone must stay told, and each route must reach someone: a post needs a channel, and a person needs Slack connected with direct messages on"}"#,
                     fixed: None,
                     fits: incident_channel_fits,
                     whole: true,
@@ -3331,7 +3346,7 @@ fn stays_with_person(origin: &str, page: &Page, value: &Value) -> Option<String>
             "This is the current month; the page shows earlier ones. When billed is false this instance shows no costs, and decisions is only what the chat bot spent deciding whether to answer, not all AI use."
         }
         (Scope::Project, "source") => {
-            "Choose GitHub repositories with update source/repositories. The older source/export paths refuse when the project has more than one repository; the changes here name one. Done on the page: turning on two-way sync, importing the other host's commits, adding a Built-in Git repository this project doesn't have, finishing an unfinished one, importing a repository, connecting or replacing an export, and force sync."
+            "Choose GitHub repositories with update source/repositories. The older source/export paths refuse when the project has more than one repository; the changes here name one. Done on the page: switching a project from GitHub to Built-in Git, turning on two-way sync, importing the other host's commits, adding a Built-in Git repository this project doesn't have, finishing an unfinished one, importing a repository, connecting or replacing an export, and force sync."
         }
         (Scope::Project, "telemetry") => {
             "handoff-off stops Chief analyzing new incidents; start-work only stops it starting a sandbox for them. Done on the page: turning on the hand-off, Start work or GitHub intake, changing GitHub issue intake routes, adding an application, and storing a new application's token, which is shown once. Revoke an application with update signals/credentials/<credentialId>/revocation."
@@ -3572,7 +3587,7 @@ async fn send(
     if let Some(url) = write
         .extra
         .link
-        .and_then(|link| link(state.config.origin(), &answered))
+        .and_then(|link| link(state.config.origin(), grant.org_id, &answered))
     {
         changed["url"] = url.into();
     }

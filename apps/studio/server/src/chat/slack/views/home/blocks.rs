@@ -3,7 +3,7 @@
 use super::super::{cut, plain};
 use super::charts::{Kind, STAGES};
 use super::images;
-use super::model::{Primary, Row, Snapshot, Teammate, age, freshness};
+use super::model::{Primary, Row, Snapshot, Teammate, age, ago, freshness};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -260,7 +260,8 @@ const STAGE_BADGES: [&str; 4] = [
     ":large_green_circle: *Live*",
 ];
 
-/// The one stage badge a row carries: where it is, or that it waits on the member.
+/// The one stage badge a row carries: where it is, or that it waits on the member. A thread that
+/// ended without a merge has none.
 pub(super) fn badge(row: &Row, tab: Tab) -> &'static str {
     // Everything on Needs you waits on the member; a change there still reads as in review.
     if row.stalled || (tab == Tab::Needs && row.kind != Kind::Change) {
@@ -271,7 +272,7 @@ pub(super) fn badge(row: &Row, tab: Tab) -> &'static str {
         (None, Kind::Change) => STAGE_BADGES[2],
         (None, Kind::Shipped) => STAGE_BADGES[3],
         (None, Kind::Build) => STAGE_BADGES[1],
-        (None, Kind::Thread) => STAGE_BADGES[0],
+        (None, Kind::Thread) => "",
         (None, _) => NEEDS_YOU,
     }
 }
@@ -320,14 +321,16 @@ fn meta(row: &Row, tab: Tab, now: chrono::DateTime<chrono::Utc>) -> String {
     }
     if let Some(at) = row.at {
         words.push(match row.kind {
-            Kind::Build => freshness(at, now),
-            Kind::Shipped => format!("{} ago", age(at, now)),
+            Kind::Build | Kind::Thread => freshness(at, now),
+            Kind::Shipped => ago(at, now),
             _ => format!("waiting {}", age(at, now)),
         });
     }
     words.extend(row.facts.iter().cloned());
     let words = escape(&words.join("  ·  ")).replace("&lt;br&gt;", "");
     format!("{}   {words}", badge(row, tab))
+        .trim_start()
+        .to_owned()
 }
 
 fn item(row: &Row, tab: Tab, now: chrono::DateTime<chrono::Utc>) -> Item {
@@ -350,7 +353,7 @@ fn item(row: &Row, tab: Tab, now: chrono::DateTime<chrono::Utc>) -> Item {
 fn latest(preview: &Preview, rows: &[Row]) -> Option<Value> {
     let row = rows.iter().find(|r| r.key == preview.row)?;
     let more = if row.evidence > 1 {
-        format!("  ·  {} more in Review", row.evidence - 1)
+        format!("  ·  {} more in Hamster", row.evidence - 1)
     } else {
         String::new()
     };
@@ -439,17 +442,13 @@ pub(super) fn ask(project: &str, sent: Option<&str>) -> Vec<Value> {
     blocks
 }
 
-/// Who is on what this fortnight: one aligned line per teammate, with the pulse's colours.
+/// Who was on what in the last 14 days: one aligned line per teammate, with the pulse's colours.
 pub(super) fn team_board(team: &[Teammate], art: &Art) -> Vec<Value> {
     if team.is_empty() {
         return Vec::new();
     }
     let shown = &team[..team.len().min(TEAM)];
-    let people = if shown.len() == 1 { "person" } else { "people" };
-    let mut blocks = vec![json!({"type":"context","elements":[mrkdwn(&format!(
-        "*TEAM*  ·  this fortnight  ·  {} {people}",
-        shown.len()
-    ))]})];
+    let mut blocks = vec![json!({"type":"context","elements":[mrkdwn("*TEAM*  ·  last 14 days")]})];
     for mate in shown {
         let first = mate
             .person
@@ -705,11 +704,20 @@ mod tests {
             images[0]["type"], "context",
             "a thumbnail, not a full image"
         );
-        assert!(json!(images[0]).to_string().contains("2 more in Review"));
+        assert!(json!(images[0]).to_string().contains("2 more in Hamster"));
         assert!(!blocks.iter().any(|b| b["type"] == "image"));
         // An image of a row that is not shown is not drawn.
         let other = list(&shown[..1], false, &art, now, Tab::Building, true, ROOM);
         assert!(!json!(other).to_string().contains("\"F1\""));
+    }
+
+    #[test]
+    fn a_change_that_just_shipped_says_just_now() {
+        let now = chrono::Utc::now();
+        let mut row = rows(1).remove(0);
+        row.kind = Kind::Shipped;
+        row.at = Some(now);
+        assert!(meta(&row, Tab::Shipped, now).ends_with("just now"));
     }
 
     #[test]
@@ -733,7 +741,7 @@ mod tests {
             .insert("Max Tuzzolino".into(), Avatar::File("FA".into()));
         let board = team_board(&team, &art);
         assert_eq!(board.len(), 1 + TEAM);
-        assert!(json!(board[0]).to_string().contains("5 people"));
+        assert_eq!(board[0]["elements"][0]["text"], "*TEAM*  ·  last 14 days");
         let max = json!(board[1]).to_string();
         assert!(max.contains("\"FA\"") && max.contains("*Max*"), "{max}");
         assert!(max.contains(":large_blue_circle: 2 building"));

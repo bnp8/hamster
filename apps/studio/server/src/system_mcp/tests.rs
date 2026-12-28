@@ -7065,6 +7065,23 @@ async fn postgres_project_settings_show_each_project_page() -> anyhow::Result<()
             anyhow::Ok(sqlx::query_scalar::<_, uuid::Uuid>("SELECT id FROM our_git_repositories WHERE project_id=$1 AND selected ORDER BY full_name")
                 .bind(project).fetch_all(&pool).await?)
         };
+        // While the project uses GitHub repositories, selecting one here would switch it off them.
+        sqlx::query("INSERT INTO project_repositories(project_id,org_id,installation_id,repository_id,full_name,default_branch,added_by) VALUES($1,$2,71,9002,'fixture-owner/in-use','main',$3)")
+            .bind(project).bind(org).bind(owner.actor_id).execute(&pool).await?;
+        let on_github = connection.call("read", "settings/project/source", None).await?;
+        assert_eq!(on_github["value"]["provider"], "github", "{on_github}");
+        assert!(on_github.get("changes").is_none(), "the switch stays with the person: {on_github}");
+        for form in [json!({"repositoryId": ours[0]}), json!({"repositoryIds": [ours[0]]})] {
+            let refused = connection.call("update", "settings/project/source/our-git", Some(&form.to_string())).await?;
+            assert_eq!(refused["error"]["code"], "conflict", "{refused}");
+        }
+        assert_eq!(selected().await?, Vec::<uuid::Uuid>::new());
+        // A project already on Built-in Git keeps the change, even with GitHub repositories left from before.
+        sqlx::query("UPDATE our_git_repositories SET selected=true WHERE id=$1").bind(ours[0]).execute(&pool).await?;
+        let switched = connection.call("read", "settings/project/source", None).await?;
+        assert_eq!((&switched["value"]["provider"], &switched["changes"]), (&json!("our_git"), &json!(["source/our-git"])), "{switched}");
+        sqlx::query("UPDATE our_git_repositories SET selected=false WHERE id=$1").bind(ours[0]).execute(&pool).await?;
+        sqlx::query("DELETE FROM project_repositories WHERE project_id=$1").bind(project).execute(&pool).await?;
         let added = connection.call("update", "settings/project/source/our-git", Some(&json!({"repositoryId": ours[0]}).to_string())).await?;
         assert_eq!(added["changed"], true, "{added}");
         assert_eq!(selected().await?, vec![ours[0]]);
@@ -7544,9 +7561,31 @@ async fn postgres_a_project_rename_keeps_its_slug_and_refuses_taken_names() -> a
         assert_eq!((&recorded["previousName"], &recorded["name"]), (&json!("OLD"), &json!("Agent name")));
         assert_eq!(stored().await?, ("Agent name".to_owned(), before.1, version + 3));
 
+        // An archived project has no Settings page of its own, so its link is the Projects page.
+        let archived = page["value"]["projects"].as_array().into_iter().flatten().find(|item| item["name"] == "Old").cloned().unwrap_or_default();
+        let sent = json!({"resource": archived["id"], "name": "Older", "expectedVersion": archived["version"]}).to_string();
+        let renamed = agent.call("update", RENAME, Some(&sent)).await?;
+        assert_eq!(renamed["receipt"], json!({"previousName": "Old", "name": "Older"}), "{renamed}");
+        assert!(renamed["url"].as_str().is_some_and(|url| url.ends_with(&format!("/#settings/projects?organization={}", owner.org_id))), "{renamed}");
+
         // Creating by a name in other letters returns the project that has it, as it is named.
         let existing = agent.call("create", "source/project", Some("AGENT NAME")).await?;
         assert_eq!((&existing["created"], &existing["name"], &existing["id"]), (&json!(false), &json!("Agent name"), &json!(project)), "{existing}");
+
+        // The link holds when the page can't be read again after the rename: first a project the
+        // connection doesn't cover is restored meanwhile, then the person loses access.
+        sqlx::raw_sql(&format!("CREATE FUNCTION close_projects() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+            IF NEW.name='Closed' THEN UPDATE projects SET archived_at=NULL WHERE name='Taken';
+            ELSE DELETE FROM authz_grants WHERE subject_id='{}'; END IF; RETURN NULL; END $$;
+            CREATE TRIGGER close_projects AFTER UPDATE OF name ON projects FOR EACH ROW EXECUTE FUNCTION close_projects()", owner.actor_id)).execute(&pool).await?;
+        for name in ["Closed", "Unreadable"] {
+            sqlx::query("UPDATE projects SET archived_at=now() WHERE name='Taken'").execute(&pool).await?;
+            let version: i64 = sqlx::query_scalar("SELECT version FROM resources WHERE id=$1::uuid").bind(archived["id"].as_str()).fetch_one(&pool).await?;
+            let renamed = agent.call("update", RENAME, Some(&json!({"resource": archived["id"], "name": name, "expectedVersion": version}).to_string())).await?;
+            assert_eq!((&renamed["changed"], &renamed["answer"]), (&json!(true), &json!(null)), "{renamed}");
+            assert_eq!(renamed["receipt"]["name"], name, "{renamed}");
+            assert!(renamed["url"].as_str().is_some_and(|url| url.ends_with(&format!("/#settings/projects?organization={}", owner.org_id))), "{renamed}");
+        }
         Ok(())
     }).await
 }
@@ -8723,6 +8762,18 @@ async fn web_search_authority(pool: sqlx::PgPool) -> anyhow::Result<()> {
         "off"
     );
     assert_eq!(admin.read("web-search/provider").await?["value"], "off");
+    // Saving the value it already has succeeds and records nothing, least of all a failure.
+    let recorded = || async {
+        anyhow::Ok(sqlx::query_scalar::<_, bool>("SELECT (data->>'succeeded')::boolean FROM audit_events WHERE action='agent.operation' AND data->>'operation'='settings.update'")
+            .fetch_all(&pool).await?)
+    };
+    assert_eq!(recorded().await?, [true]);
+    let same = json!({"value": "off", "expectedValue": "off"});
+    assert_eq!(
+        admin.update("web-search/provider", &same).await?["value"],
+        "off"
+    );
+    assert_eq!(recorded().await?, [true]);
     let stale = json!({"value": "auto", "expectedValue": "auto"});
     assert_eq!(
         refusal(

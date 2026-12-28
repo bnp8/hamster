@@ -11,7 +11,7 @@ use crate::{
         prompts::{headline, summary_open},
         worker,
     },
-    error::AppResult,
+    error::{AppError, AppResult},
     system_mcp::links,
 };
 use chrono::{DateTime, Utc};
@@ -481,9 +481,14 @@ fn closed(thread: &Value) -> bool {
     thread["teamWork"]["attention"]["status"]["key"] == "closed"
 }
 
+/// Closed, or its work is over: nobody waits on it.
+fn ended(thread: &Value) -> bool {
+    closed(thread) || thread["state"] == "Done"
+}
+
 /// Work under way: a running or queued delivery, or a thread in its build or review steps.
 fn in_flight(thread: &Value) -> bool {
-    if closed(thread) || thread["state"] == "Done" {
+    if ended(thread) {
         return false;
     }
     let activity = word(&thread["teamWork"]["activity"]["kind"]);
@@ -505,8 +510,9 @@ fn thread_row(origin: &str, thread: &Value, kind: Kind) -> Option<Row> {
     );
     let stage_words = word(&thread["stage"]).unwrap_or("Open");
     let (stage, stalled) = thread_step(thread);
-    row.stage = Some(stage);
-    row.stalled = stalled;
+    // A thread that ended is Live once merged; no other badge is true of it.
+    row.stage = Some(stage).filter(|stage| *stage == 3 || !ended(thread));
+    row.stalled = stalled && !ended(thread);
     row.thread = Some(id);
     row.person = owner(thread);
     row.at = moved(thread);
@@ -532,6 +538,19 @@ fn change_facts(passed_all: Option<&(usize, usize)>, media: Option<&usize>) -> V
     facts
 }
 
+/// The change list when it could not be read. A member who may not see changes has none to miss.
+fn unread_changes(error: &AppError) -> Value {
+    match error {
+        AppError::Forbidden | AppError::NotFound => json!({"changes":[],"errors":[]}),
+        _ => json!({"changes":[],"errors":["Changes could not be loaded."]}),
+    }
+}
+
+/// Whether the decisions and every change list answered.
+fn complete(decisions: &Value, changes: &Value) -> bool {
+    decisions["mine"]["complete"] == true && changes["errors"].as_array().is_none_or(Vec::is_empty)
+}
+
 /// Reads the member's unsnoozed Home data (snooze filtering is applied dynamically at render time).
 pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
     let origin = state.config.origin();
@@ -549,7 +568,7 @@ pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
                 .await
                 .unwrap_or_else(|error| {
                     tracing::info!(%error, "Slack Home shows no changes");
-                    json!({"changes":[]})
+                    unread_changes(&error)
                 });
             crate::source::read_listed_checks(state, grant, &mut changes).await;
             Ok(changes)
@@ -700,7 +719,7 @@ pub(super) async fn read(state: &AppState, grant: &Grant) -> AppResult<Read> {
             shipped: attach_evidence(shipped),
             mine: attach_evidence(mine),
             team,
-            complete: decisions["mine"]["complete"] == true,
+            complete: complete(&decisions, &changes),
         },
         merges: merged,
     })
@@ -925,6 +944,72 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_that_ended_reads_as_neither_waiting_nor_building() {
+        use super::super::blocks::{Art, Room, Tab, VIEW_BYTES, drawn, list};
+        let now = Utc::now();
+        let said = |stage: &str, state: &str, status: &str| {
+            let thread = json!({"id":Uuid::new_v4(),"title":"T","stage":stage,"state":state,
+                "updatedAt":now - chrono::Duration::days(5),
+                "teamWork":{"attention":{"status":{"key":status}}}});
+            assert!(!in_flight(&thread));
+            let row = thread_row("https://h.test", &thread, Kind::Thread).unwrap();
+            let room = Room {
+                blocks: 100,
+                bytes: VIEW_BYTES,
+            };
+            let blocks = list(&[row], false, &Art::default(), now, Tab::Mine, true, room);
+            let text = drawn(&blocks)[0]["text"]["text"].as_str().unwrap();
+            text.split_once('\n').unwrap().1.to_owned()
+        };
+        for (stage, state, status, want) in [
+            (
+                "Execution complete",
+                "Done",
+                "done",
+                "Thread  ·  updated 5 d ago  ·  Execution complete",
+            ),
+            (
+                "Execution stopped",
+                "Done",
+                "done",
+                "Thread  ·  updated 5 d ago  ·  Execution stopped",
+            ),
+            (
+                "Execution failed",
+                "Needs you",
+                "closed",
+                "Thread  ·  updated 5 d ago  ·  Execution failed",
+            ),
+            (
+                "Merged",
+                "Done",
+                "done",
+                ":large_green_circle: *Live*   Thread  ·  updated 5 d ago",
+            ),
+            (
+                "Merged",
+                "Done",
+                "closed",
+                ":large_green_circle: *Live*   Thread  ·  updated 5 d ago",
+            ),
+            (
+                "Shape the idea",
+                "Needs you",
+                "needs_you",
+                ":white_circle: *Shape*   Thread  ·  updated 5 d ago  ·  Shape the idea",
+            ),
+            (
+                "Shape the idea",
+                "Open",
+                "open",
+                ":white_circle: *Shape*   Thread  ·  updated 5 d ago  ·  Shape the idea",
+            ),
+        ] {
+            assert_eq!(said(stage, state, status), want);
+        }
+    }
+
+    #[test]
     fn a_thread_waiting_only_on_a_listed_decision_is_not_listed_again() {
         let doc = Uuid::new_v4();
         let waiting = |ids: Vec<Uuid>| {
@@ -1051,6 +1136,23 @@ mod tests {
             &json!({"stage":"Shape the idea","state":"Open"})
         ));
         assert!(!in_flight(&json!({"stage":"Merged","state":"Done"})));
+    }
+
+    #[test]
+    fn home_is_complete_only_when_every_change_list_answered() {
+        let decisions = json!({"mine":{"complete":true}});
+        let listed = json!({"changes":[],"errors":[]});
+        assert!(complete(&decisions, &listed));
+        assert!(!complete(&json!({"mine":{"complete":false}}), &listed));
+        // One repository did not answer; the others did.
+        let partly = json!({"changes":[{"id":"submission:1"}],
+            "errors":["Changes for a/b could not be loaded."]});
+        assert!(!complete(&decisions, &partly));
+        let failed = AppError::Unavailable("GitHub did not answer.".into());
+        assert!(!complete(&decisions, &unread_changes(&failed)));
+        for denied in [AppError::Forbidden, AppError::NotFound] {
+            assert!(complete(&decisions, &unread_changes(&denied)));
+        }
     }
 
     #[tokio::test]

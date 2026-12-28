@@ -190,6 +190,17 @@ pub(super) async fn publish(
         };
         match build(state, install, user, event).await {
             Ok(view) => (view, status, None),
+            // The member pressed nothing: a Home they may still read stays as it is.
+            Err(error)
+                if is_refresh
+                    && !matches!(
+                        error,
+                        AppError::Unauthorized | AppError::Forbidden | AppError::NotFound
+                    ) =>
+            {
+                tracing::warn!(%error, "Slack Home not redrawn");
+                return Ok(());
+            }
             Err(error) => (error_view(error), status, None),
         }
     };
