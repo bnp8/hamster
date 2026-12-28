@@ -1349,7 +1349,7 @@ impl Drop for Live {
         let dream_run = self.conversation.dream_run;
         let generation = self.generation;
         let route = self.conversation.minion.as_ref().map(|route| route.binding);
-        runtime.spawn(async move {
+        runtime.spawn(studio_core::db_pool::part("transcript copy", async move {
             if let Err(error) = store(
                 &state.pool,
                 state.config.origin(),
@@ -1364,7 +1364,7 @@ impl Drop for Live {
             {
                 tracing::debug!(%error, "streamed pieces left for the next transcript copy");
             }
-        });
+        }));
     }
 }
 

@@ -548,7 +548,7 @@ impl Continuing {
         let renewal = {
             let pool = pool.clone();
             let token = token.clone();
-            tokio::spawn(async move {
+            studio_core::db_pool::spawn("follow-up hold", async move {
                 let until = Instant::now() + continuing_renewal_limit();
                 loop {
                     tokio::time::sleep(Duration::from_secs_f64(continuing_lease() / 3.0)).await;
