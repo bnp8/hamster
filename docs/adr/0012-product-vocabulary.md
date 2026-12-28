@@ -59,7 +59,7 @@ evidence and at most one author's private evidence, runs in that author's isolat
 confined `vocabulary-dream:<project>` conversation (only `vocabulary.dream_snapshot`
 and `vocabulary.dream_propose`), and proposes once. Rust verifies the whole batch:
 evidence cited and leased; new names verbatim in cited evidence or the code's
-identifiers; definitions supported; anchors offered and resolving; no duplicate of an
+identifiers; definitions supported; anchors offered and resolving (others are left out); no duplicate of an
 existing term; no undeclared collision; no suppressed wording; no links (terms never
 carry rules); no instruction-shaped text; current content hashes; human-made terms may
 only gain names and anchors; review operations proven (dangling twice, unused 90 days,
