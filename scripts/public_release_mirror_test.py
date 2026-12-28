@@ -926,10 +926,14 @@ esac
         self.command("python3", f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
         self.mac_catalog(OSS + "v0.1.44-update-poll.1/system-native-local-darwin-arm64-system-helper-b390.tar.gz")
         with mock.patch.object(os, "defpath", "/usr/bin:/bin"):
+            result = self.run_install(system="Darwin", machine="arm64", SYSTEM_SKIP_INSTALL="", SYSTEM_SKIP_DOCKER_CHECK="1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("install: this Mac needs Apple's Command Line Tools", result.stderr)
+            self.assertFalse(self.log.exists())
+            # Installing only the CLI never runs git.
             result = self.run_install(system="Darwin", machine="arm64")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("install: this Mac needs Apple's Command Line Tools", result.stderr)
-        self.assertFalse(self.log.exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "home/.local/bin/system").is_file())
 
     def test_a_mac_with_its_own_git_and_python3_installs_without_command_line_tools(self):
         self.command("xcode-select", "#!/bin/sh\nexit 2\n")
@@ -937,9 +941,9 @@ esac
         self.command("python3", f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
         self.mac_catalog(OSS + "v0.1.44-update-poll.1/system-native-local-darwin-arm64-system-helper-b390.tar.gz")
         with mock.patch.object(os, "defpath", "/usr/bin:/bin"):
-            result = self.run_install(system="Darwin", machine="arm64")
+            result = self.run_install(system="Darwin", machine="arm64", SYSTEM_SKIP_INSTALL="", SYSTEM_SKIP_DOCKER_CHECK="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.root / "home/.local/bin/system").is_file())
+        self.assertEqual((self.root / "home/.local/bin/system.args").read_text(), "install\n")
 
     def mac_catalog(self, uri):
         value = json.loads(self.catalog.read_bytes())
