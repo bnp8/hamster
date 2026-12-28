@@ -1933,6 +1933,53 @@ async fn postgres_agent_invites_to_chosen_projects_in_one_call() -> anyhow::Resu
     .await
 }
 
+/// Several addresses in one call: one the database refuses says to check it in
+/// Settings > People, without the internal cause, and the next one is still invited.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; isolated schema and a fixture identity service"]
+async fn postgres_a_failed_address_in_a_list_does_not_stop_the_next() -> anyhow::Result<()> {
+    const TEST: &str =
+        "system_mcp::tests::postgres_a_failed_address_in_a_list_does_not_stop_the_next";
+    if mailing_identity_child(TEST).await? {
+        return Ok(());
+    }
+    studio_db::test_util::isolated("mcp_failed_invitation_in_a_list", |pool| async move {
+        let tenant = MailingTenant::new(pool.clone()).await?;
+        for refuse in [
+            "CREATE FUNCTION refuse_first() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'fixture internal cause'; END $$",
+            "CREATE TRIGGER refuse_first BEFORE INSERT ON identity_invitations FOR EACH ROW \
+             WHEN (NEW.email='first@example.test') EXECUTE FUNCTION refuse_first()",
+        ] {
+            sqlx::query(refuse).execute(&pool).await?;
+        }
+        let bulk = json!({"path":"invitations?email=first@example.test,second@example.test"});
+        let reply = tenant.call("create", bulk).await?;
+        println!("{}", reply["structuredContent"]);
+        assert_eq!(reply["isError"], false, "{reply}");
+        let listed = &reply["structuredContent"]["invitations"];
+        assert_eq!(listed[1]["email"], "second@example.test", "{reply}");
+        assert_eq!(listed[1]["sent"], true, "{reply}");
+        assert_eq!(reply["structuredContent"]["invited"], 1, "{reply}");
+        let stored: Vec<String> = sqlx::query_scalar("SELECT email FROM identity_invitations")
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(stored, ["second@example.test"]);
+        assert_eq!(
+            listed[0],
+            json!({
+                "email": "first@example.test",
+                "sent": false,
+                "error": "We couldn't confirm the invitation. Check this address in Settings > People.",
+            }),
+            "{reply}"
+        );
+        assert!(!reply.to_string().contains("fixture internal cause"), "{reply}");
+        Ok(())
+    })
+    .await
+}
+
 /// Studio's own stored invitations never depend on the mail check: with the mail-provider
 /// read failing, or answering that no provider is active, `read members` still lists the
 /// pending invitation and revocation still works. A failed read is the identity request's

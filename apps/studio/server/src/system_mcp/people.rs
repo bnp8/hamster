@@ -267,7 +267,7 @@ pub(super) async fn invite(
             }),
             Err(error @ (AppError::Database(_) | AppError::Internal(_))) => {
                 tracing::error!(%error, "An invitation among several failed");
-                json!({"email": email, "sent": false, "error": "The invitation could not be sent. Try this address again."})
+                json!({"email": email, "sent": false, "error": "We couldn't confirm the invitation. Check this address in Settings > People."})
             }
             Err(error) => json!({"email": email, "sent": false, "error": error.to_string()}),
         };
