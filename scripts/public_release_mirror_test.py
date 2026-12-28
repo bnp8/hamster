@@ -798,6 +798,23 @@ esac
         self.assertIn("Permission denied", result.stderr)
         self.assertEqual(os.listdir(folder), [])
 
+    def test_a_folder_in_the_programs_place_stops_the_install(self):
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                prefix = self.root / f"prefix-{linked}"
+                program = prefix / "bin/system"
+                folder = self.root / "elsewhere" if linked else program
+                folder.mkdir(parents=True)
+                if linked:
+                    program.parent.mkdir(parents=True)
+                    program.symlink_to(folder)
+                result = self.run_install(SYSTEM_PREFIX=str(prefix), SYSTEM_SKIP_LANDLOCK_CHECK="1")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, f"install: {program} is a folder; move it away, "
+                                                "then run this installer again.\n")
+                self.assertEqual(os.listdir(prefix / "bin"), ["system"])
+                self.assertEqual(os.listdir(folder), [])
+
     def test_a_copy_that_still_finds_the_program_busy_names_what_holds_it(self):
         prefix = self.root / "prefix"
         for error, told in (

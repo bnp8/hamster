@@ -309,6 +309,8 @@ tar -xzf "$ARCHIVE" -C "$WORK/archive"
 [ -f "$WORK/archive/bin/system" ] && [ ! -L "$WORK/archive/bin/system" ] ||
   { echo "install: bootstrap archive does not contain bin/system" >&2; exit 1; }
 mkdir -p "$PREFIX/bin"
+[ ! -d "$PREFIX/bin/system" ] ||
+  { echo "install: $PREFIX/bin/system is a folder; move it away, then run this installer again." >&2; exit 1; }
 # Moved into place in one step, so a running system command keeps the file it started from.
 # A folder that takes no new file can still hold a program this user may write over.
 NEW=""
