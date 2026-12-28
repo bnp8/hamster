@@ -911,23 +911,35 @@ esac
 
     def test_a_mac_without_command_line_tools_is_told_before_python3_runs(self):
         self.command("xcode-select", "#!/bin/sh\nexit 2\n")
+        self.command("git", "#!/bin/sh\nexit 0\n")
         self.mac_catalog(OSS + "v0.1.44-update-poll.1/system-native-local-darwin-arm64-system-helper-b390.tar.gz")
         with mock.patch.object(os, "defpath", "/usr/bin:/bin"):
             result = self.run_install(system="Darwin", machine="arm64")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("git and python3 on this Mac need Apple's Command Line Tools", result.stderr)
+        self.assertIn("install: this Mac needs Apple's Command Line Tools", result.stderr)
         self.assertIn("run xcode-select --install", result.stderr)
         self.assertIn("sudo softwareupdate -i", result.stderr)
         self.assertFalse(self.log.exists())
 
-    def test_a_mac_without_command_line_tools_is_told_whichever_python3_it_has(self):
+    def test_a_mac_with_its_own_python3_is_told_when_git_needs_the_command_line_tools(self):
         self.command("xcode-select", "#!/bin/sh\nexit 2\n")
         self.command("python3", f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
         self.mac_catalog(OSS + "v0.1.44-update-poll.1/system-native-local-darwin-arm64-system-helper-b390.tar.gz")
-        result = self.run_install(system="Darwin", machine="arm64")
+        with mock.patch.object(os, "defpath", "/usr/bin:/bin"):
+            result = self.run_install(system="Darwin", machine="arm64")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("git and python3 on this Mac need Apple's Command Line Tools", result.stderr)
+        self.assertIn("install: this Mac needs Apple's Command Line Tools", result.stderr)
         self.assertFalse(self.log.exists())
+
+    def test_a_mac_with_its_own_git_and_python3_installs_without_command_line_tools(self):
+        self.command("xcode-select", "#!/bin/sh\nexit 2\n")
+        self.command("git", "#!/bin/sh\nexit 0\n")
+        self.command("python3", f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
+        self.mac_catalog(OSS + "v0.1.44-update-poll.1/system-native-local-darwin-arm64-system-helper-b390.tar.gz")
+        with mock.patch.object(os, "defpath", "/usr/bin:/bin"):
+            result = self.run_install(system="Darwin", machine="arm64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "home/.local/bin/system").is_file())
 
     def mac_catalog(self, uri):
         value = json.loads(self.catalog.read_bytes())
