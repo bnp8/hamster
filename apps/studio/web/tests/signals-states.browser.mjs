@@ -46,7 +46,8 @@ async function fixture(width, options) {
     const path = url.pathname.slice(base.length + 1);
     if (!path) return body(route, { items: incidents });
     if (path === "sources") return body(route, { items: [{ scope: "product", environment: "qa" }] });
-    if (path === `traces/${traceId}`) return body(route, { spans: [entries.traces] });
+    if (path === `traces/${traceId}/errors`) return (options.traceErrors ?? (() => body(route, { available: true, items: [] })))(route, url.searchParams);
+    if (path === `traces/${traceId}`) return body(route, { spans: options.spans ?? [entries.traces] });
     if (path.startsWith("incidents/")) return body(route, { releases: [] });
     if (path.startsWith("issues/")) return body(route, { finding: { summary: "Queue errors" }, occurrences: [], incidents: [], investigations: [], resolutions: [] });
     return options.list(route, path, url.searchParams);
@@ -142,7 +143,7 @@ async function emptyPage(width, view, lastPage, outcome = "empty") {
     const more = page.getByRole("button", { name: "Load more", exact: true });
     const emptyMessage = view === "errors"
       ? "No matching errors. For app failures, check Traces or Incidents."
-      : `No matching ${view}.`;
+      : `No ${view} in this time range.`;
     const empty = page.getByText(emptyMessage, { exact: true });
     if (outcome === "failure") {
       const retry = page.getByRole("button", { name: "Retry", exact: true });
@@ -181,7 +182,7 @@ async function emptyErrorsLinks(width) {
   try {
     await page.goto(`${origin}#signals&view=errors`);
     const empty = page.locator('.signals-results [data-slot="empty-description"]');
-    const sentence = page.getByText("No matching errors. For app failures, check Traces or Incidents.", { exact: true });
+    const sentence = page.getByText("No errors in this time range. For app failures, check Traces or Incidents.", { exact: true });
     for (const name of ["Traces", "Incidents"]) {
       await sentence.waitFor();
       await empty.getByRole("link", { name, exact: true }).click();
@@ -189,6 +190,50 @@ async function emptyErrorsLinks(width) {
       await page.goBack();
       await page.getByRole("tab", { name: "Errors", exact: true, selected: true }).waitFor();
     }
+  } finally { await page.close(); }
+}
+
+async function filteredPage(width) {
+  const reads = [];
+  const page = await fixture(width, { list(route, path, params) { reads.push(Object.fromEntries(params)); return body(route, { items: [] }); } });
+  await page.goto(`${origin}#signals&view=traces`);
+  const timeRange = page.getByRole("combobox", { name: "Time range", exact: true });
+  return { page, reads, timeRange,
+    says: text => page.locator('.signals-results [data-slot="empty-description"]').getByText(text, { exact: true }).waitFor(),
+    range: async name => { await timeRange.click(); await page.getByRole("option", { name, exact: true }).click(); },
+    filters: page.getByRole("button", { name: "Filters", exact: true }),
+    search: page.getByRole("textbox", { name: "Search traces", exact: true }),
+    service: page.getByRole("textbox", { name: "Service", exact: true }),
+    status: page.getByRole("group", { name: "Status", exact: true }) };
+}
+
+async function emptyWords(width) {
+  const { page, reads, says, filters, search, service, status } = await filteredPage(width);
+  try {
+    await says("No traces in this time range.");
+    await search.fill("queue");
+    await says("No matching traces.");
+    await search.fill("");
+    await filters.click();
+    assert.equal(await service.getAttribute("placeholder"), "Full service name");
+    await service.fill("   ");
+    await page.waitForTimeout(400);
+    await says("No traces in this time range.");
+    await service.fill("stud");
+    await says("No matching traces. Service matches full names only.");
+    await status.getByRole("button", { name: "No status", exact: true }).click();
+    await says("No matching traces.");
+    assert.deepEqual([reads.at(-1).service, reads.at(-1).status], ["stud", "unset"]);
+    await page.keyboard.press("Escape");
+    await page.getByRole("tab", { name: "Incidents", exact: true }).click();
+    await filters.click();
+    assert.equal(await service.getAttribute("placeholder"), null, "Incidents match part of a service name");
+    await says("No matching incidents.");
+    const applied = page.locator(".list-panel-toolbar").getByRole("combobox", { name: "Service", exact: true });
+    await service.fill("zebra");
+    assert.equal(await applied.innerText(), "Service: zebra", "Incidents filter as the service is typed, and the set filter keeps up");
+    await service.fill("");
+    assert.equal(await applied.count(), 0, "Emptying the service takes its set filter away at once");
   } finally { await page.close(); }
 }
 
@@ -352,6 +397,84 @@ async function searchWithErrorOpen(width) {
   } finally { await page.close(); }
 }
 
+async function traceErrors(width) {
+  const error = { error_type: "StorageError", message: "Could not store <b>the</b> file", stacktrace: Array.from({ length: 40 }, (_, line) => `    at step${line} (/app/${"long-".repeat(20)}file.js:${line}:1)`).join("\n"), cut: false };
+  const open = async (options, name, check) => {
+    const reads = [];
+    const page = await fixture(width, { list: route => body(route, { items: [] }), ...options, traceErrors: (route, params) => {
+      reads.push(Object.fromEntries(params));
+      return options.answer(route);
+    } });
+    try {
+      const hash = new URLSearchParams({ signals: "", view: "traces", signal: traceId, scope: "product", environment: "qa",
+        start: new Date(now - hour).toISOString(), end: new Date(now).toISOString(), ...options.hash });
+      await page.goto(`${origin}#${hash}`);
+      const detail = page.getByRole("region", { name: "Trace details" });
+      await detail.getByText(options.spans?.length === 0 ? "No spans found in this time range." : "Span ID", { exact: true }).waitFor();
+      await check(detail, page, reads);
+      await capture(page, `trace-errors-${name}`);
+    } finally { await page.close(); }
+  };
+  const answer = data => route => body(route, { available: true, items: [], truncated: false, ...data });
+  const healthy = [{ ...entries.traces, status: "ok" }];
+  const says = text => detail => detail.getByRole("region", { name: "Error", exact: true }).getByText(text, { exact: true }).waitFor();
+  const silent = expected => async (detail, page, reads) => {
+    await page.waitForTimeout(100);
+    assert.equal(await detail.getByRole("heading", { name: /^Errors?$/ }).count(), 0);
+    assert.equal(reads.length > 0, expected);
+  };
+  await open({ answer: answer({ items: [error] }) }, "text", async (detail, page, reads) => {
+    await says(error.message)(detail);
+    const stack = detail.getByRole("region", { name: "Stack", exact: true });
+    assert.equal(await stack.textContent(), error.stacktrace);
+    await detail.getByRole("button", { name: "Copy", exact: true }).focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await stack.evaluate(element => element === document.activeElement && element.scrollHeight > element.clientHeight), true);
+    const opened = reads.length;
+    await page.clock.setFixedTime(now + minute);
+    await page.evaluate(() => { window.dispatchEvent(new Event("visibilitychange")); });
+    await page.waitForTimeout(100);
+    assert.equal(reads.length, opened, "Window focus does not read the errors again");
+    assert.equal(reads[0].environment, "qa");
+  });
+  await open({ answer: answer({ items: [{ ...error, message: "", stacktrace: "", cut: true }] }) }, "too-long", says("The error text was too long to show."));
+  await open({ answer: answer({ items: [error, { ...error, error_type: "Other" }], truncated: true }) }, "several", async detail => {
+    await detail.getByRole("region", { name: "Stack 2", exact: true }).waitFor();
+    await detail.getByText("More errors were recorded in this trace.", { exact: true }).waitFor();
+  });
+  await open({ answer: answer({}) }, "no-text", says("The app sent no message or stack for this error."));
+  await open({ answer: answer({ available: false }) }, "older", says("Error details are not available on this installation yet."));
+  await open({ answer: answer({ available: false }), spans: healthy }, "older-healthy", silent(true));
+  await open({ answer: answer({}), spans: healthy }, "healthy", silent(true));
+  await open({ answer: answer({ items: [error] }), spans: [] }, "log-only", says(error.message));
+  const platform = [{ ...entries.traces, scope: "system" }];
+  await open({ answer: answer({ items: [error] }), spans: platform, hash: { scope: "system" } }, "platform", silent(false));
+  await open({ answer: answer({ items: [error] }), spans: platform, hash: { scope: "" } }, "platform-unscoped", silent(false));
+  // Text that comes after the spans are on screen does not move them.
+  for (const [items, line] of [[[error], "StorageError"], [[], "No errors were recorded in this trace."]]) {
+    let send;
+    const held = new Promise(resolve => { send = resolve; });
+    await open({ spans: healthy, answer: async route => { await held; await answer({ items })(route); } }, `late-${items.length}`, async detail => {
+      const top = () => detail.getByRole("heading", { name: "Spans", exact: true }).evaluate(element => element.getBoundingClientRect().top);
+      await says("Loading error details…")(detail);
+      const before = await top();
+      send();
+      await says(line)(detail);
+      assert.equal(await top(), before, "Late error text does not move the spans");
+      if (!items.length) return;
+      await detail.getByRole("button", { name: "Show", exact: true }).click();
+      await says(error.message)(detail);
+    });
+  }
+  let down = true;
+  await open({ spans: healthy, answer: route => down ? body(route, { error: "Signals couldn't load telemetry." }, 503) : answer({ items: [error] })(route) }, "retry", async detail => {
+    await detail.getByRole("alert").getByText("Error details could not be loaded.", { exact: true }).waitFor();
+    down = false;
+    await detail.getByRole("button", { name: "Retry", exact: true }).click();
+    await says(error.message)(detail);
+  });
+}
+
 async function incidentClose(width, manager, status) {
   const page = await fixture(width, { manager });
   try {
@@ -359,6 +482,77 @@ async function incidentClose(width, manager, status) {
     await page.getByRole("heading", { name: status === "open" ? "Queue errors" : "Queue recovered", exact: true }).waitFor();
     if (!manager && status === "open") await capture(page, "incident-close-access");
     assert.equal(await page.getByRole("button", { name: "Close incident", exact: true }).count(), manager && status === "open" ? 1 : 0);
+  } finally { await page.close(); }
+}
+
+async function investigateOff(width, view) {
+  const signal = view === "traces" ? traceId : JSON.stringify([entries.metrics.name, entries.metrics.type, entries.metrics.unit]);
+  let handoff = { on: false, canManage: false };
+  let unreadable = false;
+  const page = await fixture(width, { manager: true, list: (route, path) => body(route, path === "metrics/series"
+    ? { step_seconds: 60, attributes: [], series: [{ label: "queue", points: [{ timestamp, value: 35 }] }] } : { items: [] }) });
+  await page.route(`**${base}/handoff`, route => {
+    if (route.request().method() === "PUT") handoff = { on: true, operator: false, canManage: true, active: true, stopped: null,
+      startWork: false, canStartWork: true, repository: true, turnedOnBy: { id: "viewer", name: "Viewer", at: timestamp } };
+    return unreadable ? body(route, { error: "Signals is unavailable." }, 503) : body(route, handoff);
+  });
+  try {
+    await page.goto(`${origin}#${new URLSearchParams({ signals: "", view, signal })}`);
+    const detail = page.locator('[data-panel-id="detail"]');
+    const investigate = detail.getByRole("button", { name: "Investigate", exact: true });
+    await detail.getByText("Investigate is off for this project. A member who manages this project’s access can turn on “Analyze new incidents” in Telemetry settings.", { exact: true }).waitFor();
+    assert.equal(await investigate.count(), 0, "Investigate is not offered while it cannot run");
+    handoff = { on: false, canManage: true };
+    await page.reload();
+    await detail.getByText("Investigate is off for this project. Turn on “Analyze new incidents” in Telemetry settings.", { exact: true }).waitFor();
+    await detail.getByRole("link", { name: "Telemetry settings", exact: true }).click();
+    await page.getByRole("switch", { name: "Analyze new incidents", exact: true }).click();
+    await page.getByText("Running as you.", { exact: true }).waitFor();
+    await page.goBack();
+    await investigate.click({ trial: true });
+    const stopped = { on: true, operator: false, active: false, startWork: false, canStartWork: false, repository: true, turnedOnBy: { id: "other", name: "Other", at: timestamp } };
+    for (const [state, says] of [
+      [{ ...stopped, canManage: true, stopped: "connection" }, "If you can create work and run agents here, press Restart beside “Analyze new incidents” in Telemetry settings."],
+      [{ ...stopped, canManage: false, stopped: "access" }, "A member who can manage access, create work and run agents here can press Restart beside “Analyze new incidents” in Telemetry settings."],
+      [{ on: true, operator: true, canManage: false, active: false, stopped: "connection" }, "See why in Telemetry settings."],
+    ]) {
+      handoff = state;
+      await page.reload();
+      await detail.getByText(`Investigate has stopped for this project. ${says}`, { exact: true }).waitFor();
+      if (state.canManage) await capture(page, `investigate-stopped-${view}`);
+      assert.equal(await investigate.count(), 0, "Investigate is not offered while its hand-off waits for a person");
+    }
+    for (const recovers of ["signals", "cursor"]) {
+      handoff = { ...stopped, canManage: true, stopped: recovers };
+      await page.reload();
+      await investigate.click({ trial: true });
+    }
+    unreadable = true;
+    await page.reload();
+    await investigate.click({ trial: true });
+  } finally { await page.close(); }
+}
+
+// Create alert shows only on a record this member's alerts count.
+async function createAlert(width, view, { scope, platform, listed = true, refused = false, shown }) {
+  const span = { ...entries.traces, scope, attributes: { "http.response.status_code": "503" } };
+  const page = await fixture(width, { manager: listed, spans: [span],
+    list: (route, path) => body(route, { items: [path === "traces" ? span : { ...entries.errors, scope, environment: "qa" }] }) });
+  await page.route("**/api/v1/alerts", route => refused ? body(route, { error: "Alerts are unavailable." }, 503) : body(route, {
+    projects: listed ? [{ id: project, orgId: "org-1", name: "Studio", platform }] : [], agents: [], destinations: [], items: [],
+  }));
+  try {
+    const signal = view === "traces" ? traceId : "error-1";
+    const settings = page.waitForResponse("**/api/v1/alerts", { timeout: 2000 }).catch(() => {});
+    await page.goto(`${origin}#${new URLSearchParams({ signals: "", view, signal })}`);
+    await settings;
+    const detail = page.locator('[data-panel-id="detail"]');
+    await detail.getByText(view === "traces" ? "Span ID" : "Error code", { exact: true }).waitFor();
+    const create = detail.getByRole("button", { name: "Create alert", exact: true });
+    if (shown) await create.waitFor();
+    else await page.waitForTimeout(200);
+    await capture(page, `create-alert-${view}-${scope}-${platform ? "platform" : "ordinary"}-${listed ? "manager" : "member"}`);
+    assert.equal(await create.count(), shown ? 1 : 0);
   } finally { await page.close(); }
 }
 
@@ -391,6 +585,8 @@ async function errorMute(width, manager = true) {
       return;
     }
     await mute.click();
+    await page.getByText("Failing routes can still open incidents.", { exact: true }).waitFor();
+    await capture(page, "error-mute");
     assert.equal(await page.getByRole("button", { name: "7 days", exact: true }).getAttribute("aria-pressed"), "true");
     await page.getByLabel("Reason", { exact: true }).fill("Known issue");
     await page.getByRole("button", { name: "Mute", exact: true }).click();
@@ -418,6 +614,7 @@ try {
         [`empty page ${view}: cap`, () => emptyPage(width, view, 5)],
       ]),
       ["empty page errors: links", () => emptyErrorsLinks(width)],
+      ["empty words", () => emptyWords(width)],
       ["empty page: stops on a match", () => emptyPage(width, "traces", 3, "match")],
       ["empty page: retries a failed page", () => emptyPage(width, "traces", 2, "failure")],
       ["error detail retry", () => errorRetry(width)],
@@ -425,6 +622,16 @@ try {
         [`error continuation ${outcome}`, () => errorContinuation(width, outcome)]),
       ["keep paged error open", () => keepPagedErrorOpen(width)],
       ...(width === 1280 ? [["search with error open", () => searchWithErrorOpen(width)]] : []),
+      ["trace errors", () => traceErrors(width)],
+      ...["traces", "metrics"].map(view => [`investigate off ${view}`, () => investigateOff(width, view)]),
+      ...["traces", "errors"].flatMap(view => [
+        { scope: "product", platform: false, shown: true },
+        { scope: "system", platform: false, shown: false },
+        { scope: "system", platform: true, shown: true },
+        { scope: "product", platform: true, shown: false },
+        { scope: "product", platform: false, listed: false, shown: false },
+        { scope: "product", platform: false, refused: true, shown: false },
+      ].map(options => [`create alert ${view} ${options.scope} ${options.platform ? "platform" : "ordinary"} ${options.listed ?? true}${options.refused ? " refused" : ""}`, () => createAlert(width, view, options)])),
       ["member open incident", () => incidentClose(width, false, "open")],
       ["manager open incident", () => incidentClose(width, true, "open")],
       ["manager recovered incident", () => incidentClose(width, true, "recovered")],

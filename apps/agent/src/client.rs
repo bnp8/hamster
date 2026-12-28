@@ -32,11 +32,16 @@ impl std::error::Error for CapabilityError {}
 
 /// Studio's codes for a tool call it refused, kept for telemetry
 /// (`telemetry::failures::code`). Any other code of a non-admission call is dropped.
-const TOOL_REASONS: [&str; 3] = [
+const TOOL_REASONS: [&str; 4] = [
     "project_unclear",
     "search_query_missing",
     "search_query_too_long",
+    "verdict_contract_incomplete",
 ];
+
+/// Studio's code when no model fits a key this thread's sandbox holds, on `model.selection`
+/// alone (`ModelRefusal::ThreadHasNoModel`). The turn fails with Studio's sentence.
+pub(crate) const THREAD_HAS_NO_MODEL: &str = "thread_has_no_model";
 
 impl CapabilityError {
     /// `workspace.command` runs reads and writes under one name, so it counts as a write here.
@@ -57,6 +62,14 @@ impl CapabilityError {
     pub(crate) fn admission_reason(&self) -> Option<&str> {
         let code = self.code.as_deref()?;
         (self.admission_conflict() && ADMISSION_REASONS.contains(&code)).then_some(code)
+    }
+
+    /// Studio's sentence when it has no model for this thread ([`THREAD_HAS_NO_MODEL`]).
+    pub(crate) fn no_model_sentence(&self) -> Option<&str> {
+        (self.capability == "model.selection"
+            && self.status == reqwest::StatusCode::CONFLICT
+            && self.code.as_deref() == Some(THREAD_HAS_NO_MODEL))
+        .then_some(self.message.as_str())
     }
 
     /// An earlier Studio's sentence for an admission refusal it sent without a code, exactly
@@ -94,14 +107,15 @@ pub(crate) const ADMISSION_REASONS: &[&str] = &[
     "model_request_too_large",
 ];
 
-/// The agent's own reasons for the person, which no Studio answers with: a hosted call still
-/// rate limited when its wait is used up (`model_rate_limit::exhausted`). With
+/// The agent's own reasons for the person, which no Studio answers a model call with: a hosted
+/// call still rate limited when its wait is used up (`model_rate_limit::exhausted`). With
 /// [`ADMISSION_REASONS`] they are exactly the codes of the web app's refusal map.
 #[cfg(test)]
 pub(crate) const AGENT_REASONS: &[&str] = &[
     // Only an earlier agent sends this one.
     "model_provider_rate_limited",
     crate::model_rate_limit::TEAM_MODEL_CALLS_FULL_REASON,
+    crate::model_rate_limit::INSTALLATION_CREDIT_HELD_REASON,
     "team_model_out_of_credit",
     "team_model_key_invalid",
     "team_model_busy",
@@ -113,6 +127,11 @@ pub(crate) const AGENT_REASONS: &[&str] = &[
     "personal_model_out_of_credit",
     "personal_model_key_invalid",
     "personal_model_not_offered",
+    // `external_native::NotAdmitted`; both travel as their sentence, not as a code.
+    "outside_agent_not_allowed",
+    "outside_agent_check_failed",
+    // Studio's answer to the model choice (`model_selection::NoModel`), also as its sentence.
+    THREAD_HAS_NO_MODEL,
 ];
 
 /// The only call the built-in coding session makes to Studio: a model call's reservation.
@@ -904,6 +923,22 @@ impl StudioClient {
         self.context_for_turn_with_ttl(TURN_CONTEXT_CACHE_TTL).await
     }
 
+    /// The turn's context for a caller that met newer access rules than `policy`, which the
+    /// turn read. Drops what the turn keeps from then, so every later call of the turn sees
+    /// the new one too; one that another call already read again is used as it is.
+    pub(crate) async fn context_after(&self, policy: i64) -> anyhow::Result<ExecutionContext> {
+        if let Some(key) = self.turn_context_key()
+            && let Ok(mut cache) = turn_context_cache().lock()
+            && cache.get(&key).is_some_and(|entry| {
+                let kept = entry.cell.get();
+                kept.is_some_and(|context| context.policy_revision <= policy)
+            })
+        {
+            cache.remove(&key);
+        }
+        self.context_for_turn().await
+    }
+
     async fn context_for_turn_with_ttl(
         &self,
         ttl: std::time::Duration,
@@ -1164,7 +1199,11 @@ fn capability_error(
         Some(wait::UNREACHED_CODE.to_owned())
     } else {
         body.and_then(|body| body.get("code")?.as_str())
-            .filter(|code| admission || TOOL_REASONS.contains(code))
+            .filter(|code| {
+                admission
+                    || TOOL_REASONS.contains(code)
+                    || (capability == "model.selection" && *code == THREAD_HAS_NO_MODEL)
+            })
             .map(str::to_owned)
     };
     let retryable = admission
@@ -1387,6 +1426,32 @@ mod capability_result_tests {
             error.to_string(),
             "Studio projects.search 400 Bad Request: Nothing was searched: this call has no `query`."
         );
+    }
+
+    #[test]
+    fn only_the_model_choice_says_that_a_thread_has_no_model() {
+        let refused = |capability: &str, status: StatusCode| {
+            capability_result(
+                capability,
+                status,
+                br#"{"error":"This thread has no model.","code":"thread_has_no_model","retryable":false}"#,
+            )
+            .unwrap_err()
+            .downcast::<CapabilityError>()
+            .unwrap()
+        };
+        assert_eq!(
+            refused("model.selection", StatusCode::CONFLICT).no_model_sentence(),
+            Some("This thread has no model.")
+        );
+        for other in [
+            refused("model.selection", StatusCode::FORBIDDEN),
+            refused("team.get", StatusCode::CONFLICT),
+            refused("budget.reserve", StatusCode::CONFLICT),
+        ] {
+            assert_eq!(other.no_model_sentence(), None);
+            assert_eq!(other.admission_reason(), None);
+        }
     }
 
     #[test]

@@ -184,13 +184,14 @@ or the installation default, which is not a Settings choice) asks for 16,384
 ### Coding budget class
 
 A delivery sandbox's built-in coding session (coding harness `native`) runs inside the
-agent on the hosted model. Studio sends `hostedCoding: true` in a thread's desired
+agent, on the model of
+[built-in coding](#connections). Studio sends `hostedCoding: true` in a thread's desired
 environment only when the off-switch is not set and the installation is one of these:
 
 - it has an installation model (Bedrock or OpenRouter) on the hosted transport;
 - it has a brokered Vertex binding (`STUDIO_VERTEX_TRANSPORT=broker`);
-- it has no hosted transport. The session then calls the thread's model with the
-  credential placed in the sandbox and reserves nothing in Studio.
+- it has no hosted transport. The session then calls its model with the credential
+  placed in the sandbox and reserves nothing in Studio.
 
 Otherwise it is `false`, and the agent does not start the built-in coding session.
 Studio sends the same value in a thread's activation, and the owner places it in the
@@ -212,11 +213,22 @@ the value last sent).
 The coding session's `budget.reserve` carries `"class": "coding"`. Without `class`, a
 reservation is a conversation call, as before. Any other value is refused (403), and
 so is `class: "coding"` in three cases: the off-switch is set; the conversation is
-not a thread's delivery conversation (it has no `team_work` row); or the path is neither
-the installation's model (Bedrock or OpenRouter) nor brokered Vertex (the native
-transport, or the hosted broker `STUDIO_MODEL_*` without an installation model). On
-the hosted transport the session always calls the installation's model, whatever model
-Settings choose for the thread. A call that is interrupted after the provider may have
+not a thread's delivery conversation (it has no `team_work` row); or the path is none of
+the team's Default model, the installation's model (Bedrock or OpenRouter) and
+brokered Vertex.
+
+The agent reads its coding model from `model.selection` with `"job": "coding"`. The answer
+repeats `job` and holds either `selection` (null: the installation's model) or `refusal`,
+one or two sentences the thread shows. The reservation then carries `"codingModel": true`,
+and Studio refuses it (403) when the choice has changed since; it never moves the call to
+another model. An agent from before this names the installation's model without
+`codingModel` and still gets it. A Studio from before this ignores `job` and does not
+repeat it, so the agent keeps the installation's model (with no hosted transport, the
+thread's model). A call through the team's own connection is paid by the team to the
+provider. A call on the installation's model is paid through the installation's connection
+and charged to the workspace where the broker charges for that provider.
+
+A call that is interrupted after the provider may have
 received it is sent again at most twice in a row and ten times in one turn, each time
 with a new reservation, because it may be paid for twice.
 Like every reservation, it is tied to the conversation's current harness session and the thread's
@@ -292,8 +304,9 @@ provider, against fakes of Studio and the broker:
 
 - Chat runs for Anthropic, OpenAI, OpenRouter, Tuara, Vertex and Bedrock. The table
   expects a refusal for ChatGPT, which the hosted transport does not carry.
-- The built-in coding session runs for Vertex, Bedrock and OpenRouter. The other
-  providers have a reason in `native_coding/hosted.rs`, which the member reads.
+- The built-in coding session runs for the installation's Vertex, Bedrock and OpenRouter
+  models, and for a team's own OpenRouter, Tuara, OpenAI, Anthropic and compatible
+  connections. ChatGPT is refused with a sentence that the member reads.
 
 A new provider does not compile until it has its rows. The chat rows prove the transport of
 each provider. They call a model that the test builds, so they do not prove how the agent
@@ -330,7 +343,13 @@ row, and a Delivery choice saved before it was removed is not read or shown (sav
 one is refused). The delivery agent keeps its own fixed reasoning level. **Default**
 (the role `system`) is what Discovery uses when it has no choice of its own or its
 saved provider was since switched or revoked (or no longer offers its model), and
-what a thread's work outside a thread environment uses. With the hosted model
+what a thread's work outside a thread environment uses. Built-in coding, which writes the code
+in a thread when no Claude, Codex or Cursor subscription is connected, has no row: it uses
+the instance's Default and the connection saved there, then the installation model. It
+never uses the Discovery choice or a personal one. A Default that cannot write code (its
+connection is gone, it is a ChatGPT sign-in, or the model calls no tools or reads fewer
+than 64,000 tokens at once) stops the session with a sentence in the thread and is not
+replaced by another model. With the hosted model
 transport and no `STUDIO_PROVIDER_CREDENTIALS_CONFIG`, no row can be saved.
 Personal role choices inherit the personal System default, then instance
 role and System defaults, then the installation model. Instance choices inherit
@@ -493,12 +512,33 @@ not rebuild it from history, and the thread's stored failure text (below) is wha
 stays. Studio's tests check that the map holds exactly Studio's table, and the
 Agent's tests that its codes (`ADMISSION_REASONS` and `AGENT_REASONS`) are exactly the map's.
 
-Several codes in the table are the Agent's own and Studio never answers with them. When a
-hosted call is still rate limited after the Agent's wait (`apps/agent/src/model_rate_limit.rs`:
+Several codes in the table are the Agent's own and Studio never answers with them.
+`outside_agent_not_allowed` and `outside_agent_check_failed` are about a message of an outside
+agent: Studio did not admit its connection, or gave the Agent no answer about it. That turn
+fails before any model call or tool, the conversation stays open, and the next message asks
+Studio again. The Agent sends both as their sentence in the failed turn's `message`.
+
+`thread_has_no_model` is Studio's answer to `model.selection`, not to a model call, on an
+installation without the hosted transport and without an installation model. There a thread's
+sandbox holds one key per provider, and the starter's own key takes the place of the team's. The
+team's chosen model stays when both keys are for the same provider; the person's key pays. When no
+chosen model fits a key the sandbox holds, the thread runs on the Agent's packaged model. Studio
+refuses it only when that model certainly has no key. An installation can give its sandboxes a key
+of its own (the owner's `--model-provider`), which Studio does not know, so the Agent says in
+`packagedKeyMissing` whether it has none. A connection from Settings in the same place replaces
+that key, and then the connection decides. Without the field, from an older Agent, nothing is
+refused. The Agent sends this refusal as its sentence too. The sentence names two pages by their
+Settings path: the person's own connections, and the team's models, which only an administrator
+can change. The thread, Chief, the cards and Slack draw both as links, and a connected agent gets
+them in `attention.waitingFor.settings`.
+
+When a hosted call is still rate limited after the Agent's wait (`apps/agent/src/model_rate_limit.rs`:
 up to 120 seconds, following the provider's `Retry-After` or `X-RateLimit-Reset`, which the
 model broker passes on as `retryAfterMs`), the failed turn carries
-`team_model_busy` (the provider limited it) or `team_model_calls_full` (the
-team's share of the broker was full). A long-lasting provider class (`credit`, `key`,
+`team_model_busy` (the provider limited it), `team_model_calls_full` (the
+team's share of the broker was full) or `installation_credit_held` (calls that still ran held the
+rest of the credit; it needs `agent-harness` level 11, and a broker below level 8 sends no class for
+it, so the Agent reads a full share). A long-lasting provider class (`credit`, `key`,
 `model_not_found`) fails at once as `team_model_out_of_credit`, `team_model_key_invalid` or
 `team_model_not_offered`. On a person's own provider connection the same classes fail as
 `personal_model_out_of_credit`, `personal_model_key_invalid` or `personal_model_not_offered`,
@@ -522,8 +562,9 @@ A reader that has the turn's events names the model in the rate-limit sentence: 
 model, without the provider's part ("Claude Sonnet 4.6" for
 `bedrock/us.anthropic.claude-sonnet-4-6`), and the model id without its outer router only when
 no catalog names it; one that has only the failed event says "the selected model". The web app
-asks `GET /api/v1/models/rate-limit-hint?model=<reference>` for the name and the link. Every
-surface links "choose another model in Settings" to the model choice the person can change:
+asks `GET /api/v1/models/rate-limit-hint?model=<reference>&conversation=<id>` for the name and
+the link. Every surface links "choose another model in Settings" to the model choice the person
+can change:
 the instance's Inference page for an installation administrator, their own for anyone else.
 The web app draws it as a link, a Discovery ask's error carries it absolute as
 `failure.settings` (`{"label","url"}`) for an agent to pass on, and a Slack ask's reply draws
@@ -532,10 +573,19 @@ model choice serves their Chief conversations, their asks (Slack asks included) 
 thread deliveries, so the personal link always reaches the model that failed. A full team
 share names no Settings step, because another model shares the same limit.
 
+A conversation that does not fit in the model's context (`conversation_too_long`,
+`model_context_too_small`) links "choose a model with a larger context in Settings" in the same
+three places. It can come from any connection. Where a member's own choice does not serve the
+conversation (an installation without the hosted broker, or isolated work), only an
+administrator can change the model: the sentence then says "ask an administrator" and has no
+link (`askAdministrator` in the hint). `apps/studio/web/src/turn-failures.json` holds both
+wordings. The agent's own sentence names no page, because it does not know Studio's address.
+
 | Code | State that produces it | Who can act |
 |---|---|---|
 | `model_provider_rate_limited` | An earlier Agent still sent this after a provider rate limit | Nobody: a later message works, or the person chooses another model |
 | `team_model_calls_full` | The team's share of the model broker is still full after the Agent waited | Nobody: a later message works |
+| `installation_credit_held` | Calls that still run hold the rest of the organization's credit after the Agent waited | Nobody: a later message works |
 | `team_model_busy` | The model is still rate limited after the Agent waited | Nobody: a later message works |
 | `team_model_out_of_credit` | The team's model account is out of credit | An instance admin: restore credit on the team's model |
 | `team_model_key_invalid` | The team's model key no longer works | An instance admin: replace the key |

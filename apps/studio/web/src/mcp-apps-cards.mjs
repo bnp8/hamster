@@ -2,10 +2,10 @@
 // The server declares each result's kind and title in `_meta["supabuild/card"]` and sorts its lists.
 import { checkGuidance, wording } from "./verdict-intent.mjs";
 import { FROM_A_CARD, knowledgeHash, knowledgeRoute, standingLabel } from "./knowledge.mjs";
-import { splitFrontmatter } from "./markdown.mjs";
+import { settingsParts, splitFrontmatter } from "./markdown.mjs";
 import { displayTitle } from "./display-title.mjs";
 import { shortDate } from "./reader-dates.mjs";
-import { changeLabels } from "./change-labels.mjs";
+import { changeLabel, changeLabels } from "./change-labels.mjs";
 import { repositoryLabel } from "./repository-label.mjs";
 import { walkthroughImage } from "./walkthrough-line.mjs";
 import surfaceWords from "./surface-words.mjs";
@@ -717,7 +717,7 @@ function verdictPanel(data, studioOrigin) {
   }
   const guidance = checkGuidance(data, !!evidence && actions.includes("try_again"));
   if (guidance) summary = [summary, guidance].filter(Boolean).join(" ");
-  if (mode === "enforce" && merge.allowed === false) summary = [summary, words.waits].filter(Boolean).join(" ");
+  if (mode === "enforce" && merge.allowed === false) summary = [summary, words.waits, text(status.next_step)].filter(Boolean).join(" ");
   return {
     state, label: fixingNow ? words.inProgress : labels[state],
     tone: state === "passed" ? "done" : fixingNow || ["not_run", "running", "out_of_date"].includes(state) ? "waiting" : "attention",
@@ -727,6 +727,7 @@ function verdictPanel(data, studioOrigin) {
     retryUrl: evidence && actions.includes("try_again") ? `${evidence}&action=refresh` : "",
     reviseUrl: evidence && actions.includes("revise_contract") ? `${evidence}&action=revise_contract` : "",
     followUpUrl: url(object(merge.follow_up_thread).url),
+    settingsNote: text(status.settings_note), settingsUrl: url(object(status.mode).settings_url),
   };
 }
 
@@ -743,7 +744,7 @@ export function sourceChange(value, studioOrigin) {
     id: text(data.id),
     provider: text(data.provider),
     state,
-    label: changeLabels[state],
+    label: changeLabel({ state, checksWait: object(data.checksWait) }),
     title: text(data.title),
     canReview: data.canReview === true,
     canApprove: data.canApprove === true,
@@ -780,6 +781,7 @@ export function changeRows(changes) {
 export function threadCard(data, meta) {
   const source = object(data);
   const attention = object(source.attention);
+  const closedLabel = object(attention.status).key === "closed" ? text(object(attention.status).label) : "";
   const waiting = object(attention.waitingFor);
   const questions = list(source.questions).map(object).map(item => ({ id: text(item.id), question: text(item.question), answer: text(item.answer) }));
   const deliveries = list(source.deliveries).map(object).map(item => ({
@@ -807,8 +809,8 @@ export function threadCard(data, meta) {
     kind: "thread",
     threadId: text(source.threadId),
     title: displayTitle(source, "Untitled thread"),
-    state: text(attention.state) || "Working",
-    stage: distinctStage(text(attention.state) || "Working", text(attention.stage)),
+    state: closedLabel || text(attention.state) || "Working",
+    stage: closedLabel ? "" : distinctStage(text(attention.state) || "Working", text(attention.stage)),
     work: text(source.state),
     waiting: text(waiting.message),
     actionRequired: waiting.actionRequired === true,
@@ -851,7 +853,7 @@ export const THREAD_WORDS = {
     followUp: "If you merge now, Chief stops the fixes and opens a follow-up thread.",
     waits: "Merge waits for the contract to pass.", openFollowUp: "Open follow-up thread",
     title: "Verdict", contract: "Contract", locked: "Locked", open: "Open in Studio", evidence: "Open evidence",
-    revise: "Revise contract", request: "Ask for more evidence", retry: "Try again",
+    revise: "Revise contract", request: "Ask for more evidence", retry: "Try again", openVariables: "Open project variables",
   },
   delivered: "Delivered",
   media: (images, videos) => [images > 0 && `${images} ${images === 1 ? "image" : "images"}`, videos > 0 && `${videos} ${videos === 1 ? "video" : "videos"}`].filter(Boolean).join(" · "),
@@ -872,7 +874,7 @@ export const THREAD_WORDS = {
   reviewChangeInStudio: surfaceWords.reviewChangeInStudio,
   needsWrite: project => `Submitting for review needs write access to Git${project ? ` on ${project}` : ""}.`,
   needsMerge: (project, canReview) => `${canReview ? "You can review; approving" : "Approving"} needs merge access${project ? ` on ${project}` : ""}.`,
-  needsAdmin: "Approving a pull request here needs organization admin access in Hamster.",
+  needsPullRequestMerge: "Approving a pull request needs merge access to Git on this project and write access to the repository on GitHub. An admin of this instance can also approve it.",
   held: "This change needs attention in Hamster.",
   showMedia: "Show the media",
   earlier: "Earlier on this thread",
@@ -895,7 +897,7 @@ export function changeStep(change) {
       return { act: "", note: !change.access.review ? THREAD_WORDS.needsWrite(change.project) : blocker };
     case "pending":
       if (change.canApprove) return { act: "approve", note: "" };
-      if (!change.access.approve) return { act: "", note: change.provider === "github" ? THREAD_WORDS.needsAdmin : THREAD_WORDS.needsMerge(change.project, change.access.review) };
+      if (!change.access.approve) return { act: "", note: change.provider === "github" ? THREAD_WORDS.needsPullRequestMerge : THREAD_WORDS.needsMerge(change.project, change.access.review) };
       return { act: "", note: blocker };
     case "held": return { act: "", note: blocker || THREAD_WORDS.held };
     default: return { act: "", note: "" };
@@ -1535,22 +1537,37 @@ export function elapsed(since, now = Date.now()) {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
+/** What a card asks its host to open for a clicked link: Studio's own routes (`#thread=…`, or `/#settings/…` in
+ * Markdown) on the thread's Studio `origin`, any other link as it is. Null for a plain `#fragment` (a footnote), which
+ * stays in place, and "" for a route when the origin is not known. */
+export function hostLink(href, origin) {
+  const link = text(href);
+  if (!link || /^#[\w-]*$/.test(link)) return null;
+  const route = /^\/?(#.*)$/.exec(link)?.[1];
+  if (!route) return link;
+  return origin ? `${origin}/${route}` : "";
+}
+
 /** Only Studio's own pages open through the host's external-link path. */
 /** Text with its Markdown links to this Studio (`studioUrl`'s origin) as parts a card renders as links, such as the
- * Source settings link Studio adds to a delivery question. Any other link stays its text, as written. */
+ * Source settings link Studio adds to a delivery question, and each Settings page it names by its path as a link to
+ * that page. Any other link stays its text, as written. */
 export function proseParts(value, studioUrl) {
   const source = text(value);
   let origin = "";
   try { origin = new URL(text(studioUrl)).origin; } catch { origin = ""; }
   const parts = [];
+  const plain = words => parts.push(...(origin
+    ? settingsParts(words).map(part => part.href ? { ...part, href: `${origin}/${part.href}` } : part)
+    : [{ text: words }]));
   let last = 0;
   for (const match of source.matchAll(/\[([^\[\]\n]{1,200})\]\((https?:\/\/[^\s()<>]+)\)/g)) {
     if (!origin || !isStudioUrl(match[2], origin)) continue;
-    if (match.index > last) parts.push({ text: source.slice(last, match.index) });
+    if (match.index > last) plain(source.slice(last, match.index));
     parts.push({ text: match[1], href: match[2] });
     last = match.index + match[0].length;
   }
-  if (last < source.length) parts.push({ text: source.slice(last) });
+  if (last < source.length) plain(source.slice(last));
   return parts;
 }
 

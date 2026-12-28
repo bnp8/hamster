@@ -1,4 +1,4 @@
-import { agentStreamStart, type AgentStreamCursor, projectAgentConversation, appendAgentEvent, mergeAgentHistory, pendingMessage, receivedPendingMessage, AGENT_WORKING_LABEL, STOPPED_TURN, observeChiefResponse, chiefResponsePresentation, type ChiefResponseContact, type PendingMessage, type EarlyCard, type PlacedCard, inlineCardView, movedInlineCards, earlyCardFits, earlyCardQuiet, chiefReplyCount } from "./agent-events";
+import { agentStreamStart, type AgentStreamCursor, projectAgentConversation, appendAgentEvent, mergeAgentHistory, pendingMessage, receivedPendingMessage, AGENT_WORKING_LABEL, STOPPED_TURN, observeChiefResponse, chiefResponsePresentation, chiefResponseRunning, chiefTurnActive, type ChiefResponseContact, type PendingMessage, type EarlyCard, type PlacedCard, inlineCardView, movedInlineCards, earlyCardFits, earlyCardQuiet, chiefReplyCount } from "./agent-events";
 import { agentDeliveryError, agentResponseError, latestTurnFailure } from "./agent-delivery.mjs";
 import { ApiError,apiSession,consumeNdjson,isTransientError,post,request } from "./api";
 import { Fragment,useCallback,useEffect,useRef,useState } from "react";
@@ -23,6 +23,7 @@ import { starterLabel } from "./chief-search.mjs";
 import { spokenBy,unrecorded } from "./chief-speaker.mjs";
 type Said={text:string;speaker?:string|null;own?:boolean};
 import { ChatComposer } from "./components/ChatComposer";
+import { wakeForProject } from "./chief-wake";
 import { MessageBubble } from "./components/MessageBubble";
 import { MediaCard } from "./MediaCard";
 import type { ChiefMedia } from "./agent-events";
@@ -58,6 +59,10 @@ type ConversationScope="personal";
 type Admission={operationId:string;deliveryId:string;text:string;state:string;result?:{code?:string;error?:string;agentSessionId?:string}};
 // `access` "participant": a member who did not start it takes part in the Slack thread it came from. They message it too; each message acts with their own permissions. "reader": the starter added them, and they only read it. Anyone who can message it can answer Chief's questions; a reader cannot.
 type Conversation={id:string;orgId?:string;projectId?:string|null;scope?:ConversationScope;access?:"owner"|"participant"|"reader";agentSessionId?:string|null;title?:string;starterName?:string|null;said?:Said[];postsToSlackThread?:boolean;createdAt?:string;events?:any[];streamCursor?:AgentStreamCursor;pendingMessages?:Admission[]};
+
+/** How long a sent Stop stays pressed when the turn does not end. */
+const STOP_RETRY_MS=30_000;
+
 export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowserOnly,browserOnlyBusy,active,orgId,projectId,threads,getThreadActivity,onThreadReferencesChange,onOpenThread,onOpenSearch,routeConversationId,onConversationChange,onConversationLoaded}:{firstRun?:FirstRunStatus;connectData:AgentConnectionsData|null;onSourceSaved:()=>void;onBrowserOnly:()=>void;browserOnlyBusy:boolean;active:boolean;orgId:string;projectId:string;threads:ThreadSummary[];getThreadActivity:(id:string)=>ThreadActivityStatus;onThreadReferencesChange:(hasReferences:boolean)=>void;onOpenThread:(id:string)=>void;onOpenSearch:()=>void;routeConversationId?:string|null;onConversationChange?:(id:string|null)=>void;onConversationLoaded?:(conversation:{orgId?:string;projectId?:string|null})=>void}) {
   const { session } = useAuth();
   const guideHiddenKey = `studio:first-run:${session.user.id}:${orgId}:hidden`;
@@ -77,6 +82,7 @@ export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowser
   // Chief opens as a new, empty chat on bare #system; #system&conversation=<id> opens that conversation.
   const queryClient=useQueryClient();
   const userId=apiSession()?.user.id||"";
+  const beginsToWrite=projectId?()=>wakeForProject(projectId):undefined;
   const [conversationId,setConversationId]=useState<string|null>(()=>routeConversationId??null);
   const conversationIdRef=useRef<string|null>(conversationId);
   conversationIdRef.current=conversationId;
@@ -267,6 +273,16 @@ export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowser
   const [selectedQuestionSetKey,setSelectedQuestionSetKey]=useState<string|null>(null);
   useEffect(()=>{setDismissedQuestionSets({});setSelectedQuestionSetKey(null);},[conversationId]);
   const inputs=readOnly?[]:intelligence.inputs;
+  // A question that leaves the page was answered or has ended; only the list of ended ones says so.
+  const openRequests=inputs.map(input=>input.inputRequestId).join("\n");
+  const shownRequests=useRef<string[]>([]);
+  const refreshEndedQuestions=endedQuestions.invalidate;
+  useEffect(()=>{
+    const open=openRequests?openRequests.split("\n"):[];
+    const left=shownRequests.current.some(id=>!open.includes(id));
+    shownRequests.current=open;
+    if(left)refreshEndedQuestions();
+  },[openRequests,refreshEndedQuestions]);
   const pendingInputs=pendingInbox({inputs}).inputs;
   const openQuestionSets=questionSets(inputs);
   const flowQuestionSets=openQuestionSets.filter(shouldUseQuestionFlow);
@@ -278,19 +294,27 @@ export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowser
   const excludedInboxIds=activeQuestionSet?new Set<string>(activeQuestionSet.allIds):undefined;
   const freeformInputs=pendingInputs.filter(isFreeformInput);
   const unifiedAnswerInput=!activeQuestionSet&&conversationId&&freeformInputs.length===1?freeformInputs[0]:null;
-  const waitingForDelivery=!!awaitingDelivery.current&&!receivedPendingMessage(events.current,awaitingDelivery.current);
-  const ownStatus=chiefResponsePresentation(ownResponse.current,ownContact.current,Date.now(),{awaitingDelivery:waitingForDelivery,waitingForInput:pendingInputs.length>0});
-  // A running ask: Chief is working on it or waits for an answer. Stop is offered for it.
-  const askRunning=!!conversationId&&!sessionEnded&&(ownStatus.working||pendingInputs.length>0);
+  const ownWait={awaitingDelivery:deliveryWaiting(),waitingForInput:pendingInputs.length>0};
+  const ownStatus=chiefResponsePresentation(ownResponse.current,ownContact.current,Date.now(),ownWait);
+  // A running ask: Chief is working on it, writes its answer or waits for one. Stop is offered for
+  // it, except once its reads stopped (`stalled`): Send is free again then.
+  const askRunning=!!conversationId&&!sessionEnded&&((!stalled&&chiefResponseRunning(ownResponse.current,ownContact.current,ownWait))||pendingInputs.length>0);
   const canStopAsk=(!postsToSlack&&!participant)||said.at(-1)?.own||pendingInputs.some(input=>input.respondentId===session.user.id)
     ||session.organizations.some(org=>org.id===orgId&&org.canManageOrganization);
+  // A sent Stop stays pressed until its turn has ended. If that takes too long, or the end was
+  // missed, it can be pressed again: stopping twice is safe.
+  useEffect(()=>{
+    if(!stopping)return;
+    if(!askRunning){setStopping(false);return;}
+    const retry=window.setTimeout(()=>setStopping(false),STOP_RETRY_MS);
+    return ()=>window.clearTimeout(retry);
+  },[stopping,askRunning]);
+  /** The sent message has not reached Chief yet. */
+  function deliveryWaiting():boolean {
+    return !!awaitingDelivery.current&&!receivedPendingMessage(events.current,awaitingDelivery.current);
+  }
   function ownResponseWaiting():boolean {
-    const waitingForDelivery=!!awaitingDelivery.current&&!receivedPendingMessage(events.current,awaitingDelivery.current);
-    if(waitingForDelivery)return true;
-    if(ownContact.current.accessStatus!==null)return false;
-    const lifecycle=ownResponse.current.sessionId?ownResponse.current.sessions.get(ownResponse.current.sessionId):undefined;
-    const hasActiveTurn=!!lifecycle&&!lifecycle.terminal&&!lifecycle.waiting&&lifecycle.active.size>0;
-    return hasActiveTurn;
+    return deliveryWaiting()||(ownContact.current.accessStatus===null&&chiefTurnActive(ownResponse.current));
   }
   function publish(next:any[],runtimeEvent?:Parameters<typeof observeChiefResponse>[0][number],sessionId?:string){
     const changed=next!==events.current;events.current=next;
@@ -303,7 +327,7 @@ export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowser
     setOutbox(current=>current&&receivedPendingMessage(next,current)?null:current);
     setAdmissions(current=>current.filter(item=>!receivedPendingMessage(next,{...item,seen:[]})));
     if(runtimeEvent)ownResponse.current=observeChiefResponse([runtimeEvent],ownResponse.current,sessionId);
-    if(runtimeEvent?.type==="turn.started")setTurnError("");
+    if(runtimeEvent?.type==="turn.started"){setTurnError("");setStopping(false);}
     // A failure on the live stream ends the wait for the sent message, even when the turn
     // failed before the runtime recorded the message: the failure shows in its place.
     if(runtimeEvent?.type==="turn.failed"||runtimeEvent?.type==="session.failed")awaitingDelivery.current=undefined;
@@ -499,6 +523,7 @@ export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowser
     delivery.current=null;
     generation.current++;
     setPending(false);
+    setStopping(false);
     setOutbox(null);
     followLatest.current=true;
     pendingCardJump.current=0;
@@ -729,8 +754,7 @@ export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowser
       await durableAction(`chief-stop:${id}`,{},operation=>post(`/api/v1/conversations/${encodeURIComponent(id)}/cancellation`,{operationId:operation.operationId}));
       refreshPanels();endedQuestions.invalidate();chief.invalidate();
       resumeReads.current();
-    }catch(cause){setError(userMessage(cause,"Chief could not be stopped. Try again."));}
-    finally{setStopping(false);}
+    }catch(cause){setStopping(false);setError(userMessage(cause,"Chief could not be stopped. Try again."));}
   }
   function recover(){startNew(true);}
   function discardPendingSend(){
@@ -857,7 +881,7 @@ export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowser
           {empty&&!showLoading&&!accessError&&(loadError||catalogError)&&<p role="alert">{loadError||catalogError}</p>}
           {showGuide && <FirstRunGuide key={`${session.user.id}:${orgId}:${projectId}`} userId={session.user.id} orgId={orgId} projectId={projectId} status={firstRun!} defaultExpanded={guideReopened} onHide={hideGuide} connectGuideUrl={connectData?.connectGuideUrl} onSourceSaved={onSourceSaved} onBrowserOnly={onBrowserOnly} busy={browserOnlyBusy} />}
           {start&&!showGuide&&<ChiefStart notice={modelNotice} waiting={waitingCount} onShowWaiting={onOpenSearch} onReopenSetup={showReopenGuide?reopenGuide:undefined} onSuggestion={text=>{setDraft(text);document.getElementById("system-message")?.focus();}}
-            composer={<ChatComposer label="Message Chief" value={draft} error={error} disabled={pending} submitLabel="Send message" textareaProps={{id:"system-message",placeholder:"Ask Chief anything…",maxLength:CHIEF_MESSAGE_LIMIT_BYTES,onChange:event=>setDraft(event.target.value)}} onSubmit={()=>void send()}/>}/>}
+            composer={<ChatComposer label="Message Chief" onWriting={beginsToWrite} value={draft} error={error} disabled={pending} submitLabel="Send message" textareaProps={{id:"system-message",placeholder:"Ask Chief anything…",maxLength:CHIEF_MESSAGE_LIMIT_BYTES,onChange:event=>setDraft(event.target.value)}} onSubmit={()=>void send()}/>}/>}
           {threadReferences(orphanThreadAnchors.get(null))}
           {chiefMedia(orphanMediaAnchors.get(null))}
           {placedCard("after",null)}
@@ -895,7 +919,7 @@ export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowser
           {cardView?.slot==="early"&&<div ref={adoptCard}/>}
           {/* The card's one place in the React tree for the conversation's life; its anchor above shows it. A new `revision` reads again in place. */}
           {cardView&&createPortal(<InlineCard key={cardView.card.kind} orgId={orgId} projectId={projectId} card={cardView.card} revision={cardView.revision} onSaved={pending||responding||sessionEnded||requestTooLarge||hasPendingSend?undefined:repos=>{if(repos.length)void send(`Connected ${repos.join(", ")}. Please continue.`);}}/>,cardHost)}
-          <FailedTurn message={turnError||deliveryError} model={turnError?undefined:failedModel}/>
+          <FailedTurn message={turnError||deliveryError} model={turnError?undefined:failedModel} conversationId={conversationId}/>
           <ModelFallbackAsk conversationId={conversationId} reason={failedReason} reasonSentence={turnError||deliveryError} onRetry={receipt=>followRetry(conversationId,receipt)}/>
           {accessError&&<div className="flex flex-col items-start gap-3 py-4"><p role="alert" className="m-0 text-sm text-foreground">{accessError}</p><Button type="button" variant="secondary" size="sm" onClick={()=>startNew()}>Start new conversation</Button></div>}
           {stalled&&<div className="flex flex-wrap items-center gap-3 [&_p]:m-0"><p role="alert">{PRODUCT_NAME} stopped checking for Chief’s reply. {stalled}</p><Button type="button" variant="secondary" size="sm" onClick={()=>{document.getElementById("system-message")?.focus();resumeReads.current();}}>Check again</Button></div>}
@@ -912,6 +936,7 @@ export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowser
               setDismissedQuestionSets(prev=>{const next={...prev};delete next[key];return next;});
               setSelectedQuestionSetKey(key);
             }:undefined}
+            onWriting={beginsToWrite}
             onReplied={()=>{intelligence.refresh();chief.invalidate();}}
           />
           {endedQuestions.items.map(question=><div key={question.requestId} role="status" className="flex flex-col gap-2 rounded-lg border border-border p-3 text-sm">
@@ -936,8 +961,8 @@ export function SystemConversation({firstRun,connectData,onSourceSaved,onBrowser
               }}
             /></>
           : unifiedAnswerInput
-          ? <>{canStopAsk&&<div className="mb-2 flex justify-end"><Button type="button" variant="ghost" size="sm" disabled={stopping} onClick={()=>void stopAsk()}><Square aria-hidden="true"/>Stop Chief</Button></div>}<ChiefAnswerComposer key={unifiedAnswerInput.inputRequestId} conversationId={conversationId!} input={unifiedAnswerInput} liftToasts={!empty} onReplied={()=>{intelligence.refresh();chief.invalidate();}}/></>
-          : modelNotice||<>{postsToSlack&&<p role="note" className="m-0 mb-2 text-xs text-muted-foreground">Answers also post in the Slack thread this conversation came from.</p>}<ChatComposer label="Message Chief" liftToasts={!empty} value={draft} error={error} disabled={pending}
+          ? <>{canStopAsk&&<div className="mb-2 flex justify-end"><Button type="button" variant="ghost" size="sm" disabled={stopping} onClick={()=>void stopAsk()}><Square aria-hidden="true"/>Stop Chief</Button></div>}<ChiefAnswerComposer key={unifiedAnswerInput.inputRequestId} conversationId={conversationId!} input={unifiedAnswerInput} onWriting={beginsToWrite} liftToasts={!empty} onReplied={()=>{intelligence.refresh();chief.invalidate();}}/></>
+          : modelNotice||<>{postsToSlack&&<p role="note" className="m-0 mb-2 text-xs text-muted-foreground">Answers also post in the Slack thread this conversation came from.</p>}<ChatComposer label="Message Chief" onWriting={beginsToWrite} liftToasts={!empty} value={draft} error={error} disabled={pending}
             stopAction={askRunning&&canStopAsk?{disabled:stopping,onStop:()=>void stopAsk()}:undefined} submitDisabled={responding} submitLabel={responding?"Waiting for Chief":hasPendingSend?"Retry message":"Send message"} textareaProps={{id:"system-message",placeholder:"Message Chief…",maxLength:CHIEF_MESSAGE_LIMIT_BYTES,readOnly:hasPendingSend,onChange:event=>setDraft(event.target.value)}} recoveryAction={recoveryAction} retryActions={!pending&&!responding&&hasPendingSend?{onRetry:()=>void send(),onDiscard:discardPendingSend}:undefined} onSubmit={()=>void send()}/></>
         }</PageContent>}
       </section>

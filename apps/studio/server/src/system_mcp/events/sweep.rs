@@ -425,13 +425,16 @@ async fn deliver_event(
         super::batch::hold(state.pool.clone(), sender.clone(), event);
         return true;
     }
-    tokio::spawn(send(
-        state.pool.clone(),
-        sender.clone(),
-        vec![event.subscription],
-        event.id,
-        event.body,
-    ));
+    studio_core::db_pool::spawn(
+        "event delivery",
+        send(
+            state.pool.clone(),
+            sender.clone(),
+            vec![event.subscription],
+            event.id,
+            event.body,
+        ),
+    );
     true
 }
 
@@ -591,8 +594,11 @@ async fn sweep_grant(
         Ok(grant) => grant,
         Err(AppError::Unauthorized | AppError::Forbidden | AppError::NotFound) => {
             guard.commit().await?;
-            // A revoked or expired connection's subscriptions end with it.
-            store::remove_grant(&state.pool, grant_id).await?;
+            // A revoked or expired connection's subscriptions end with it. An archived home
+            // project can be restored, so its connections' subscriptions wait for that.
+            if !agent_access::home_archived(&state.pool, grant_id).await? {
+                store::remove_grant(&state.pool, grant_id).await?;
+            }
             return Ok(Vec::new());
         }
         Err(error) => return Err(error),

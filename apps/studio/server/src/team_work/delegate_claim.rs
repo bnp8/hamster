@@ -48,7 +48,10 @@ pub(super) async fn take(pool: &sqlx::PgPool, org: Uuid, conversation: Uuid) -> 
         if taken {
             let key = (org, actor, operation);
             return Ok(Claim {
-                renewal: tokio::spawn(renew(pool.clone(), key.clone(), token.clone())),
+                renewal: studio_core::db_pool::spawn(
+                    "delegate claim",
+                    renew(pool.clone(), key.clone(), token.clone()),
+                ),
                 pool: pool.clone(),
                 key,
                 token: Some(token),
@@ -181,7 +184,12 @@ impl Claim {
     /// call took the chat over.
     #[cfg(test)]
     pub(super) async fn renew_now(&self) -> Result<bool, sqlx::Error> {
-        renew_once(&self.pool, &self.key, self.token.as_deref().unwrap_or_default()).await
+        renew_once(
+            &self.pool,
+            &self.key,
+            self.token.as_deref().unwrap_or_default(),
+        )
+        .await
     }
 
     pub(super) async fn release(mut self) -> AppResult<()> {

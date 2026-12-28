@@ -9,6 +9,7 @@ mod request_cache;
 pub mod test_roles;
 mod tier_guard;
 mod tiers;
+mod turn;
 use crate::error::{AppError, AppResult};
 pub use admin::router;
 pub use admin::{
@@ -27,9 +28,10 @@ pub use request_cache::{
     with_request_cache, without_request_cache,
 };
 pub use tiers::{
-    ADMIN_ONLY_ACTIONS, ADMIN_TIER, CONTRIBUTOR_TIER, READ_ONLY_TIER, TIER_SOURCE, converge_tier_roles,
-    delegated_actions, tier_roles,
+    ADMIN_ONLY_ACTIONS, ADMIN_TIER, CONTRIBUTOR_TIER, READ_ONLY_TIER, TIER_SOURCE,
+    converge_tier_roles, delegated_actions, tier_roles,
 };
+pub use turn::{ORGANIZATION_LINE, lock_organization, share_organization};
 /// Project scope, resource scope, approved read sources and their revisions.
 type QueryScopes = (Option<Uuid>, Option<Uuid>, Vec<Uuid>, Vec<i64>);
 
@@ -109,7 +111,7 @@ pub struct Authorization {
     external_grant: Option<Uuid>,
     resource_scope: Option<(Uuid, Uuid)>,
     approved_read_sources: Option<(Uuid, Vec<(Uuid, i64)>)>,
-    callback_reads: bool,
+    shares_revision: bool,
 }
 /// Decisions on the actions asked of one resource. Serializes as a map of action to whether
 /// it is allowed, the shape API projections expose.
@@ -165,7 +167,7 @@ impl Authorization {
             external_grant: None,
             resource_scope: None,
             approved_read_sources: None,
-            callback_reads: false,
+            shares_revision: false,
         })
     }
     /// An external grant narrows every owning API's policy checks, including
@@ -177,7 +179,7 @@ impl Authorization {
             external_grant: Some(grant),
             resource_scope: self.resource_scope,
             approved_read_sources: self.approved_read_sources.clone(),
-            callback_reads: self.callback_reads,
+            shares_revision: self.shares_revision,
         }
     }
     /// The same policy and scopes, read over `pool`: a path with a pool of its own checks its
@@ -197,16 +199,23 @@ impl Authorization {
             ..self.clone()
         }
     }
-    /// A side-effect-free authority callback must coexist with its caller's guarded dispatch.
-    /// This private view must never be used to execute a mutation handler.
-    pub fn for_callback_reads(&self) -> Self {
+    /// The same policy, whose [`check_in_tx`](Self::check_in_tx) shares the organization's
+    /// revision row with other checks. A change of access still waits for the transaction's
+    /// commit, and a check still waits for a change of access, so a withdrawal is seen as early
+    /// as with the exclusive lock.
+    ///
+    /// For a transaction that only reads, or whose writes are guarded by a row of their own. Not
+    /// for one that changes access later (`bump_in_tx`): two of those would wait for each other.
+    /// Nor for one that relies on being the organization's only guarded change, such as a count
+    /// followed by an insert.
+    pub fn sharing_revision(&self) -> Self {
         Self {
-            callback_reads: true,
+            shares_revision: true,
             ..self.clone()
         }
     }
-    pub fn callback_reads(&self) -> bool {
-        self.callback_reads
+    pub fn shares_revision(&self) -> bool {
+        self.shares_revision
     }
     /// A durable automation grant cannot escape its named resource subtree.
     pub fn within_resource(&self, org: Uuid, resource: Uuid) -> Self {
@@ -294,6 +303,26 @@ impl Authorization {
             Err(AppError::Forbidden)
         }
     }
+    /// [`check`](Self::check) read over `conn`, for a caller that already holds a connection of
+    /// this policy's pool: taking a second one while it holds the first can wait for itself.
+    /// It takes no lock and answers as `check` does.
+    pub async fn check_on(
+        &self,
+        conn: &mut PgConnection,
+        actor: Uuid,
+        org: Uuid,
+        resource: Uuid,
+        action: &str,
+    ) -> AppResult<()> {
+        if self
+            .allowed_on(Some(conn), actor, org, resource, &[action])
+            .await?[0]
+        {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
+    }
     /// Each of `actions` on one resource, allowed or not, read from one policy snapshot. A
     /// permission set costs one evaluation of the actor's grants, not one per action.
     pub async fn permissions<'a>(
@@ -308,6 +337,17 @@ impl Authorization {
     }
     async fn allowed(
         &self,
+        actor: Uuid,
+        org: Uuid,
+        resource: Uuid,
+        actions: &[&str],
+    ) -> AppResult<Vec<bool>> {
+        self.allowed_on(None, actor, org, resource, actions).await
+    }
+    /// `allowed` over `held`, or over a connection of the pool.
+    async fn allowed_on(
+        &self,
+        held: Option<&mut PgConnection>,
         actor: Uuid,
         org: Uuid,
         resource: Uuid,
@@ -355,17 +395,31 @@ impl Authorization {
                 return Ok(results);
             }
             // Any miss evaluates the whole requested set, so one call still reads one snapshot.
-            let mut conn = self.pool.acquire().await?;
+            let mut pooled;
+            let conn = match held {
+                Some(conn) => conn,
+                None => {
+                    pooled = self.pool.acquire().await?;
+                    &mut *pooled
+                }
+            };
             let evaluated = self
-                .evaluate_all(&mut conn, actor, org, resource, actions, false)
+                .evaluate_all(conn, actor, org, resource, actions, false)
                 .await?;
             cache.record_sql_and_insert(generation, key, actions, &evaluated);
             return Ok(evaluated);
         }
         // `evaluate_all` runs one read-only SQL statement over STABLE/IMMUTABLE functions,
         // which executes on a single PostgreSQL MVCC snapshot without BEGIN/REPEATABLE READ/COMMIT.
-        let mut conn = self.pool.acquire().await?;
-        self.evaluate_all(&mut conn, actor, org, resource, actions, false)
+        let mut pooled;
+        let conn = match held {
+            Some(conn) => conn,
+            None => {
+                pooled = self.pool.acquire().await?;
+                &mut *pooled
+            }
+        };
+        self.evaluate_all(conn, actor, org, resource, actions, false)
             .await
     }
     /// `check` inside a listing's snapshot (`listing_snapshot`): the check and the rows read
@@ -383,6 +437,11 @@ impl Authorization {
         self.evaluate(conn, actor, org, resource, action, false)
             .await
     }
+    /// `check` in a transaction whose changes depend on it: access cannot change until the
+    /// commit. It locks the organization's revision row, exclusively unless this policy
+    /// [shares it](Self::sharing_revision), and every other exclusive check in the organization
+    /// waits meanwhile, each on a connection of its own. Keep the transaction short: load from
+    /// storage, Git or the network before it.
     pub async fn check_in_tx(
         &self,
         conn: &mut PgConnection,
@@ -393,15 +452,12 @@ impl Authorization {
     ) -> AppResult<()> {
         invalidate_request_cache();
         // Hold the revision row until commit, making revocation and guarded mutations linearizable.
-        sqlx::query(if self.callback_reads {
-            "SELECT auth_revision FROM organizations WHERE id=$1 FOR SHARE"
+        let revision = if self.shares_revision {
+            share_organization(conn, org).await?
         } else {
-            "SELECT auth_revision FROM organizations WHERE id=$1 FOR UPDATE"
-        })
-        .bind(org)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(AppError::Forbidden)?;
+            lock_organization(conn, org).await?
+        };
+        revision.ok_or(AppError::Forbidden)?;
         self.evaluate(conn, actor, org, resource, action, false)
             .await
     }
@@ -789,14 +845,27 @@ impl Authorization {
         source: Uuid,
         destination: Uuid,
     ) -> AppResult<()> {
-        let unsafe_audience:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memberships m WHERE m.org_id=$1 AND m.active AND authz_permission_valid($1,m.user_id,$3,'read',false,ARRAY[]::uuid[]) AND NOT authz_permission_valid($1,m.user_id,$2,'read',false,ARRAY[]::uuid[]))").bind(org).bind(source).bind(destination).fetch_one(&mut *conn).await?;
-        if unsafe_audience {
+        if self
+            .audience_is_subset_in_tx(conn, org, source, destination)
+            .await?
+        {
+            Ok(())
+        } else {
             Err(AppError::Conflict(
                 "The destination includes people without access to this source.".into(),
             ))
-        } else {
-            Ok(())
         }
+    }
+    /// Whether every member who may read `destination` may also read `source`.
+    pub async fn audience_is_subset_in_tx(
+        &self,
+        conn: &mut PgConnection,
+        org: Uuid,
+        source: Uuid,
+        destination: Uuid,
+    ) -> AppResult<bool> {
+        let unsafe_audience:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memberships m WHERE m.org_id=$1 AND m.active AND authz_permission_valid($1,m.user_id,$3,'read',false,ARRAY[]::uuid[]) AND NOT authz_permission_valid($1,m.user_id,$2,'read',false,ARRAY[]::uuid[]))").bind(org).bind(source).bind(destination).fetch_one(&mut *conn).await?;
+        Ok(!unsafe_audience)
     }
     pub async fn accessible_resource_ids(
         &self,
@@ -823,6 +892,9 @@ impl Authorization {
         let ids=sqlx::query_scalar("SELECT r.id FROM resources r WHERE r.org_id=$1 AND r.kind=$3 AND ($5::uuid IS NULL OR r.project_id=$5) AND ($6::uuid IS NULL OR r.project_id=$6 OR (r.id=$6 AND r.kind='project')) AND ($7::uuid IS NULL OR EXISTS(SELECT 1 FROM unnest($8::uuid[],$9::bigint[]) s(id,version) WHERE s.id=r.id AND s.version=r.version) OR EXISTS(WITH RECURSIVE a AS (SELECT r.id,r.parent_id,ARRAY[r.id] seen UNION ALL SELECT p.id,p.parent_id,a.seen||p.id FROM resources p JOIN a ON p.id=a.parent_id WHERE p.org_id=$1 AND NOT p.id=ANY(a.seen) AND cardinality(a.seen)<128) SELECT 1 FROM a WHERE a.id=$7)) AND authz_permission_valid($1,$2,r.id,'read',false,ARRAY[]::uuid[]) ORDER BY r.updated_at DESC,r.id LIMIT $4").bind(org).bind(actor).bind(kind).bind(limit).bind(project).bind(project_scope).bind(scope).bind(sources).bind(versions).fetch_all(&self.pool).await?;
         Ok(ids)
     }
+    /// Records an access change: moves the organization's access-rule revision, which every
+    /// agent read, stored approval and Chief file index compares, and audits the action. Only
+    /// for an action that changes who may do what; anything else is [`Self::audit_in_tx`].
     pub async fn bump_in_tx(
         conn: &mut PgConnection,
         org: Uuid,
@@ -838,6 +910,19 @@ impl Authorization {
             .bind(revision)
             .execute(&mut *conn)
             .await?;
+        Self::audit_in_tx(conn, org, actor, resource, action, data).await
+    }
+    /// Audits an action that changes nobody's access, such as raising or deciding a source
+    /// change, and leaves the access-rule revision where it is. Moving it would refuse agent
+    /// reads in flight and make Chief load every document of the project again.
+    pub async fn audit_in_tx(
+        conn: &mut PgConnection,
+        org: Uuid,
+        actor: Uuid,
+        resource: Uuid,
+        action: &str,
+        data: Value,
+    ) -> AppResult<()> {
         sqlx::query("INSERT INTO audit_events(org_id,actor_id,resource_id,action,data) VALUES($1,$2,$3,$4,$5)").bind(org).bind(actor).bind(resource).bind(action).bind(data).execute(&mut *conn).await?;
         Ok(())
     }
@@ -854,8 +939,7 @@ impl Authorization {
         .await?
         .unwrap_or(false))
     }
-    /// [`Self::bump_in_tx`] when `bump`; otherwise only the audit event, leaving the
-    /// access-rule revision where it is.
+    /// [`Self::bump_in_tx`] when `bump`; otherwise [`Self::audit_in_tx`].
     async fn record_in_tx(
         conn: &mut PgConnection,
         bump: bool,
@@ -869,8 +953,7 @@ impl Authorization {
         if bump {
             return Self::bump_in_tx(conn, org, actor, resource, action, data).await;
         }
-        sqlx::query("INSERT INTO audit_events(org_id,actor_id,resource_id,action,data) VALUES($1,$2,$3,$4,$5)").bind(org).bind(actor).bind(resource).bind(action).bind(data).execute(&mut *conn).await?;
-        Ok(())
+        Self::audit_in_tx(conn, org, actor, resource, action, data).await
     }
     /// Working access for a member who accepted an invitation: without it an invited
     /// person signs in to an organization in which they can do nothing until an
@@ -972,10 +1055,9 @@ impl Authorization {
                 .fetch_one(&mut *conn)
                 .await?;
         let parent = parent.unwrap_or(org);
-        sqlx::query("SELECT auth_revision FROM organizations WHERE id=$1 FOR UPDATE")
-            .bind(org)
-            .fetch_one(&mut *conn)
-            .await?;
+        lock_organization(conn, org)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
         let valid: bool = sqlx::query_scalar("SELECT authz_member_valid($1,$2)")
             .bind(org)
             .bind(creator)
@@ -1575,6 +1657,8 @@ pub(crate) async fn tier_role(
 
 #[cfg(test)]
 mod listing_smoke;
+#[cfg(test)]
+mod managed_smoke;
 #[cfg(test)]
 mod members_smoke;
 #[cfg(test)]

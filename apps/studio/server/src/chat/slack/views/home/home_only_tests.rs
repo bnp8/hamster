@@ -8,13 +8,20 @@ use crate::{
     system_mcp::events::{chat as chat_events, roleplay_eval::teammate, sweep, tests as events},
     thread_conversation::{Entry, Subject, record},
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-fn environment() {
+pub(in crate::chat::slack::views) fn environment() {
     // SAFETY: database smokes run one at a time. Teammate messages need the service secret.
     unsafe { std::env::set_var("STUDIO_HARNESS_SERVICE_SECRET", "m".repeat(48)) };
 }
 
-async fn install(pool: &sqlx::PgPool, of: &Grant) -> anyhow::Result<Install> {
+pub(in crate::chat::slack::views) async fn install(
+    pool: &sqlx::PgPool,
+    of: &Grant,
+) -> anyhow::Result<Install> {
     let install = Install {
         id: Uuid::new_v4(),
         provider: Provider::Slack,
@@ -29,7 +36,7 @@ async fn install(pool: &sqlx::PgPool, of: &Grant) -> anyhow::Result<Install> {
 }
 
 /// A link with no saved Slack profile, as a new member has.
-async fn link(
+pub(in crate::chat::slack::views) async fn link(
     pool: &sqlx::PgPool,
     install: &Install,
     user: &str,
@@ -46,7 +53,11 @@ async fn save(pool: &sqlx::PgPool, of: &Grant, profile: &str) -> anyhow::Result<
     Ok(())
 }
 
-async fn thread(state: &AppState, of: &Grant, title: &str) -> anyhow::Result<Uuid> {
+pub(in crate::chat::slack::views) async fn thread(
+    state: &AppState,
+    of: &Grant,
+    title: &str,
+) -> anyhow::Result<Uuid> {
     let made = crate::workspace::create_thread_as(
         state,
         of.actor_id,
@@ -287,6 +298,80 @@ async fn postgres_needs_you_holds_mentions_and_pending_messages_the_member_can_r
     .await
 }
 
+/// Home and its dialogs show the words of a document, a discussion or a forwarded conversation
+/// only to a member who may read that place.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_home_shows_only_what_the_member_may_read() -> anyhow::Result<()> {
+    use crate::thread_conversation::readers::fixture;
+    environment();
+    studio_db::test_util::isolated("home_readers", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let bob = teammate(&state, &ana, "Bob").await?;
+        let cara = teammate(&state, &ana, "Cara").await?;
+        let checkout = thread(&state, &ana, "Checkout").await?;
+        let elsewhere = thread(&state, &ana, "Elsewhere").await?;
+        let open = fixture::document(&state, &ana, checkout).await?;
+        let refused = fixture::document(&state, &ana, checkout).await?;
+        fixture::deny(&state, &bob, refused).await?;
+        let kept = fixture::document(&state, &ana, checkout).await?;
+        fixture::keep_to(&state, &ana, kept).await?;
+        fixture::deny(&state, &bob, elsewhere).await?;
+        let discussion = Uuid::new_v4();
+        sqlx::query("INSERT INTO resources(id,org_id,project_id,parent_id,kind,creator_id) VALUES($1,$2,$3,$4,'conversation',$5)")
+            .bind(discussion).bind(ana.org_id).bind(ana.project_id).bind(checkout).bind(ana.actor_id)
+            .execute(&pool).await?;
+        fixture::deny(&state, &bob, discussion).await?;
+
+        // Comments that name both of them, each on a document.
+        for (document, body) in [(open, "On the open page"), (refused, "On the refused page"), (kept, "On the kept page")] {
+            let mut conn = pool.acquire().await?;
+            record(&mut conn, Entry {
+                org: ana.org_id, project: Some(ana.project_id), thread: Some(checkout),
+                actor: Some(cara.actor_id), kind: "comment", subject: Some(Subject::Document(document)),
+                addressed: vec![ana.actor_id, bob.actor_id], body: Some(body), data: json!({"title": "A page"}),
+                operation: Uuid::new_v4().to_string(),
+            }).await?;
+        }
+        let titles = |rows: Vec<(String, String, String)>| rows.into_iter().map(|(_, title, _)| title).collect::<Vec<_>>();
+        assert_eq!(titles(waiting(&state, &bob).await?), ["On the open page"]);
+        assert_eq!(waiting(&state, &ana).await?.len(), 3);
+
+        // The dialog's last messages, the visible ones older than the hidden ones.
+        for (context, source, text) in [
+            (None, None, "Said on the thread"),
+            (Some(open), None, "Said on the open page"),
+            (None, Some(checkout), "Forwarded from here"),
+            (Some(discussion), None, "Said in the discussion"),
+            (Some(refused), None, "Said on the refused page"),
+            (Some(kept), None, "Said on the kept page"),
+            (None, Some(elsewhere), "Forwarded from elsewhere"),
+        ] {
+            let provenance = source.map_or(json!({}), |id| json!({"sourceId": id}));
+            sqlx::query("INSERT INTO workspace_messages(id,thread_id,context_id,author_id,text,operation_id,provenance) VALUES($1,$2,$3,$4,$5,$5,$6)")
+                .bind(Uuid::new_v4()).bind(checkout).bind(context).bind(cara.actor_id).bind(text).bind(provenance)
+                .execute(&pool).await?;
+        }
+        let shown = Value::Array(review::events(&state, bob.org_id, bob.actor_id, checkout).await?).to_string();
+        for text in ["Said on the thread", "Said on the open page", "Forwarded from here"] {
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
+        for text in ["Said in the discussion", "refused page", "kept page", "Forwarded from elsewhere"] {
+            assert!(!shown.contains(text), "{text}: {shown}");
+        }
+        // Ana may read them all: she gets the last five, as before.
+        let shown = review::events(&state, ana.org_id, ana.actor_id, checkout).await?;
+        assert_eq!(shown.len(), 5);
+        let shown = Value::Array(shown).to_string();
+        for text in ["Said in the discussion", "refused page", "kept page", "Forwarded from elsewhere"] {
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// A form that did what the member asked sends no confirmation on Home only, and one on Balanced
 /// and All. A failure is always sent, and a retry of the queued form sends nothing new.
 #[tokio::test]
@@ -302,10 +387,15 @@ async fn postgres_form_receipts_are_quiet_on_home_only() -> anyhow::Result<()> {
         )
     };
     let (posted, mut posts) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let refuses = Arc::new(AtomicBool::new(false));
+    let refusing = refuses.clone();
     let stub = axum::Router::new()
         .route(
             "/chat.postMessage",
             axum::routing::post(move |body: String| async move {
+                if refusing.load(Ordering::SeqCst) {
+                    return Json(json!({"ok":false,"error":"internal_error"}));
+                }
                 posted.send(body).expect("test waits");
                 Json(json!({"ok":true,"channel":"D1","ts":"1.0"}))
             }),
@@ -355,8 +445,10 @@ async fn postgres_form_receipts_are_quiet_on_home_only() -> anyhow::Result<()> {
             }
             let envelope = form(view).await?;
             let event_id = format!("view:{view}");
+            refresh::remember(install.id, "U1", "T1", "{}", None);
             assert!(submit(&state, &install, &event_id, &envelope).await?);
             assert_eq!(sent(), expected, "{view}");
+            assert!(refresh::redraw_pending(install.id, "U1"), "{view}: Home redraws");
             let stored: Value =
                 sqlx::query_scalar("SELECT envelope FROM chat_events WHERE event_id=$1")
                     .bind(&event_id)
@@ -368,19 +460,36 @@ async fn postgres_form_receipts_are_quiet_on_home_only() -> anyhow::Result<()> {
             assert!(submit(&state, &install, &event_id, &stored).await?);
             assert_eq!(sent(), expected, "{view} again");
         }
+        // The comment is posted and Slack refuses its confirmation: Home redraws all the same,
+        // and the retry only sends the confirmation.
+        let envelope = form("UNCONFIRMED").await?;
+        refresh::remember(install.id, "U1", "T1", "{}", None);
+        refuses.store(true, Ordering::SeqCst);
+        assert!(submit(&state, &install, "view:UNCONFIRMED", &envelope).await.is_err());
+        refuses.store(false, Ordering::SeqCst);
+        assert!(refresh::redraw_pending(install.id, "U1"), "Home redraws without it");
+        let stored: Value = sqlx::query_scalar(
+            "SELECT envelope FROM chat_events WHERE event_id='view:UNCONFIRMED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(submit(&state, &install, "view:UNCONFIRMED", &stored).await?);
+        assert_eq!(sent(), [posted]);
         let comments: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM thread_activity WHERE kind='comment' AND actor_id=$1",
         )
         .bind(bob.actor_id)
         .fetch_one(&pool)
         .await?;
-        assert_eq!(comments, 4, "every form posted once");
+        assert_eq!(comments, 5, "every form posted once");
 
         // The thread is gone when the form is submitted: the failure is told, also on Home only.
         save(&pool, &bob, "none").await?;
         let mut envelope = form("GONE").await?;
         envelope["form"]["request"]["ThreadComment"]["thread"] = json!(Uuid::new_v4());
+        refresh::remember(install.id, "U1", "T1", "{}", None);
         submit(&state, &install, "view:GONE", &envelope).await?;
+        assert!(!refresh::redraw_pending(install.id, "U1"), "nothing was posted");
         let told = sent();
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].starts_with("Hamster couldn't post your comment"), "{told:?}");
@@ -459,6 +568,72 @@ async fn postgres_needs_you_messages_preview_hide_old_and_clear() -> anyhow::Res
     .await
 }
 
+/// A background redraw that can't load leaves the Home on screen alone. A press still says so, and
+/// a member who lost their link still sees it.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_failed_background_redraw_keeps_the_home_on_screen() -> anyhow::Result<()> {
+    environment();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    // SAFETY: isolated database tests run in a separate process.
+    unsafe {
+        std::env::set_var(
+            "STUDIO_SLACK_API_URL",
+            format!("http://{}", listener.local_addr()?),
+        )
+    };
+    let (published, mut views) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let stub = axum::Router::new()
+        .route(
+            "/views.publish",
+            axum::routing::post(move |body: String| async move {
+                published.send(body).expect("test waits");
+                Json(json!({"ok":true,"view":{"hash":"H1"}}))
+            }),
+        )
+        .fallback(|| async { Json(json!({"ok":false})) });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, stub).await;
+    });
+    studio_db::test_util::isolated("home_failed_redraw", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let install = install(&pool, &ana).await?;
+        link(&pool, &install, "U1", &ana).await?;
+        let mut shown = || {
+            views.try_recv().ok().map(|body| {
+                url::form_urlencoded::parse(body.as_bytes())
+                    .find(|(key, _)| key == "view")
+                    .expect("view")
+                    .1
+                    .into_owned()
+            })
+        };
+        let redraw = json!({"team":"T1","user":"U1","action":REFRESH});
+        publish(&state, &install, "U1", &redraw).await?;
+        assert!(shown().expect("Home").contains(TABS_BLOCK));
+
+        sqlx::query("ALTER TABLE thread_activity RENAME TO thread_activity_gone")
+            .execute(&pool)
+            .await?;
+        publish(&state, &install, "U1", &redraw).await?;
+        assert_eq!(shown(), None, "nothing was pressed: Home stays");
+        let pressed = json!({"team":"T1","user":"U1","action":OVERVIEW});
+        publish(&state, &install, "U1", &pressed).await?;
+        assert!(shown().expect("error").contains(RETRY));
+
+        sqlx::query("UPDATE chat_links SET revoked_at=now()")
+            .execute(&pool)
+            .await?;
+        publish(&state, &install, "U1", &redraw).await?;
+        assert!(shown().expect("link notice").contains(LINK));
+        Ok(())
+    })
+    .await?;
+    server.abort();
+    Ok(())
+}
+
 /// A reply answers only the replier's own copy: another recipient's message still waits.
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
@@ -485,6 +660,28 @@ async fn postgres_a_reply_answers_only_the_repliers_copy() -> anyhow::Result<()>
         };
         assert_eq!(state_of(bob.actor_id).await?, "replied");
         assert_eq!(state_of(cara.actor_id).await?, "pending", "Cara still owes her own answer");
+        Ok(())
+    })
+    .await
+}
+
+/// A thread someone closed says why it closed, and carries no badge that says it still waits.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_closed_thread_says_why_and_waits_on_nobody() -> anyhow::Result<()> {
+    environment();
+    studio_db::test_util::isolated("home_closed_thread", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        for (reason, label) in [("finished", "Closed"), ("dropped", "Dropped")] {
+            let closed = thread(&state, &ana, label).await?;
+            sqlx::query("INSERT INTO thread_closures(thread_id,state,reason,set_by) VALUES($1,'closed',$2,$3)")
+                .bind(closed).bind(reason).bind(ana.actor_id).execute(&pool).await?;
+            let mine = data::read(&state, &ana).await?.snapshot.mine;
+            let row = mine.iter().find(|r| r.thread == Some(closed)).expect("listed");
+            assert_eq!(row.facts[0], label);
+            assert_eq!((row.stage, row.stalled), (None, false), "{label}");
+        }
         Ok(())
     })
     .await
@@ -519,6 +716,37 @@ async fn postgres_mark_all_seen_marks_only_what_home_lists() -> anyhow::Result<(
         assert_eq!(state_of(shown).await?, "acknowledged");
         assert_eq!(state_of(snoozed).await?, "pending");
         assert_eq!(state_of(answered).await?, "replied");
+        Ok(())
+    })
+    .await
+}
+
+/// Home reads from the live change list whether the member can request changes, so an Our Git
+/// change keeps both actions in its menu.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_an_our_git_change_offers_request_changes() -> anyhow::Result<()> {
+    environment();
+    studio_db::test_util::isolated("home_request_changes", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let checkout = thread(&state, &ana, "Checkout").await?;
+        let (repo, change) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO provider_connections(id,tenant_id,library_id,method,slot,scope,org_id,created_by,label,provider_name,profile_name,public_config,state) VALUES($1,'fixture','our-git','token',$2,'organization',$3,$4,'Our Git',$2,$2,$5,'active')")
+            .bind(repo).bind(format!("source-{repo}")).bind(ana.org_id).bind(ana.actor_id)
+            .bind(json!({"remote":"https://forge.example/org/repo.git"})).execute(&pool).await?;
+        sqlx::query("INSERT INTO our_git_repositories(id,project_id,full_name,base_branch,selected) VALUES($1,$2,'org/repo','main',true)")
+            .bind(repo).bind(ana.project_id).execute(&pool).await?;
+        sqlx::query("INSERT INTO source_submissions(id,project_id,thread_id,repository_id,base_sha,head_sha,tree_sha,requested_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(change).bind(ana.project_id).bind(checkout).bind(repo)
+            .bind("a".repeat(40)).bind("c".repeat(40)).bind("b".repeat(40)).bind(ana.actor_id)
+            .execute(&pool).await?;
+        let needs = data::read(&state, &ana).await?.snapshot.needs;
+        let row = needs.iter().find(|r| r.key == format!("c:submission:{change}")).expect("the change waits");
+        let menu = super::needs::menu(row);
+        let labels: Vec<&str> = menu["options"].as_array().unwrap().iter()
+            .filter_map(|o| o["text"]["text"].as_str()).collect();
+        assert_eq!(labels[3..], ["Approve & merge", "Reject"]);
         Ok(())
     })
     .await
