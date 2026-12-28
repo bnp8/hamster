@@ -38,6 +38,9 @@ const MARKS: &str = "record";
 const SWEPT_REVISION: &str = "revision";
 /// When a swept revision is read again for the documents the database refused; empty for none.
 const RETRY_AFTER: &str = "retryAfter";
+/// References of current documents the database refused, separated by spaces. A reference holds a
+/// digest of the text, so a revised document is not among them.
+const REFUSED: &str = "refused";
 /// How long a refused document waits for that while knowledge does not change. Any change reads
 /// it again at once.
 const RETRY_HOURS: i64 = 24;
@@ -432,7 +435,10 @@ async fn acceptors(state: &AppState, project: Uuid) -> AppResult<BTreeMap<Uuid, 
 /// Published documents, read only when knowledge moved since the last full sweep. A document
 /// that left the current knowledge (retired, rejected, removed) has its evidence withdrawn.
 /// One whose text the database refuses is logged and left out, and the others are read: it is
-/// tried again when knowledge moves, and once every `RETRY_HOURS` while it does not.
+/// tried again when knowledge moves, and once every `RETRY_HOURS` while it does not. When nothing
+/// is read and more than one is refused for the first time, the fault is hardly in their texts:
+/// the round fails and the revision stays unread. Texts refused before never fail a round, so
+/// bad ones fail it once and not every five minutes.
 async fn documents(
     state: &AppState,
     org: Uuid,
@@ -473,7 +479,16 @@ async fn documents(
         .filter(|d| !known.contains(&d.reference))
         .collect();
     let limit = usize::try_from(limit).unwrap_or(0);
-    let (mut recorded, mut refused) = (0, 0);
+    let before = mark(state, project, REFUSED).await?.unwrap_or_default();
+    let before: BTreeSet<&str> = before.split(' ').collect();
+    // Those this round does not reach stay known as refused.
+    let mut bad: BTreeSet<&str> = fresh
+        .iter()
+        .map(|d| d.reference.as_str())
+        .filter(|reference| before.contains(reference))
+        .collect();
+    let (mut recorded, mut refused, mut refused_first) = (0, 0, 0);
+    let mut refusal = None;
     for document in &fresh {
         if recorded == limit {
             break;
@@ -494,10 +509,17 @@ async fn documents(
         )
         .await;
         match read {
-            Ok(_) => recorded += 1,
+            Ok(_) => {
+                recorded += 1;
+                bad.remove(document.reference.as_str());
+            }
             Err(error) if refuses_text(&error) => {
                 tracing::warn!(%project, document = %document.id, %error, "Vocabulary cannot read a document; the others are read");
                 refused += 1;
+                if bad.insert(&document.reference) {
+                    refused_first += 1;
+                }
+                refusal = Some(error);
                 continue;
             }
             Err(error) => return Err(error),
@@ -519,6 +541,14 @@ async fn documents(
     .execute(&state.pool)
     .await?
     .rows_affected();
+    let bad: Vec<&str> = bad.into_iter().collect();
+    set_mark(state, project, REFUSED, &bad.join(" ")).await?;
+    if let Some(error) = refusal
+        && recorded == 0
+        && refused_first > 1
+    {
+        return Err(error);
+    }
     if recorded + refused == fresh.len() {
         let retry = match refused {
             0 => String::new(),
