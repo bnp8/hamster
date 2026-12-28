@@ -71,8 +71,9 @@ approves before; people Undo, mark Not a term, or Correct in the Vocabulary chan
 and each writes a suppression so the wording is not learned again from the same
 evidence.
 
-**Private text stays private.** A term published from private evidence holds names and a
-short definition only, citing evidence by opaque reference. A brand-new name only
+**Private text stays private.** A term published from private evidence holds names only,
+citing evidence by opaque reference; its definition must be supported by shared evidence.
+A brand-new name only
 private messages use is held until shared material (code, docs, a project thread) uses
 it too. This narrows ADR 0011's "private evidence never leaves except by the owner
 sharing" to: private *text* never leaves; names learned from it may become team

@@ -4,13 +4,13 @@
 //! reads what is new since its watermarks, instead of a hook on every write path. Each item is
 //! keyed by where it came from and a digest of its text, so a second sweep adds nothing, a
 //! revised document is a new item, and text already captured (a message the hook took) is
-//! not captured twice.
+//! not captured twice. What not every reader of the project may read is left out ([`shared`]).
 //!
 //! Who wrote an item decides whether it can confirm a new name (rule 4): a person's own comment
 //! and a document a person accepted are their words; thread titles and briefs (Chief writes
 //! them), unaccepted documents, change descriptions and delivery sandbox comments are
 //! agent-written, recorded without an author.
-use super::{evidence, verify::phrase_in};
+use super::{evidence, shared, verify::phrase_in};
 use crate::{
     AppState,
     error::{AppError, AppResult},
@@ -156,30 +156,39 @@ async fn record_once(
 pub async fn sweep(state: &AppState, org: Uuid, project: Uuid) -> AppResult<Swept> {
     let mut swept = Swept::default();
     let mut people: Vec<String> = Vec::new();
+    let closed = shared::closed(&state.pool, project).await?;
+    swept.withdrawn = shared::withdraw(&state.pool, project, &closed).await?;
     let pending: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM vocabulary_evidence WHERE project_id=$1 AND {}",
-        super::dreaming::ready()
+        evidence::capped()
     ))
     .bind(project)
     .fetch_one(&state.pool)
     .await?;
     let mut room = budget(pending);
     if room > 0 {
-        swept.comments = comments(state, org, project, room, &mut people).await?;
+        swept.comments = comments(state, org, project, &closed, room, &mut people).await?;
         room -= swept.comments as i64;
     }
     if room > 0 {
-        swept.threads = threads(state, org, project, room).await?;
+        swept.threads = threads(state, org, project, &closed, room).await?;
         room -= swept.threads as i64;
     }
     if room > 0 {
-        swept.changes = changes(state, org, project, room).await?;
+        swept.changes = changes(state, org, project, &closed, room).await?;
         room -= swept.changes as i64;
     }
-    let (documents, withdrawn) =
-        Box::pin(documents(state, org, project, room.max(0), &mut people)).await?;
+    let (documents, withdrawn) = Box::pin(documents(
+        state,
+        org,
+        project,
+        &closed,
+        room.max(0),
+        &mut people,
+    ))
+    .await?;
     swept.documents = documents;
-    swept.withdrawn = withdrawn;
+    swept.withdrawn += withdrawn;
     swept.requeued = requeue_corroborated(state, project, &people).await?;
     // A full batch waiting makes the project due now rather than at the next schedule.
     if swept.recorded() as i64 >= super::dreaming::BATCH {
@@ -198,7 +207,9 @@ struct Item {
 
 /// Reads one kind of record item since its watermark (with overlap), records each once, and
 /// moves the watermark to the newest item read. `query` selects `reference`, `text`, `author`
-/// and `at` (RFC 3339) for project `$1`, after time `$2`, at most `$3` rows, oldest first.
+/// and `at` (RFC 3339) for project `$1`, after time `$2`, at most `$3` rows, oldest first, and
+/// leaves out what is on one of the `closed` threads and documents `$6`.
+#[allow(clippy::too_many_arguments)]
 async fn read_since(
     state: &AppState,
     org: Uuid,
@@ -206,6 +217,7 @@ async fn read_since(
     kind: &str,
     source: evidence::Source,
     query: &str,
+    closed: &[Uuid],
     limit: i64,
 ) -> AppResult<Vec<Item>> {
     let since = mark(state, project, kind).await?;
@@ -215,6 +227,7 @@ async fn read_since(
         .bind(limit)
         .bind(WINDOW_DAYS)
         .bind(OVERLAP_SECONDS)
+        .bind(closed)
         .fetch_all(&state.pool)
         .await?;
     let mut recorded = Vec::new();
@@ -258,6 +271,7 @@ async fn comments(
     state: &AppState,
     org: Uuid,
     project: Uuid,
+    closed: &[Uuid],
     limit: i64,
     people: &mut Vec<String>,
 ) -> AppResult<usize> {
@@ -265,7 +279,8 @@ async fn comments(
         "SELECT 'comment:'||a.id AS reference,a.body AS text,CASE WHEN a.data ? 'agent' THEN NULL ELSE a.actor_id END AS author,\
          to_char(a.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS at FROM thread_activity a \
          LEFT JOIN resources t ON t.id=a.thread_id \
-         WHERE a.project_id=$1 AND a.kind='comment' AND a.body IS NOT NULL AND {} AND (a.thread_id IS NULL OR NOT t.private) \
+         WHERE a.project_id=$1 AND a.kind='comment' AND a.body IS NOT NULL AND {} AND (a.thread_id IS NULL OR NOT (t.private OR a.thread_id=ANY($6))) \
+         AND (a.subject_kind IS DISTINCT FROM 'document' OR NOT a.subject_id IN (SELECT id::text FROM unnest($6::uuid[]) id)) \
          AND NOT EXISTS(SELECT 1 FROM vocabulary_evidence e WHERE e.project_id=$1 AND e.reference='comment:'||a.id) \
          ORDER BY a.created_at,a.id LIMIT $3",
         after("a.created_at")
@@ -277,6 +292,7 @@ async fn comments(
         "comments",
         evidence::Source::Thread,
         &query,
+        closed,
         limit,
     )
     .await?;
@@ -290,12 +306,18 @@ async fn comments(
 }
 
 /// Thread titles and briefs, which Chief writes: agent-written.
-async fn threads(state: &AppState, org: Uuid, project: Uuid, limit: i64) -> AppResult<usize> {
+async fn threads(
+    state: &AppState,
+    org: Uuid,
+    project: Uuid,
+    closed: &[Uuid],
+    limit: i64,
+) -> AppResult<usize> {
     let digest = sql_digest("w.title||chr(10)||w.brief");
     let query = format!(
         "SELECT 'thread:'||r.id||'@'||{digest} AS reference,'Thread: '||w.title||chr(10)||w.brief AS text,NULL::uuid AS author,\
          to_char(r.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS at FROM workspace_threads w JOIN resources r ON r.id=w.id \
-         WHERE r.project_id=$1 AND NOT r.private AND {} \
+         WHERE r.project_id=$1 AND NOT r.private AND NOT r.id=ANY($6) AND {} \
          AND NOT EXISTS(SELECT 1 FROM vocabulary_evidence e WHERE e.project_id=$1 AND e.reference='thread:'||r.id||'@'||{digest}) \
          ORDER BY r.updated_at,r.id LIMIT $3",
         after("r.updated_at")
@@ -307,6 +329,7 @@ async fn threads(state: &AppState, org: Uuid, project: Uuid, limit: i64) -> AppR
         "threads",
         evidence::Source::Thread,
         &query,
+        closed,
         limit,
     )
     .await?
@@ -314,13 +337,19 @@ async fn threads(state: &AppState, org: Uuid, project: Uuid, limit: i64) -> AppR
 }
 
 /// Change titles and descriptions, written by the session that raised the change: agent-written.
-async fn changes(state: &AppState, org: Uuid, project: Uuid, limit: i64) -> AppResult<usize> {
+async fn changes(
+    state: &AppState,
+    org: Uuid,
+    project: Uuid,
+    closed: &[Uuid],
+    limit: i64,
+) -> AppResult<usize> {
     let text = "concat_ws(chr(10),s.file_stats->>'subject',s.description)";
     let digest = sql_digest(text);
     let query = format!(
         "SELECT 'change:'||s.id||'@'||{digest} AS reference,'Change: '||{text} AS text,NULL::uuid AS author,\
          to_char(s.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS at FROM source_submissions s JOIN resources r ON r.id=s.thread_id \
-         WHERE s.project_id=$1 AND NOT r.private AND {} AND (s.description IS NOT NULL OR s.file_stats ? 'subject') \
+         WHERE s.project_id=$1 AND NOT r.private AND NOT r.id=ANY($6) AND {} AND (s.description IS NOT NULL OR s.file_stats ? 'subject') \
          AND NOT EXISTS(SELECT 1 FROM vocabulary_evidence e WHERE e.project_id=$1 AND e.reference='change:'||s.id||'@'||{digest}) \
          ORDER BY s.updated_at,s.id LIMIT $3",
         after("s.updated_at")
@@ -332,6 +361,7 @@ async fn changes(state: &AppState, org: Uuid, project: Uuid, limit: i64) -> AppR
         "changes",
         evidence::Source::Thread,
         &query,
+        closed,
         limit,
     )
     .await?
@@ -407,6 +437,7 @@ async fn documents(
     state: &AppState,
     org: Uuid,
     project: Uuid,
+    closed: &[Uuid],
     limit: i64,
     people: &mut Vec<String>,
 ) -> AppResult<(usize, u64)> {
@@ -424,7 +455,8 @@ async fn documents(
         return Ok((0, 0));
     }
     let graph = knowledge_files::system_graph(state, project).await?;
-    let current = current_documents(&graph);
+    let mut current = current_documents(&graph);
+    current.retain(|document| !closed.contains(&document.id));
     let accepted = acceptors(state, project).await?;
     let references: Vec<String> = current.iter().map(|d| d.reference.clone()).collect();
     let known: BTreeSet<String> = sqlx::query_scalar(
