@@ -150,12 +150,12 @@ pub async fn run(state: AppState, live_pool: sqlx::PgPool) {
         }
         let state = state.clone();
         let live_pool = live_pool.clone();
-        reviews.spawn(async move {
+        reviews.spawn(studio_core::db_pool::part("knowledge review", async move {
             let stats = PoolStats::capture(&state.pool, Some(&live_pool));
             let started = Instant::now();
             let outcome = super::tick_with_contention(&state, Some(&live_pool)).await?;
             Ok::<_, AppError>((outcome, stats, started.elapsed().as_millis() as u64))
-        });
+        }));
     }
 }
 

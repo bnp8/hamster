@@ -2862,7 +2862,7 @@ pub(crate) async fn project(state: &AppState, body: &str) -> AppResult<()> {
 /// Redraws a thread's Slack cards in the background, for a change that no thread event reports.
 pub(crate) fn refresh_soon(state: &AppState, thread: Uuid) {
     let state = state.clone();
-    tokio::spawn(async move {
+    studio_core::db_pool::spawn("Slack card refresh", async move {
         // A bare `thread.updated` names no change, so cards are redrawn and nothing is posted.
         let event = json!({"name": "thread.updated", "data": {"threadId": thread}}).to_string();
         let mut cache = SweepCache {
