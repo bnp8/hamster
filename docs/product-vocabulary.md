@@ -55,7 +55,8 @@ people's messages keep room. Text already captured is not captured again. A docu
 leaves the current knowledge (retired, rejected or removed) has its evidence withdrawn.
 A document whose text the database refuses is logged with its ID ("Vocabulary cannot read a
 document") and the others are read; it is tried again when knowledge changes, or a day later.
-When it refuses every new document, more than one, the round fails instead and they stay unread.
+When nothing is read and more than one is refused for the first time, the round fails once and is
+tried again five minutes later; texts refused before never fail a round.
 
 A run leases up to 20 evidence items, and only as many as it can read whole (about 14 of the
 longest): shared items, plus at most one author's private items, and runs in that author's isolated `vocabulary-dream:<project>` conversation. The
