@@ -902,6 +902,15 @@ esac
         self.assertNotIn("linux-arm64", result.stderr)
         self.assertFalse(self.log.exists(), "the refusal must fetch nothing")
 
+    def test_a_windows_shell_is_told_windows_is_not_supported(self):
+        for system in ("MINGW64_NT-10.0-26100", "MSYS_NT-10.0-26100", "CYGWIN_NT-10.0-26100"):
+            with self.subTest(system=system):
+                result = self.run_install(system=system, machine="x86_64")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, "install: Windows is not supported; supported platforms are "
+                                                "darwin-arm64 and linux-amd64\n")
+                self.assertFalse(self.log.exists(), "the refusal must fetch nothing")
+
     def test_an_unsupported_platform_is_told_the_two_platforms_that_have_builds(self):
         result = self.run_install(system="Darwin", machine="x86_64")
         self.assertNotEqual(result.returncode, 0)
