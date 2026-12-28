@@ -3296,6 +3296,13 @@ fn studio_refusals_become_tool_errors_in_path_terms() {
         "Call message threads/<threadId> again with the same key and body: it applies at most once."
     ));
     assert!(recovery(&reply, unavailable()).contains("repeating it has no further effect"));
+    // Inviting again sends a new email and stops the earlier link.
+    let invite = call(Verb::Create, "invitations?email=a@example.test", None);
+    let invited = recovery(&invite, unavailable());
+    assert!(
+        invited.contains("Read members") && !invited.contains("no further effect"),
+        "{invited}"
+    );
     // Not allowed is not an ended sign-in: only that one is fixed by connecting again.
     let forbidden = recovery(&ask, AppError::Forbidden);
     assert!(
