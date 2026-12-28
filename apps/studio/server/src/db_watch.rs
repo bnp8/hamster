@@ -14,8 +14,13 @@
 //!
 //! The organization's row is looked at as often ([`organization_lock`]): a transaction that
 //! holds it, or waits for it, longer than two seconds is named with its route or job and trace.
+//!
+//! When the pool hands out nothing for ten minutes, Studio reports it and stops, so that it is
+//! started again ([`restart`]).
 mod holders;
 mod organization_lock;
+mod restart;
+pub use restart::Restart;
 use sqlx::{ConnectOptions, Connection, postgres::PgConnectOptions};
 use std::{str::FromStr, time::Duration};
 
@@ -200,6 +205,9 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// A transaction open longer than this is logged by the watcher.
 pub(crate) const LONG_TRANSACTION: Duration = Duration::from_secs(10);
 const WATCH_EVERY: Duration = Duration::from_secs(5);
+/// How long the watcher waits for an answer before it opens another connection. A connection
+/// that the network cut without a word would otherwise end the watch for good.
+const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 /// The `application_name` Studio's pool connections carry, so the watcher finds them.
 const APPLICATION: &str = "studio";
 /// How long an idle connection may sit before [`check_before_acquire`] sends a wire-level ping.
@@ -345,6 +353,15 @@ async fn transaction_state(conn: &mut sqlx::PgConnection) -> Result<(bool, i32),
 /// Watch for long transactions and for a pool without a free connection until Studio stops. A
 /// failed read is logged once per outage and retried on the next tick.
 pub fn start(options: PgConnectOptions, pool: sqlx::PgPool) {
+    watch(options, pool, None);
+}
+
+/// As [`start`], and asks `restart` for a stop when the pool stands still.
+pub fn start_with_restart(options: PgConnectOptions, pool: sqlx::PgPool, restart: Restart) {
+    watch(options, pool, Some(restart));
+}
+
+fn watch(options: PgConnectOptions, pool: sqlx::PgPool, restart: Option<Restart>) {
     let application = options
         .get_application_name()
         .unwrap_or(APPLICATION)
@@ -362,6 +379,7 @@ pub fn start(options: PgConnectOptions, pool: sqlx::PgPool) {
         let mut failing = false;
         let mut shortage = Shortage::default();
         let mut at_the_lock = organization_lock::Watch::default();
+        let mut standstill = restart::Standstill::default();
         let mut ticks = tokio::time::interval(WATCH_EVERY);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut looks = tokio::time::interval(LOOK_EVERY);
@@ -370,26 +388,36 @@ pub fn start(options: PgConnectOptions, pool: sqlx::PgPool) {
         locks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let read = tokio::select! {
-                _ = ticks.tick() => watcher.long().await,
-                _ = locks.tick() => watcher.organization(&mut at_the_lock).await,
+                _ = ticks.tick() => {
+                    let mut read = answered(watcher.long()).await;
+                    if read.is_ok() && let Some(restart) = &restart {
+                        read = answered(watcher.standstill(&mut standstill, restart)).await;
+                        if restart.is_asked() {
+                            return;
+                        }
+                    }
+                    read
+                }
+                _ = locks.tick() => answered(watcher.organization(&mut at_the_lock)).await,
                 _ = looks.tick() => {
                     let full = none_free(&watcher.pool);
                     if !shortage.due(full, false, tokio::time::Instant::now()) {
                         continue;
                     }
-                    watcher.shortage().await
+                    answered(watcher.shortage()).await
                 }
                 () = studio_core::db_pool::shortage() => {
                     if !shortage.due(true, true, tokio::time::Instant::now()) {
                         continue;
                     }
-                    watcher.shortage().await
+                    answered(watcher.shortage()).await
                 }
             };
             match read {
                 Ok(()) => failing = false,
                 Err(error) => {
                     watcher.connection = None;
+                    standstill.unanswered();
                     if !failing {
                         tracing::warn!(%error, "Studio cannot read its long transactions and locks");
                     }
@@ -398,6 +426,13 @@ pub fn start(options: PgConnectOptions, pool: sqlx::PgPool) {
             }
         }
     });
+}
+
+/// The answer to `read`, or an error when it does not come within [`ANSWER_LIMIT`].
+async fn answered(read: impl Future<Output = Result<(), sqlx::Error>>) -> Result<(), sqlx::Error> {
+    tokio::time::timeout(ANSWER_LIMIT, read)
+        .await
+        .unwrap_or_else(|_| Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())))
 }
 
 /// Whether every connection the pool may open is in use.
@@ -449,6 +484,25 @@ impl Watcher {
         let application = self.application.clone();
         let holders = holders::read(self.connection().await?, &application).await?;
         holders::log(&self.pool, &holders);
+        Ok(())
+    }
+
+    /// Reports a pool that stands still, and asks for a restart when Studio is old enough.
+    async fn standstill(
+        &mut self,
+        standstill: &mut restart::Standstill,
+        restart: &Restart,
+    ) -> Result<(), sqlx::Error> {
+        let now = tokio::time::Instant::now();
+        let Some(due) = standstill.look(restart, none_free(&self.pool), now) else {
+            return Ok(());
+        };
+        let application = self.application.clone();
+        let holders = holders::read(self.connection().await?, &application).await?;
+        standstill.report(&due, &self.pool, &holders, now);
+        if due == restart::Due::End {
+            restart.ask();
+        }
         Ok(())
     }
 
@@ -1407,6 +1461,88 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// The watcher as Studio runs it, with shorter times. It looks every five seconds.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL; isolated migrated schema only"]
+    async fn postgres_a_pool_that_hands_out_nothing_ends_studio() -> anyhow::Result<()> {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        // The test's runtime has one thread, so the watchers log here too.
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        studio_db::test_util::isolated("db_pool_standstill", |schema_pool| async move {
+            let short = Duration::from_secs(1);
+            let hour = Duration::from_secs(3600);
+            let connect = schema_pool.connect_options().as_ref().clone();
+            let mut studios = Vec::new();
+            for (name, served, answers) in [
+                ("stuck", Duration::ZERO, true),
+                ("young", hour, true),
+                ("lending", Duration::ZERO, true),
+                ("unanswered", Duration::ZERO, false),
+            ] {
+                let connect = connect.clone().application_name(name);
+                let restart = super::Restart::after(short, served);
+                let pool = restart
+                    .count(super::pool_options(2))
+                    .connect_with(connect.clone())
+                    .await?;
+                let mut in_transaction = pool.acquire().await?;
+                in_transaction.execute("BEGIN").await?;
+                in_transaction.execute("SELECT 'a private value'").await?;
+                let idle = pool.acquire().await?;
+                restart.serving();
+                // Nothing listens on port 1.
+                let watched = if answers { connect } else { connect.port(1) };
+                super::start_with_restart(watched, pool.clone(), restart.clone());
+                studios.push((name, restart, pool, in_transaction, Some(idle)));
+            }
+            // Two looks end the first Studio. Two more show that the others go on.
+            for _ in 0..32 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                for (name, _, pool, _, idle) in &mut studios {
+                    if *name == "lending" {
+                        drop(idle.take());
+                        *idle = Some(pool.acquire().await?);
+                    }
+                }
+            }
+            for (name, restart, ..) in &studios {
+                assert_eq!(restart.is_asked(), *name == "stuck", "{name}");
+            }
+            Ok(())
+        })
+        .await?;
+        let log = String::from_utf8(captured.0.lock().expect("log buffer").clone())?;
+        println!("{log}");
+        let reports: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("No database connection was handed out"))
+            .collect();
+        assert_eq!(reports.len(), 2, "one each for the first two");
+        let ended = reports
+            .iter()
+            .find(|line| line.contains("Studio stops"))
+            .expect("the first one ends");
+        for part in [
+            "size=2",
+            "idle=0",
+            "max=2",
+            "idle in transaction for",
+            "waits for Client:ClientRead",
+            "statement: SELECT ?",
+        ] {
+            assert!(ended.contains(part), "{part}: {ended}");
+        }
+        assert!(reports.iter().any(|line| line.contains("too recently")));
+        assert!(!log.contains("private value"), "no values");
+        Ok(())
     }
 
     #[tokio::test]
