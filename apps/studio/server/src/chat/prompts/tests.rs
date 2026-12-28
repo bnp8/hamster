@@ -3428,10 +3428,12 @@ async fn postgres_an_answered_thread_question_leaves_pending() -> anyhow::Result
             .execute(&pool)
             .await?;
         let off = waiting(&state, install, "U1", &bob).await?;
-        assert_eq!(off.total, 1, "{}", off.text);
+        assert_eq!(off.total, 0, "{}", off.text);
+        assert!(off.text.starts_with("See what needs you"), "{}", off.text);
         set_dm(&pool, install, "U1", true).await?;
         let on = waiting(&state, install, "U1", &bob).await?;
         assert_eq!(on.total, 1, "{}", on.text);
+        assert!(on.text.contains("1 question waits for you"), "{}", on.text);
         Ok(())
     })
     .await
