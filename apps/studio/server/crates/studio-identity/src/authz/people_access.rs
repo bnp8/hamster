@@ -43,8 +43,9 @@ pub fn listing_failure(error: AppError) -> AppError {
     error
 }
 
-/// The most resources asked of `authz_permitted_resources` at once. It compares each resource
-/// with the ancestors of all of them, so its time grows with the square of this.
+/// The most resources asked of `authz_permitted_resources` at once. For each resource it reads
+/// the nearest tier grants of all of them (`tier_floor`), so its time grows with the square of
+/// this.
 const ASKED_AT_ONCE: i64 = 500;
 
 /// The resources of organization `$1` that carry a live grant and whose access `$2` manages.
