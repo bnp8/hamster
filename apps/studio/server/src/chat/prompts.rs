@@ -1056,8 +1056,9 @@ pub(crate) fn settles(event: &Value) -> Vec<(&'static str, Uuid, Option<Vec<Stri
                         .collect();
                     closed.push(("thread_question", thread, Some(open)));
                 }
-                // Nobody can answer the question of a stopped or merged delivery.
-                if matches!(change, "stopped" | "merged") {
+                // Nobody can answer a stopped delivery's question. A merge ends the work only once
+                // every repository's change is merged, and then no "stopped" event follows it.
+                if change == "stopped" || (change == "merged" && data["state"] == "stopped") {
                     closed.push(("thread_question", thread, None));
                 }
                 if matches!(change, "approved" | "merged" | "rejected") {

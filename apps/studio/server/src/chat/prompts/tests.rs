@@ -3347,7 +3347,7 @@ async fn postgres_a_question_stopped_with_messages_off_stays_gone() -> anyhow::R
 fn a_merged_stop_settles_thread_questions() {
     let thread = Uuid::new_v4();
     let closed = settles(&json!({"name": "thread.updated", "data": {
-        "change": "merged", "threadId": thread}}));
+        "change": "merged", "state": "stopped", "threadId": thread}}));
     assert!(
         closed
             .iter()
@@ -3460,6 +3460,67 @@ async fn postgres_a_merged_deliverys_question_leaves_pending() -> anyhow::Result
             .await?;
         let left = waiting(&state, install, "U1", &bob).await?;
         assert_eq!(left.total, 1, "{}", left.text);
+        Ok(())
+    })
+    .await
+}
+
+/// A delivery across two repositories works until both changes are merged: the first merge
+/// leaves its question open, the last one closes it.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; creates and drops an isolated schema"]
+async fn postgres_a_question_stays_until_every_repositorys_change_is_merged() -> anyhow::Result<()>
+{
+    use crate::system_mcp::events::observe::thread_payload;
+    use crate::team_work::{MergedChange, end_merged_in_tx};
+    studio_db::test_util::isolated("chat_two_repositories", |pool| async move {
+        let state = events::state_for(pool.clone()).await?;
+        let ana = events::member(&state, "Ana").await?;
+        let bob = roleplay_eval::teammate(&state, &ana, "Bob").await?;
+        let install = app(&pool, &ana).await?;
+        link(&pool, install, "U1", &bob).await?;
+        let (thread, _) =
+            question_on_delivery(&state, &pool, &ana, install, bob.actor_id, "Checkout").await?;
+        let mut changes = Vec::new();
+        for name in ["acme/web", "acme/api"] {
+            let (repository, change) = (Uuid::new_v4(), Uuid::new_v4());
+            sqlx::query("INSERT INTO provider_connections(id,tenant_id,library_id,method,slot,scope,org_id,label,provider_name,profile_name,state) VALUES($1,'two-repositories','our-git','token',$3,'organization',$2,$3,$3,$3,'active')")
+                .bind(repository).bind(ana.org_id).bind(name).execute(&pool).await?;
+            sqlx::query("INSERT INTO our_git_repositories(id,project_id,full_name,base_branch,selected) VALUES($1,$2,$3,'main',true)")
+                .bind(repository).bind(ana.project_id).bind(name).execute(&pool).await?;
+            sqlx::query("INSERT INTO source_submissions(id,project_id,thread_id,repository_id,base_sha,head_sha,tree_sha,requested_by) VALUES($1,$2,$3,$4,'a','b','c',$5)")
+                .bind(change).bind(ana.project_id).bind(thread).bind(repository).bind(ana.actor_id).execute(&pool).await?;
+            changes.push(change);
+        }
+        for (merged, card_state, left) in [(changes[0], "open", 1), (changes[1], "closed", 0)] {
+            let mut merge = pool.begin().await?;
+            sqlx::query("UPDATE source_submissions SET state='merged',merge_sha='d',updated_at=now() WHERE id=$1")
+                .bind(merged).execute(&mut *merge).await?;
+            end_merged_in_tx(&mut merge, ana.project_id, MergedChange::Submission(thread)).await?;
+            merge.commit().await?;
+            let mut status =
+                crate::team_work::status(&state, bob.actor_id, bob.org_id, thread).await?;
+            status["sourceChange"] =
+                json!({"id": format!("submission:{merged}"), "state": "merged"});
+            let event = json!({"eventId": format!("evt_{merged}"), "name": "thread.updated",
+                "data": thread_payload("merged", &status)});
+            assert!(record(&state, &chat_subscription(&bob), &event.to_string()).await?);
+
+            let list = waiting(&state, install, "U1", &bob).await?;
+            let (card, detail): (String, Value) = sqlx::query_as(
+                "SELECT state,detail FROM chat_prompts WHERE target_id=$1 AND kind='thread_question'",
+            )
+            .bind(thread)
+            .fetch_one(&pool)
+            .await?;
+            println!("work {}: card {card}, list: {}", status["state"], list.text);
+            assert_eq!((card.as_str(), list.total), (card_state, left), "{}", list.text);
+            if card == "closed" {
+                let (text, _) = super::super::slack::outcome_blocks("Which file?", &detail);
+                println!("closed card: {text}");
+                assert!(text.contains("No longer open."), "{text}");
+            }
+        }
         Ok(())
     })
     .await
