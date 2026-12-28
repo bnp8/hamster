@@ -435,7 +435,10 @@ no tenant holds the platform key, and each call is billed to the calling instanc
   never infers this from a missing billing setting. Beside `MODEL_BROKER_OPENROUTER_API_KEY`,
   beside `MODEL_SESSION_BILLING_URL`, or for a tenant with a `billing` entry, the route answers
   `503 not_configured` and logs a warning, so a hosted broker cannot give free calls by mistake.
-  A team key still wins over it.
+  A team key still wins over it. A connection with `openrouter: true` follows the same rule for
+  its model calls: on the install's own key they reserve no credit and leave no billing receipt,
+  and on the platform key the tenant is left out (`platform billing is required`) when the broker
+  has no billing authority.
 - App attribution: every call carries OpenRouter's app headers with an anonymous per-tenant
   id only: 16 hex characters of HMAC-SHA256(`MODEL_BROKER_ATTRIBUTION_SALT`, tenant id). On
   Standalone and local dev the tenant id is the install's own, so it is an opaque install id.
