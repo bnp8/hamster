@@ -516,6 +516,15 @@ fn the_only_repository_needs_no_guess() {
 }
 
 #[test]
+fn only_a_project_nothing_else_settled_is_assumed() {
+    assert!(assumes(&scores(0.9, 0.9, &[0.79])));
+    assert!(!assumes(&scores(0.9, 0.6, &[0.8])));
+    assert!(!assumes(&scores(0.9, 0.6, &[0.1, 0.9])));
+    // Work that clearly needs no code stays at home whatever the repositories are.
+    assert!(!assumes(&scores(0.2, 0.6, &[0.38])));
+}
+
+#[test]
 fn a_second_repository_keeps_the_choice_with_the_model() {
     let site = candidate("Site", &["acme/site"]);
     let app = candidate("App", &["acme/app"]);
@@ -544,17 +553,39 @@ fn a_second_repository_keeps_the_choice_with_the_model() {
 fn the_check_reads_the_members_own_words_beside_the_brief() {
     let site = [candidate("Site", &["acme/site"])];
     let brief = "Rename the heading";
-    let alone = prompt(brief, None, &site);
+    let said = |request: &str, reply| Said {
+        request: Some(request.to_owned()),
+        reply,
+        ..Said::default()
+    };
+    let alone = prompt(brief, &Said::default(), &site);
     assert!(!alone.contains("member request"), "{alone}");
 
-    let both = prompt(brief, Some("In the repository site: rename it"), &site);
+    let both = prompt(
+        brief,
+        &said("In the repository site: rename it", None),
+        &site,
+    );
     let (before, words) = both.split_once("source=\"member request\"").unwrap();
     assert!(before.contains(brief));
     assert!(words.contains("In the repository site: rename it"));
 
+    // An answer on a question card follows them.
+    let answered = said(
+        "Rename the heading",
+        Some(delivery_gate::Reply {
+            question: "Which heading?".into(),
+            answer: "The one on the start page.".into(),
+        }),
+    );
+    let both = prompt(brief, &answered, &site);
+    let (_, reply) = both.split_once("source=\"hamster question\"").unwrap();
+    assert!(reply.contains("Which heading?"), "{reply}");
+    assert!(reply.contains("The one on the start page."), "{reply}");
+
     // A long message keeps its start and its end.
     let long = format!("Start. {} The end.", "word ".repeat(20_000));
-    let bounded = prompt(brief, Some(&long), &site);
+    let bounded = prompt(brief, &said(&long, None), &site);
     assert!(bounded.chars().count() < alone.chars().count() + 7_000);
     assert!(bounded.contains("Start.") && bounded.contains("The end."));
 }

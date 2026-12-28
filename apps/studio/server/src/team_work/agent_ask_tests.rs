@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A stored message of the member in that conversation: from their agent over MCP when `chat` is
 /// null, from Slack when it names a Slack place.
-async fn sent(
+pub(super) async fn sent(
     pool: &PgPool,
     context: &ExecutionContext,
     text: &str,
@@ -35,7 +35,7 @@ async fn sent(
 
 /// What Chief sends: `start` is its `startDelivery`, left out when `None`. The asks of one test
 /// are separate work, so the overlap check does not pause them.
-fn call(start: Option<bool>) -> Value {
+pub(super) fn call(start: Option<bool>) -> Value {
     let mut call = json!({"title": "Footer overlaps the page",
         "message": "The footer overlaps the page in gethamster/oss-system.", "separate": true});
     if let Some(start) = start {
@@ -45,7 +45,7 @@ fn call(start: Option<bool>) -> Value {
 }
 
 /// Delivery work, coding attempts and drafted scopes in the whole database.
-async fn started(pool: &PgPool) -> anyhow::Result<(i64, i64, i64)> {
+pub(super) async fn started(pool: &PgPool) -> anyhow::Result<(i64, i64, i64)> {
     Ok(sqlx::query_as(
         "SELECT (SELECT count(*) FROM team_work),(SELECT count(*) FROM team_coding_attempts),\
          (SELECT count(*) FROM knowledge_file_publications)",
@@ -54,7 +54,7 @@ async fn started(pool: &PgPool) -> anyhow::Result<(i64, i64, i64)> {
     .await?)
 }
 
-fn assert_held(receipt: &Value) {
+pub(super) fn assert_held(receipt: &Value) {
     assert_eq!(receipt["delivery"]["started"], false, "{receipt}");
     assert_eq!(receipt["delivery"]["reason"], "requested", "{receipt}");
     assert_eq!(receipt["delivery"]["offer"], true, "{receipt}");
@@ -218,8 +218,9 @@ async fn postgres_a_message_not_clearly_the_agents_is_the_models_to_decide() -> 
     studio_db::test_util::isolated("agent_unclear", move |pool| unclear(pool, url)).await
 }
 
-/// Chief's no stands only for the agent's own ask. A turn relayed after it, a chat app's message
-/// that lost its place, and a message in a conversation not made over MCP go to the model.
+/// Chief's no stands only for the agent's own ask. A chat app's message that lost its place, and a
+/// message in a conversation not made over MCP, go to the model. A turn relayed after the agent's
+/// ask is nobody's go-ahead and holds without it.
 async fn unclear(pool: PgPool, url: String) -> anyhow::Result<()> {
     let (calls, server) = broker(false).await?;
     let (state, chief, _platform, _system) = fixture(&pool, url).await?;
@@ -234,7 +235,10 @@ async fn unclear(pool: PgPool, url: String) -> anyhow::Result<()> {
         .bind(json!({"provenance": {"sourceId": Uuid::new_v4()}}))
         .execute(&pool)
         .await?;
-    starts(&pool, &state, &relayed, Some(false), &calls).await?;
+    let held = delegate(&state, &relayed, &call(Some(false))).await?;
+    assert_eq!(held["delivery"]["started"], false, "{held}");
+    assert_eq!(held["delivery"]["reason"], "unconfirmed", "{held}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the model is not asked");
 
     for (name, facts) in [("bare", json!({})), ("speaker", json!({"speaker": "Max"}))] {
         let lost = chat(&state, &chief, &format!("mcp-invocation-{name}")).await?;
@@ -249,7 +253,7 @@ async fn unclear(pool: PgPool, url: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn agent_chat(
+pub(super) async fn agent_chat(
     pool: &PgPool,
     state: &AppState,
     chief: &Member,
@@ -262,7 +266,7 @@ async fn agent_chat(
 }
 
 /// The call asks the model once and starts delivery.
-async fn starts(
+pub(super) async fn starts(
     pool: &PgPool,
     state: &AppState,
     context: &ExecutionContext,
@@ -383,7 +387,7 @@ async fn named(pool: PgPool, url: String) -> anyhow::Result<()> {
         .execute(&pool)
         .await?;
     let held = delegate(&state, &relayed, &call).await?;
-    assert_eq!(held["delivery"]["reason"], "project_unsure", "{held}");
+    assert_eq!(held["delivery"]["reason"], "unconfirmed", "{held}");
 
     let own = agent_chat(&pool, &state, &chief, "own", text).await?;
     let started = delegate(&state, &own, &call).await?;
