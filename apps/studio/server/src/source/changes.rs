@@ -1561,6 +1561,10 @@ pub(super) async fn refresh_verdict(
         .authz
         .check_in_tx(&mut tx, user.user_id, org, thread, "execute")
         .await?;
+    // Completed work takes no message, but Studio can start it again for a conflict with its
+    // base just after this read. A message then being sent holds the environment and needs the
+    // organization row held here, so the wait for the environment is bounded.
+    crate::team_work::bound_waits(&mut tx).await?;
     if status != "pending" {
         return Err(AppError::Conflict(
             "This change is no longer in review.".into(),
@@ -1571,7 +1575,9 @@ pub(super) async fn refresh_verdict(
             "The change has a newer revision. Refresh and try again.".into(),
         ));
     }
-    let queued = verdict_refresh::queue_current(&mut tx, submission, true).await?;
+    let queued = verdict_refresh::queue_current(&mut tx, submission, true)
+        .await
+        .map_err(|error| crate::team_work::busy(error.into()))?;
     // Also when the check cannot run: the change then shows why.
     tx.commit().await?;
     match queued {
