@@ -312,8 +312,26 @@ tar -xzf "$ARCHIVE" -C "$WORK/archive"
 [ -f "$WORK/archive/bin/system" ] && [ ! -L "$WORK/archive/bin/system" ] ||
   { echo "install: bootstrap archive does not contain bin/system" >&2; exit 1; }
 mkdir -p "$PREFIX/bin"
-cp "$WORK/archive/bin/system" "$PREFIX/bin/system"
-chmod 755 "$PREFIX/bin/system"
+[ ! -d "$PREFIX/bin/system" ] ||
+  { echo "install: $PREFIX/bin/system is a folder; move it away, then run this installer again." >&2; exit 1; }
+# Moved into place in one step, so a running system command keeps the file it started from.
+# A folder that takes no new file can still hold a program this user may write over.
+NEW=""
+[ ! -w "$PREFIX/bin" ] || NEW=$(mktemp "$PREFIX/bin/.system.XXXXXX")
+trap 'rm -rf "$WORK" "$NEW"' EXIT
+place_program() {
+  cp "$WORK/archive/bin/system" "${NEW:-$PREFIX/bin/system}" &&
+    chmod 755 "${NEW:-$PREFIX/bin/system}" &&
+    { [ -z "$NEW" ] || mv -f "$NEW" "$PREFIX/bin/system"; }
+}
+if ! copy_error=$(place_program 2>&1); then
+  case "$copy_error" in
+    *"Text file busy"*)
+      echo "install: $PREFIX/bin/system is in use by a running system command (an install that has not finished, or an update check); wait for it to finish, then run this installer again." >&2 ;;
+    *) printf '%s\n' "$copy_error" >&2 ;;
+  esac
+  exit 1
+fi
 say "      Installed the system CLI for $PLATFORM at $PREFIX/bin/system"
 
 # Make `system` reachable from new terminals.

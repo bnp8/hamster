@@ -8,6 +8,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -736,6 +737,97 @@ esac
         self.assertIn("install: the release catalog has no track 'early'; it has early-release, general-release.", result.stderr)
         self.assertNotIn("has no build for", result.stderr)
         self.assertNotIn("/releases/", self.log.read_text())
+
+    def test_a_second_install_replaces_the_program_while_it_runs(self):
+        prefix = self.root / "prefix"
+        (prefix / "bin").mkdir(parents=True)
+        program = prefix / "bin/system"
+        shutil.copy("/bin/sleep", program)
+        if sys.platform == "darwin":  # macOS kills a copy that keeps Apple's signature.
+            subprocess.run(["codesign", "--force", "--sign", "-", str(program)], check=True, capture_output=True)
+        running = subprocess.Popen([str(program), "30"])
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
+        before = program.stat().st_ino
+        result = self.run_install(SYSTEM_PREFIX=str(prefix), SYSTEM_SKIP_LANDLOCK_CHECK="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # A new file took the name; the running program keeps the one it started from.
+        self.assertNotEqual(program.stat().st_ino, before)
+        self.assertIsNone(running.poll())
+        self.assertTrue(program.read_bytes().startswith(b"#!/bin/sh"))
+        self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(os.listdir(prefix / "bin"), ["system"])
+
+    def test_the_program_is_installed_whatever_was_there_before(self):
+        def nothing(folder):
+            folder.mkdir(parents=True)
+
+        def link(folder):
+            folder.mkdir(parents=True)
+            (self.root / "elsewhere").write_text("old")
+            (folder / "system").symlink_to(self.root / "elsewhere")
+
+        def closed_folder(folder):
+            folder.mkdir(parents=True)
+            (folder / "system").write_text("old")
+            folder.chmod(0o555)
+            self.addCleanup(folder.chmod, 0o755)
+
+        for before in (nothing, link, closed_folder):
+            with self.subTest(before=before.__name__):
+                prefix = self.root / before.__name__
+                before(prefix / "bin")
+                result = self.run_install(SYSTEM_PREFIX=str(prefix), SYSTEM_SKIP_LANDLOCK_CHECK="1")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                program = prefix / "bin/system"
+                self.assertFalse(program.is_symlink())
+                self.assertTrue(program.read_bytes().startswith(b"#!/bin/sh"))
+                self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(os.listdir(prefix / "bin"), ["system"])
+        self.assertEqual((self.root / "elsewhere").read_text(), "old")
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes to a closed folder")
+    def test_a_folder_that_takes_no_program_says_so(self):
+        folder = self.root / "prefix/bin"
+        folder.mkdir(parents=True)
+        folder.chmod(0o555)
+        self.addCleanup(folder.chmod, 0o755)
+        result = self.run_install(SYSTEM_PREFIX=str(folder.parent), SYSTEM_SKIP_LANDLOCK_CHECK="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{folder}/system", result.stderr)
+        self.assertIn("Permission denied", result.stderr)
+        self.assertEqual(os.listdir(folder), [])
+
+    def test_a_folder_in_the_programs_place_stops_the_install(self):
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                prefix = self.root / f"prefix-{linked}"
+                program = prefix / "bin/system"
+                folder = self.root / "elsewhere" if linked else program
+                folder.mkdir(parents=True)
+                if linked:
+                    program.parent.mkdir(parents=True)
+                    program.symlink_to(folder)
+                result = self.run_install(SYSTEM_PREFIX=str(prefix), SYSTEM_SKIP_LANDLOCK_CHECK="1")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, f"install: {program} is a folder; move it away, "
+                                                "then run this installer again.\n")
+                self.assertEqual(os.listdir(prefix / "bin"), ["system"])
+                self.assertEqual(os.listdir(folder), [])
+
+    def test_a_copy_that_still_finds_the_program_busy_names_what_holds_it(self):
+        prefix = self.root / "prefix"
+        for error, told in (
+                ("Text file busy", f"install: {prefix}/bin/system is in use by a running system command "
+                 "(an install that has not finished, or an update check); wait for it to finish, "
+                 "then run this installer again.\n"),
+                ("No space left on device", "mv: No space left on device\n")):
+            with self.subTest(error=error):
+                self.command("mv", f"#!/bin/sh\necho 'mv: {error}' >&2\nexit 1\n")
+                result = self.run_install(SYSTEM_PREFIX=str(prefix), SYSTEM_SKIP_LANDLOCK_CHECK="1")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, told)
+                self.assertEqual(os.listdir(prefix / "bin"), [])
 
     def test_environment_selects_track_and_prefix_and_names_the_product(self):
         prefix = self.root / "prefix"
