@@ -221,6 +221,7 @@ async fn marked(w: &World) -> anyhow::Result<bool> {
 #[ignore = "requires TEST_DATABASE_URL and SYSTEM_KNOWLEDGE_S3_*; creates and drops its own schema"]
 async fn postgres_s3_vocabulary_round_fails_when_every_document_is_refused() -> anyhow::Result<()> {
     isolated("vocabulary_all_refused", |w| async move {
+        sqlx::query("INSERT INTO vocabulary_settings(project_id,org_id,next_due_at,review_due_at) VALUES($1,$2,now(),now()) ON CONFLICT DO NOTHING").bind(w.project).bind(w.org).execute(&w.state.pool).await?;
         refuse_some(&w).await?;
         let sweep = || record::sweep(&w.state, w.org, w.project);
         publish(&w, "one", note(Uuid::from_u128(1), "Refuse this first.")).await?;
