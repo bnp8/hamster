@@ -759,7 +759,8 @@ mod tests {
 
     /// The fallback is the model the Standalone agent starts with: the smoke check that
     /// qualifies a Standalone Mac release requires `chatgpt`, and the agent's own default
-    /// for `chatgpt` names the model. A change to either shows up here.
+    /// for `chatgpt` names the model. A change to either shows up here; `check_scope.py`
+    /// (`SYSTEM_PINNED_AGENT_PATHS`) runs this test for a change to the agent's file.
     #[test]
     fn the_fallback_agent_model_is_the_standalone_one() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -773,9 +774,16 @@ mod tests {
         );
         let execution = fs::read_to_string(root.join("apps/agent/src/execution.rs")).unwrap();
         assert!(
-            execution.contains(&format!(
-                "\"{provider}\" => (ModelProvider::ChatGpt, \"{model}\")"
-            )),
+            execution.contains(&format!("ChatGpt = \"{provider}\"")),
+            "the agent no longer names its ChatGPT provider `{provider}`"
+        );
+        let default = execution
+            .split_once("fn default_model(self)")
+            .and_then(|(_, body)| body.lines().find(|line| line.contains("Self::ChatGpt")))
+            .and_then(|line| line.split('"').nth(1));
+        assert_eq!(
+            default,
+            Some(model),
             "the agent's default `{provider}` model is no longer `{model}`"
         );
     }
