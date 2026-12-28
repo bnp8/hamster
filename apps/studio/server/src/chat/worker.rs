@@ -6633,7 +6633,7 @@ async fn project_in_install_org(
 }
 
 /// Pure fail-closed gate for inline Chief reply card actions.
-fn chief_card_action_gate(same_org: bool, proven_member: bool) -> Result<(), String> {
+pub(super) fn chief_card_action_gate(same_org: bool, proven_member: bool) -> Result<(), String> {
     if !same_org {
         return Err("This project is not available in this workspace.".to_owned());
     }

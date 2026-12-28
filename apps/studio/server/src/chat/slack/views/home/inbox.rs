@@ -12,7 +12,6 @@ use crate::{
     agent_access::Grant,
     chat::worker,
     error::{AppError, AppResult},
-    source::changes::stale,
     system_mcp::links,
 };
 use chrono::{DateTime, Utc};
@@ -295,6 +294,10 @@ pub(in crate::chat::slack::views) async fn review_submit(
         "changes.reject"
     };
     let args = review_args(change, head, base.as_deref(), event_id);
+    if source.is_some() {
+        // Someone can become a guest while the window is open, so Slack is asked again.
+        crate::chat::slack::invalidate_user_caches(user);
+    }
     let result = if source.is_some() && !worker::slack_member_proven(state, install, grant).await? {
         Err(AppError::Forbidden)
     } else {
@@ -306,8 +309,8 @@ pub(in crate::chat::slack::views) async fn review_submit(
             let detail = crate::source::change_as_member(state, grant, change).await;
             named_refusal(result, head, base.as_deref(), &detail.unwrap_or_default())
         }
-        // The line under a table speaks only for the commit its window named.
-        Ok(now) if source.is_some() && now["headSha"] != head => Err(stale()),
+        // The state read back is a newer commit's, so nothing is claimed for this one.
+        Ok(now) if source.is_some() && now["headSha"] != head => Ok(json!({})),
         result => result,
     };
     let Some((said, done)) = review_outcome(&result, approve, &url) else {
@@ -460,11 +463,14 @@ pub(in crate::chat::slack::views) async fn form(
         let grant = grant(state, install.id, user, project, person.connection).await?;
         // A table is for a full member, in their direct messages. Home asks neither.
         let source = clicked_thread(raw);
-        if let Some((channel, _)) = &source
-            && !(crate::chat::slack::private_conversation(channel)
-                && worker::slack_member_proven(state, install, &grant).await?)
-        {
-            return Err(AppError::Forbidden);
+        if let Some((channel, _)) = &source {
+            if !crate::chat::slack::private_conversation(channel) {
+                return Err(AppError::Forbidden);
+            }
+            let member = worker::slack_member_proven(state, install, &grant).await?;
+            if let Err(reason) = worker::chief_card_action_gate(true, member) {
+                return Ok(notice(&reason));
+            }
         }
         let detail =
             crate::source::change_for_actor(state, grant.actor_id, grant.org_id, project, change)

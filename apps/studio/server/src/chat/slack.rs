@@ -2152,16 +2152,8 @@ pub(crate) fn action(body: &[u8]) -> Option<(String, Value)> {
                     Some(row_number),
                     Some(raw_selected.to_owned()),
                 )),
-                super::card_render::ParsedStatusSelectAction::ApproveChange {
-                    row_number,
-                    value,
-                } => Some((
-                    CHIEF_CARD_CHANGE_APPROVE_ACTION_ID,
-                    value,
-                    Some(row_number),
-                    Some(raw_selected.to_owned()),
-                )),
-                super::card_render::ParsedStatusSelectAction::ReviewDecision { .. } => {
+                super::card_render::ParsedStatusSelectAction::ApproveChange { .. }
+                | super::card_render::ParsedStatusSelectAction::ReviewDecision { .. } => {
                     return None;
                 }
             }

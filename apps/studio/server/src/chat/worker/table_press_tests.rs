@@ -13,13 +13,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
 };
 
-/// The Slack workspace: what it was sent, whether it calls the person a guest, and whether it
-/// refuses messages.
+/// The Slack workspace: what it was sent, whether it calls the person a guest, and which
+/// calls it refuses.
 #[derive(Clone, Default)]
 struct Slack {
     sent: Arc<Mutex<Vec<(String, Value)>>>,
     guest: Arc<AtomicBool>,
-    refuses: Arc<AtomicBool>,
+    refuses: Arc<Mutex<Option<&'static str>>>,
 }
 
 impl Slack {
@@ -43,7 +43,8 @@ impl Slack {
                     .lock()
                     .unwrap()
                     .push((uri.path().to_owned(), sent));
-                if slack.refuses.load(Relaxed) && uri.path().starts_with("/chat.post") {
+                let refuses = *slack.refuses.lock().unwrap();
+                if refuses.is_some_and(|call| uri.path().starts_with(call)) {
                     return axum::Json(json!({"ok":false,"error":"fatal_error"}));
                 }
                 let guest = slack.guest.load(Relaxed);
@@ -330,7 +331,11 @@ where
             }
             let mut install = working_reply_tests::test_slack_install();
             install.id = member.install;
-            install.token = "[redacted]".into();
+            // The same token as the window's, so both read the same kept answers.
+            install.token = crate::chat::install(&member.state, member.install)
+                .await?
+                .expect("the install")
+                .token;
             let message = Message {
                 user: "U_MEMBER".into(),
                 conversation: "D_MEMBER".into(),
@@ -607,7 +612,7 @@ fn postgres_a_push_during_the_approval_is_not_called_approved() -> anyhow::Resul
         w.approve(&w.posted, w.changes[0]).await?;
         let reply = w.replied();
         assert!(
-            reply.starts_with("Hamster couldn't merge this change: Source changed. "),
+            reply.starts_with("Hamster couldn't confirm the merge. Check the change: "),
             "{reply}"
         );
         assert_eq!(w.change(w.changes[0]).await?.0, "approved");
@@ -621,31 +626,44 @@ fn postgres_a_push_during_the_approval_is_not_called_approved() -> anyhow::Resul
 #[ignore = "requires TEST_DATABASE_URL and knowledge storage; local Slack and Our Git fixtures"]
 fn postgres_a_guest_or_a_channel_gets_no_approval() -> anyhow::Result<()> {
     with_table("table_guest", 0, 1, |w| async move {
-        let refused = async |channel: &str| {
+        let refused = async |channel: &str, said: &str| {
             let action = control(&w.posted, w.changes[0]).expect("a button");
             w.press_in(channel, &w.posted, action).await?;
             let window = w.window().await?;
             let shown = window.to_string();
             assert!(window["submit"].is_null(), "{shown}");
-            assert!(shown.contains("You can't open this item."), "{shown}");
+            assert!(shown.contains(said), "{shown}");
             assert!(!shown.contains("change 0"), "{shown}");
             assert_eq!(w.slack.since(), (Vec::new(), Vec::new()));
             anyhow::Ok(())
         };
-        refused("C_ROOM").await?;
+        refused("C_ROOM", "You can't open this item.").await?;
 
         w.press(&w.posted, w.changes[0]).await?;
         let window = w.window().await?;
+        let denied = async || {
+            w.confirm(&window).await?;
+            let reply = w.replied();
+            assert!(
+                reply.starts_with("Hamster couldn't merge this change. Check your access: "),
+                "{reply}"
+            );
+            let untouched = ("pending".into(), None, 0);
+            assert_eq!(w.change(w.changes[0]).await?, untouched);
+            anyhow::Ok(())
+        };
+        // Opening it kept Slack's answer that they're a full member. Nothing clears that here.
         w.slack.guest.store(true, Relaxed);
-        crate::chat::slack::invalidate_user_caches("U_MEMBER");
-        w.confirm(&window).await?;
-        let reply = w.replied();
-        assert!(
-            reply.starts_with("Hamster couldn't merge this change. Check your access: "),
-            "{reply}"
-        );
-        refused("D_MEMBER").await?;
-        assert_eq!(w.change(w.changes[0]).await?, ("pending".into(), None, 0));
+        denied().await?;
+        // Slack can't say.
+        w.slack.guest.store(false, Relaxed);
+        *w.slack.refuses.lock().unwrap() = Some("/users.info");
+        denied().await?;
+        *w.slack.refuses.lock().unwrap() = None;
+
+        w.slack.guest.store(true, Relaxed);
+        let sentence = "Only full members of this Slack workspace can use inline card actions. Open it in Hamster instead.";
+        refused("D_MEMBER", sentence).await?;
         Ok(())
     })
 }
@@ -692,9 +710,9 @@ fn postgres_a_reply_slack_refused_is_sent_on_the_retry() -> anyhow::Result<()> {
     with_table("table_reply_retry", 0, 1, |w| async move {
         w.press(&w.posted, w.changes[0]).await?;
         let event = w.submit(&w.window().await?).await?;
-        w.slack.refuses.store(true, Relaxed);
+        *w.slack.refuses.lock().unwrap() = Some("/chat.post");
         assert!(w.run(&event).await.is_err());
-        w.slack.refuses.store(false, Relaxed);
+        *w.slack.refuses.lock().unwrap() = None;
         w.slack.sent.lock().unwrap().clear();
         assert!(w.run(&event).await?);
         let reply = w.replied();

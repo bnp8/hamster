@@ -1762,7 +1762,7 @@ async fn approve_as(
     }
 }
 
-pub(crate) fn stale() -> AppError {
+fn stale() -> AppError {
     AppError::Conflict("Source changed. Review the current revision before approving it.".into())
 }
 
