@@ -1381,7 +1381,7 @@ fn build_status_select(options: Vec<Value>) -> Value {
     json!({
         "type": "static_select",
         "action_id": super::slack::ASSISTANT_STATUS_ACTION_SELECT_ACTION_ID,
-        "placeholder": {"type": "plain_text", "text": "Accept item…"},
+        "placeholder": {"type": "plain_text", "text": "Choose one…"},
         "options": options,
     })
 }
@@ -1394,7 +1394,7 @@ fn build_status_select(options: Vec<Value>) -> Value {
 /// - Single-row adaptive `"type": "actions"` bar (`block_id: "assistant_status_actions"`):
 ///   - N == 0 actionable items: `[Open in Hamster]`
 ///   - N == 1 actionable item: `[Accept #1]` / `[Approve #1]` / `[Review #1]` + `[Open in Hamster]`
-///   - N >= 2 actionable items: native `static_select` (`"Accept item…"`) + `[Open in Hamster]`
+///   - N >= 2 actionable items: native `static_select` (`"Choose one…"`) + `[Open in Hamster]`
 pub(crate) fn assistant_status_blocks(
     heading: &str,
     subtitle: Option<&str>,
@@ -2559,7 +2559,7 @@ mod tests {
             els[0]["action_id"],
             super::super::slack::ASSISTANT_STATUS_ACTION_SELECT_ACTION_ID
         );
-        assert_eq!(els[0]["placeholder"]["text"], "Accept item…");
+        assert_eq!(els[0]["placeholder"]["text"], "Choose one…");
         let opts = els[0]["options"].as_array().unwrap();
         assert_eq!(opts.len(), SLACK_SELECT_MAX_OPTIONS);
         for opt in opts {
