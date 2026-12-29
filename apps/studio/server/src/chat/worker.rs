@@ -5101,15 +5101,11 @@ async fn process_answer(state: &AppState, row: sqlx::postgres::PgRow) -> AppResu
                 None
             };
             let raw_text = answer(&result);
-            let raw_text =
-                if !media.text.is_empty() && !super::media::created_items(&result).is_empty() {
-                    super::media::strip_echoed_prototype_section(&raw_text)
-                } else {
-                    raw_text
-                };
-            let text = match (chief_card.as_ref(), card_for_reply) {
-                (Some(_), Some(card)) => super::card_render::compact_lead_for_card(&raw_text, card),
-                _ => raw_text,
+            let text = if !media.text.is_empty() && !super::media::created_items(&result).is_empty()
+            {
+                super::media::strip_echoed_prototype_section(&raw_text)
+            } else {
+                raw_text
             };
             let reply_action = if picker.is_some() || chief_card.is_some() {
                 None
