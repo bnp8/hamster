@@ -3296,13 +3296,15 @@ fn studio_refusals_become_tool_errors_in_path_terms() {
         "Call message threads/<threadId> again with the same key and body: it applies at most once."
     ));
     assert!(recovery(&reply, unavailable()).contains("repeating it has no further effect"));
-    // An invitation is saved before its email goes out, and inviting again stops the earlier link.
+    // An invitation is saved before its email goes out, the list can show it without its address,
+    // and inviting again can stop the earlier link: only the person decides on another one.
     let invite = call(Verb::Create, "invitations?email=a@example.test", None);
     let invited = recovery(&invite, unavailable());
     for told in [
-        "Read members first",
-        "isn't listed as invited, invite it again",
-        "email may not have gone out",
+        "may have been saved",
+        "may or may not have gone out",
+        "Don't invite again on your own",
+        "Read members",
         "only if they ask",
     ] {
         assert!(invited.contains(told), "{told}: {invited}");
